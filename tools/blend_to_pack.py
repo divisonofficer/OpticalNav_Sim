@@ -460,6 +460,366 @@ def run_inside(cfg: dict) -> None:
         warn(f"node {t}")
         return None
 
+    # ------------------------------------------------ procedural nodes as a cyclestex program
+    # A socket whose graph holds a procedural texture (Noise ...) or a colour attribute is written as a program for Mitsuba's
+    # ``cyclestex`` (mitsuba/cyclestex.cpp: Cycles' own SVM functions), evaluated per lookup: a floor's stains and wet patches
+    # stay where Blender draws them instead of averaging to value_of's 0.5. A graph with a node the program does not know keeps
+    # value_of's path (and the report counts it under ``procedural_fallback``).
+    PROCEDURAL = ("TEX_NOISE", "ATTRIBUTE")
+    ctex_defs: list[str] = []      # top-level image textures the programs reference by id
+    ctex_ids: dict[tuple, str] = {}
+
+    class Prog:
+        def __init__(self, stat: dict):
+            self.ins: list[str] = []
+            self.memo: dict = {}
+            self.imgs: list[str] = []   # ids of the top-level bitmaps (img0 ..)
+            self.ramps: list[list[float]] = []
+            self.stat = stat
+
+        def emit(self, s: str) -> str:
+            self.ins.append(s)
+            return f"%{len(self.ins) - 1}"
+
+    class Unsupported(Exception):
+        pass
+
+    def has_procedural(sock, depth: int = 0, seen=None) -> bool:
+        sock = skip_reroute(sock)
+        if not sock.is_linked or depth > 40:
+            return False
+        seen = set() if seen is None else seen
+        n = sock.links[0].from_node
+        if n.name in seen:
+            return False
+        seen.add(n.name)
+        if n.type in PROCEDURAL:
+            return True
+        if n.type == "GROUP_INPUT" and group_ctx:
+            outer = group_ctx.pop()
+            try:
+                s_ = outer.inputs.get(sock.links[0].from_socket.name)
+                return s_ is not None and has_procedural(s_, depth + 1, seen)
+            finally:
+                group_ctx.append(outer)
+        if n.type == "GROUP" and n.node_tree is not None:
+            out_ = next((o for o in n.node_tree.nodes if o.type == "GROUP_OUTPUT" and o.is_active_output), None)
+            inner = out_.inputs.get(sock.links[0].from_socket.name) if out_ else None
+            if inner is None:
+                return False
+            group_ctx.append(n)
+            try:
+                return has_procedural(inner, depth + 1, seen)
+            finally:
+                group_ctx.pop()
+        return any(has_procedural(i, depth + 1, seen) for i in n.inputs if i.enabled)
+
+    def fnum(x) -> str:
+        return f"{float(x):.7g}"
+
+    def vec(v) -> str:
+        v = list(v)[:3] + [0.0] * max(0, 3 - len(list(v)[:3]))
+        return "[" + ",".join(fnum(x) for x in v[:3]) + "]"
+
+    def attr_key(name: str) -> str:
+        """A colour attribute's name as a PLY property prefix (Mitsuba groups ``<prefix>_r/g/b`` as ``vertex_<prefix>``)."""
+        return "c" + re.sub(r"[^0-9A-Za-z]", "", name)[:24] + hashlib.sha1(name.encode()).hexdigest()[:6]
+
+    def compile_sock(P: Prog, sock, want: str, depth: int = 0) -> str:
+        """The register holding ``sock`` as ``want`` (color | float | vector): Cycles' implicit conversions (colour to float:
+        luminance; vector to float: the average)."""
+        sock = skip_reroute(sock)
+        if not sock.is_linked:
+            dv = getattr(sock, "default_value", 0.0)
+            if hasattr(dv, "__len__"):
+                vals = [float(x) for x in list(dv)[:3]]
+                if want == "float":
+                    return fnum(0.2126729 * vals[0] + 0.7151522 * vals[1] + 0.0721750 * vals[2]) if sock.type == "RGBA" else fnum(sum(vals) / 3)
+                return vec(vals)
+            return fnum(dv)
+        if depth > 60:
+            raise Unsupported("depth")
+        link = sock.links[0]
+        reg, kind = compile_out(P, link.from_node, link.from_socket, depth + 1)
+        if want == "float" and kind == "color":
+            return P.emit(f"gray {reg}")
+        if want == "float" and kind == "vector":
+            return P.emit(f"avg {reg}")
+        return reg
+
+    def node_input(n, name: str, ident: str | None = None):
+        if ident is not None:
+            for i in n.inputs:
+                if i.identifier == ident:
+                    return i
+        return n.inputs[name]
+
+    def const_of(sock) -> float:
+        sock = skip_reroute(sock)
+        if sock.is_linked:
+            raise Unsupported(f"linked {sock.name}")
+        return float(sock.default_value)
+
+    def mapping_affine(P: Prog, n, x: str) -> str:
+        if any(skip_reroute(n.inputs[k]).is_linked for k in ("Location", "Rotation", "Scale") if k in n.inputs):
+            raise Unsupported("linked mapping")
+        lo, ro, so = (np.array(n.inputs[k].default_value, dtype=float) if k in n.inputs else np.zeros(3) for k in ("Location", "Rotation", "Scale"))
+        cx, cy, cz = np.cos(ro)
+        sx, sy, sz = np.sin(ro)
+        R = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]]) @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]]) @ \
+            np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
+        vt = n.vector_type
+        if vt == "POINT":
+            M, t = R @ np.diag(so), lo
+        elif vt == "TEXTURE":
+            M = np.diag(1 / np.where(so == 0, 1e-9, so)) @ R.T
+            t = -M @ lo
+        elif vt == "VECTOR":
+            M, t = R @ np.diag(so), np.zeros(3)
+        else:
+            raise Unsupported(f"mapping {vt}")
+        return P.emit("affine " + x + " " + " ".join(fnum(v) for v in M.ravel()) + " " + " ".join(fnum(v) for v in t))
+
+    def generated(P: Prog) -> str:
+        P.stat["program_gen"] = True
+        return P.emit("attr gen")
+
+    def compile_out(P: Prog, n, out, depth: int) -> tuple[str, str]:
+        """(register, kind) of a node's output socket."""
+        key = (id(group_ctx[-1]) if group_ctx else 0, n.name, out.identifier)
+        if key in P.memo:
+            return P.memo[key]
+        r = compile_node(P, n, out, depth)
+        P.memo[key] = r
+        return r
+
+    def compile_node(P: Prog, n, out, depth: int) -> tuple[str, str]:
+        t, name = n.type, out.name
+        c = lambda s, w: compile_sock(P, s, w, depth)
+        if t == "GROUP_INPUT":
+            if not group_ctx:
+                raise Unsupported("group input outside a group")
+            outer = group_ctx.pop()
+            try:
+                s_ = outer.inputs.get(name)
+                if s_ is None:
+                    raise Unsupported("group input")
+                kind = {"RGBA": "color", "VECTOR": "vector"}.get(s_.type, "float")
+                return compile_sock(P, s_, kind, depth), kind
+            finally:
+                group_ctx.append(outer)
+        if t == "GROUP":
+            if n.node_tree is None:
+                raise Unsupported("empty group")
+            out_ = next((o for o in n.node_tree.nodes if o.type == "GROUP_OUTPUT" and o.is_active_output), None)
+            inner = out_.inputs.get(name) if out_ else None
+            if inner is None:
+                raise Unsupported("group output")
+            kind = {"RGBA": "color", "VECTOR": "vector"}.get(out.type, "float")
+            group_ctx.append(n)
+            try:
+                return compile_sock(P, inner, kind, depth), kind
+            finally:
+                group_ctx.pop()
+        if t == "TEX_COORD":
+            if name == "Object":
+                P.stat["program_orco"] = True
+                return P.emit("orco"), "vector"
+            if name == "Generated":
+                return generated(P), "vector"
+            if name == "UV":
+                return P.emit("uv"), "vector"
+            raise Unsupported(f"texture coordinate {name}")
+        if t == "UVMAP":
+            return P.emit("uv"), "vector"
+        if t == "NEW_GEOMETRY" and name == "Position":
+            # Blender's world position: the hit point (Mitsuba's frame, p = L b + T) taken back, b = L^T (p - T)
+            Li = np.asarray(L, float).T
+            return P.emit("affine " + P.emit("pos") + " " + " ".join(fnum(v) for v in Li.ravel()) + " " +
+                          " ".join(fnum(v) for v in -Li @ np.asarray(T, float))), "vector"
+        if t == "MAPPING":
+            return mapping_affine(P, n, c(n.inputs["Vector"], "vector")), "vector"
+        if t == "RGB":
+            return P.emit("const " + vec(n.outputs[0].default_value)), "color"
+        if t == "VALUE":
+            return P.emit("const " + fnum(n.outputs[0].default_value)), "float"
+        if t == "TEX_NOISE":
+            dims = {"2D": 2, "3D": 3}.get(n.noise_dimensions)
+            if dims is None or getattr(n, "noise_type", "FBM") != "FBM":
+                raise Unsupported(f"noise {n.noise_dimensions} {getattr(n, 'noise_type', '')}")
+            vs = node_input(n, "Vector")
+            x = c(vs, "vector") if skip_reroute(vs).is_linked else generated(P)
+            sc = skip_reroute(n.inputs["Scale"])
+            x = P.emit(f"vscale {x} {c(sc, 'float')}") if sc.is_linked else \
+                P.emit("affine " + x + " " + " ".join(fnum(v) for v in (np.eye(3) * float(sc.default_value)).ravel()) + " 0 0 0")
+            det, rough, lac, dist = (const_of(n.inputs[k]) for k in ("Detail", "Roughness", "Lacunarity", "Distortion"))
+            norm = int(bool(getattr(n, "normalize", True)))
+            return P.emit(f"noise {x} {dims} {fnum(det)} {fnum(rough)} {fnum(lac)} {fnum(dist)} {norm} {int(name == 'Color')}"), \
+                ("color" if name == "Color" else "float")
+        if t == "TEX_IMAGE":
+            if n.image is None or name != "Color":
+                raise Unsupported("image alpha or none")
+            co = coords_of(n)
+            if co is None:
+                raise Unsupported("image coordinates")
+            if co[1] != "UV":   # projected into the mesh's uv by the material's one projection (the mesh writer below)
+                if P.stat.setdefault("coord", co[1]) != co[1] or P.stat.setdefault("proj", co[2]) != co[2]:
+                    raise Unsupported("mixed image projections")
+            elif P.stat.setdefault("coord", "UV") != "UV":
+                raise Unsupported("mixed image coordinates")
+            path = image_file(n.image)
+            if path is None:
+                raise Unsupported("image data")
+            raw = not n.image.colorspace_settings.name.startswith("sRGB")
+            key = (path, tuple(np.round(np.array(co[0], float), 6)), raw)
+            if key not in ctex_ids:
+                tid = f"ctex_img_{len(ctex_ids)}"
+                ctex_ids[key] = tid
+                ctex_defs.append(tex_xml("x", path, co[0], raw, "  ").replace('<texture name="x" type="bitmap">',
+                                                                                f'<texture type="bitmap" id="{tid}">', 1))
+            tid = ctex_ids[key]
+            if tid not in P.imgs:
+                if len(P.imgs) >= 8:
+                    raise Unsupported("over 8 images")
+                P.imgs.append(tid)
+            return P.emit(f"img {P.imgs.index(tid)}"), "color"
+        if t == "ATTRIBUTE":
+            if n.attribute_type != "GEOMETRY" or not n.attribute_name:
+                raise Unsupported("attribute type")
+            k = attr_key(n.attribute_name)
+            P.stat.setdefault("program_attrs", {})[n.attribute_name] = k
+            r = P.emit(f"attr {k}")
+            if name == "Fac":
+                return P.emit(f"avg {r}"), "float"
+            return r, ("color" if name == "Color" else "vector")
+        if t == "HUE_SAT":
+            return P.emit(f"hsv {c(n.inputs['Hue'], 'float')} {c(n.inputs['Saturation'], 'float')} {c(n.inputs['Value'], 'float')} "
+                          f"{c(n.inputs['Fac'], 'float')} {c(n.inputs['Color'], 'color')}"), "color"
+        if t == "MIX_RGB":
+            fac = c(n.inputs["Fac"], "float")
+            return P.emit(f"mix {n.blend_type} {fac} {c(n.inputs['Color1'], 'color')} {c(n.inputs['Color2'], 'color')} "
+                          f"{int(n.use_clamp)}"), "color"
+        if t == "MIX":
+            dt = n.data_type
+            if dt == "RGBA":
+                fac = c(node_input(n, "Factor", "Factor_Float"), "float")
+                if n.clamp_factor:
+                    fac = P.emit(f"sat {fac}")
+                return P.emit(f"mix {n.blend_type} {fac} {c(node_input(n, 'A', 'A_Color'), 'color')} "
+                              f"{c(node_input(n, 'B', 'B_Color'), 'color')} {int(n.clamp_result)}"), "color"
+            if dt in ("FLOAT", "VECTOR"):
+                uniform = dt == "FLOAT" or n.factor_mode == "UNIFORM"
+                fac = c(node_input(n, "Factor", "Factor_Float" if uniform else "Factor_Vector"), "float" if uniform else "vector")
+                if n.clamp_factor:
+                    fac = P.emit(f"sat {fac}")
+                sfx = "Float" if dt == "FLOAT" else "Vector"
+                w = "float" if dt == "FLOAT" else "vector"
+                return P.emit(f"lerp {fac} {c(node_input(n, 'A', 'A_' + sfx), w)} {c(node_input(n, 'B', 'B_' + sfx), w)}"), w
+            raise Unsupported(f"mix {dt}")
+        if t == "MAP_RANGE":
+            if n.data_type != "FLOAT":
+                raise Unsupported("vector map range")
+            types = {"LINEAR": 0, "STEPPED": 1, "SMOOTHSTEP": 2, "SMOOTHERSTEP": 3}
+            ty = types[n.interpolation_type]
+            ins_ = [node_input(n, k, k2) for k, k2 in (("Value", "Value"), ("From Min", "From_Min"), ("From Max", "From_Max"),
+                                                         ("To Min", "To_Min"), ("To Max", "To_Max"), ("Steps", "Steps"))]
+            if ty >= 2 and (skip_reroute(ins_[1]).is_linked or skip_reroute(ins_[2]).is_linked):
+                raise Unsupported("smoothstep with linked edges")
+            regs = [c(s, "float") for s in ins_]
+            r = P.emit("maprange " + " ".join(regs) + f" {ty}")
+            if n.clamp and ty in (0, 1):
+                tmin, tmax = (const_of(s) for s in ins_[3:5])
+                r = P.emit(f"clamp {r} {fnum(min(tmin, tmax))} {fnum(max(tmin, tmax))}")
+            return r, "float"
+        if t == "MATH":
+            xs = [c(i, "float") for i in n.inputs[:3]]
+            r = P.emit(f"math {n.operation} {xs[0]} {xs[1]} {xs[2]}")
+            if n.use_clamp:
+                r = P.emit(f"sat {r}")
+            return r, "float"
+        if t == "VECT_MATH":
+            op = n.operation
+            a_, b_ = c(n.inputs[0], "vector"), c(n.inputs[1], "vector")
+            tab = {"ADD": "vadd", "SUBTRACT": "vsub", "MULTIPLY": "vmul"}
+            if op in tab:
+                return P.emit(f"{tab[op]} {a_} {b_}"), "vector"
+            if op == "SCALE":
+                return P.emit(f"vscale {a_} {c(n.inputs['Scale'], 'float')}"), "vector"
+            if op == "LENGTH":
+                return P.emit(f"vlength {a_}"), "float"
+            if op == "DOT_PRODUCT":
+                return P.emit(f"vdot {a_} {b_}"), "float"
+            raise Unsupported(f"vector math {op}")
+        if t == "VALTORGB":
+            ramp = n.color_ramp
+            table = [v for i in range(256) for v in list(ramp.evaluate(i / 255.0))[:4]]
+            P.ramps.append(table)
+            op = "ramp" if name == "Color" else "ramp_a"
+            return P.emit(f"{op} {c(n.inputs['Fac'], 'float')} {len(P.ramps) - 1} {int(ramp.interpolation != 'CONSTANT')}"), \
+                ("color" if name == "Color" else "float")
+        if t in ("SEPARATE_COLOR", "SEPRGB", "SEPXYZ", "SEPARATE_XYZ"):
+            if t == "SEPARATE_COLOR" and n.mode != "RGB":
+                raise Unsupported("separate HSV/HSL")
+            ch = {"Red": 0, "R": 0, "X": 0, "Green": 1, "G": 1, "Y": 1, "Blue": 2, "B": 2, "Z": 2}[name]
+            src = c(n.inputs[0], "vector" if "XYZ" in t else "color")
+            return P.emit(f"sep {src} {ch}"), "float"
+        if t in ("COMBINE_COLOR", "COMBRGB", "COMBXYZ", "COMBINE_XYZ"):
+            if t == "COMBINE_COLOR" and n.mode != "RGB":
+                raise Unsupported("combine HSV/HSL")
+            xs = [c(i, "float") for i in n.inputs[:3]]
+            return P.emit(f"comb {xs[0]} {xs[1]} {xs[2]}"), ("vector" if "XYZ" in t else "color")
+        if t == "INVERT":
+            return P.emit(f"invert {c(n.inputs['Fac'], 'float')} {c(n.inputs['Color'], 'color')}"), "color"
+        if t == "GAMMA":
+            return P.emit(f"gamma {c(n.inputs['Color'], 'color')} {c(n.inputs['Gamma'], 'float')}"), "color"
+        if t == "BRIGHTCONTRAST":
+            return P.emit(f"bc {c(n.inputs['Color'], 'color')} {c(n.inputs['Bright'], 'float')} {c(n.inputs['Contrast'], 'float')}"), "color"
+        if t == "RGBTOBW":
+            return P.emit(f"gray {c(n.inputs['Color'], 'color')}"), "float"
+        if t == "CLAMP":
+            v, lo, hi = (c(n.inputs[k], "float") for k in ("Value", "Min", "Max"))
+            if n.clamp_type == "RANGE":
+                lo, hi = P.emit(f"math MINIMUM {lo} {hi} 0"), P.emit(f"math MAXIMUM {lo} {hi} 0")
+            return P.emit(f"clamp {v} {lo} {hi}"), "float"
+        raise Unsupported(f"node {t}")
+
+    def program_xml(sock, name: str, kind: str, stat: dict, ind: str, squared: bool = False) -> str | None:
+        """``<texture name=.. type="cyclestex">`` for a socket with procedural nodes, or None (none, or a node the program
+        lacks: value_of's path)."""
+        if not has_procedural(sock):
+            return None
+        trial = dict(stat)
+        P = Prog(trial)
+        try:
+            out = compile_sock(P, sock, "color" if kind == "colour" else "float")
+        except (Unsupported, KeyError, AttributeError, IndexError) as e:
+            stat["procedural_fallback"] = f"{name}: {e}"[:120]
+            return None
+        stat.clear()
+        stat.update(trial)   # its coordinates and attributes, for the mesh writer
+        if not P.ins or out != f"%{len(P.ins) - 1}":
+            out = P.emit(f"const {out}")   # a constant or an earlier register as the result
+        if kind == "colour":
+            out = P.emit(f"sat {out}")
+        elif squared:   # roughness r (0..1) as the microfacet alpha r^2, at least ALPHA_MIN
+            r = P.emit(f"sat {out}")
+            r = P.emit(f"math MULTIPLY {r} {r} 0")
+            out = P.emit(f"math MAXIMUM {r} {fnum(ALPHA_MIN)} 0")
+        stat["program"] = stat.get("program", 0) + 1
+        refs = "".join(f'{ind}  <ref name="img{k}" id="{tid}" />\n' for k, tid in enumerate(P.imgs))
+        old = value_of(sock)   # the earlier evaluation (noise at its mean): what the raster preview shows
+        if P.imgs:
+            preview = f'{ind}  <ref name="preview" id="{P.imgs[0]}" />\n'
+        else:
+            pv = [0.5] * 3 if old is None else ([float(x) for x in np.asarray(old.a).reshape(-1, old.a.shape[-1]).mean(0)[:3]]
+                                                 if old.a is not None else [float(x) for x in (list(np.asarray(old.c).ravel()) * 3)[:3]])
+            preview = f'{ind}  <rgb name="preview" value="{rgb(pv)}" />\n'
+        ramps = ""
+        if P.ramps:
+            ramps = f'{ind}  <string name="ramps" value="{" ".join(fnum(v) for tbl in P.ramps for v in tbl)}" />\n'
+        return (f'{ind}<texture name="{name}" type="cyclestex">\n{ind}  <string name="program" value="{";".join(P.ins)}" />\n'
+                f'{refs}{preview}{ramps}{ind}</texture>\n')
+
     def emission_xml(color_sock, strength: float, ind: str) -> tuple[str, list] | None:
         """(the emitter's radiance element, its mean radiance) of an Emission colour socket. An image (a painting, a screen, a sign)
         is flattened to its mean: a textured area emitter makes Dr.Jit's frozen recording fail in the polarized CUDA variant
@@ -512,6 +872,11 @@ def run_inside(cfg: dict) -> None:
 
     def spec(sock, name: str, ind: str, kind: str, stat: dict, squared: bool = False):
         """A pplastic / conductor parameter of a socket: (xml, constant or None). ``kind``: colour | scalar."""
+        if cfg.get("procedural", True):
+            prog = program_xml(sock, name, kind, stat, ind, squared)
+            if prog is not None:
+                stat["textured"] = stat.get("textured", 0) + 1
+                return prog, None
         v = value_of(sock)
         if v is None:
             stat["unsupported"] = stat.get("unsupported", 0) + 1
@@ -739,12 +1104,16 @@ def run_inside(cfg: dict) -> None:
         _, first, inverse = np.unique(void, return_index=True, return_inverse=True)
         return first, inverse.ravel()
 
-    def write_ply(P, N, UV, tris) -> str:
+    def write_ply(P, N, UV, tris, extra=None, props=()) -> str:
+        """A binary PLY; ``extra`` (vertices x k) are vertex attributes named ``props`` (``orco_x`` ...: Mitsuba reads
+        ``<prefix>_x/y/z`` or ``_r/g/b`` as the mesh attribute ``vertex_<prefix>``, for cyclestex)."""
         nv, nf = len(P), len(tris)
+        extra_head = "".join(f"property float {p_}\n" for p_ in props)
         head = (f"ply\nformat binary_little_endian 1.0\nelement vertex {nv}\nproperty float x\nproperty float y\nproperty float z\n"
-                f"property float nx\nproperty float ny\nproperty float nz\nproperty float u\nproperty float v\n"
+                f"property float nx\nproperty float ny\nproperty float nz\nproperty float u\nproperty float v\n{extra_head}"
                 f"element face {nf}\nproperty list uchar uint vertex_indices\nend_header\n").encode()
-        vert = np.concatenate([P, N, UV], axis=1).astype("<f4").tobytes()
+        cols = [P, N, UV] + ([extra] if props else [])
+        vert = np.concatenate(cols, axis=1).astype("<f4").tobytes()
         face = np.empty(nf, dtype=[("n", "u1"), ("i", "<u4", 3)])
         face["n"], face["i"] = 3, tris
         data = head + vert + face.tobytes()
@@ -752,6 +1121,61 @@ def run_inside(cfg: dict) -> None:
         if not (assets / name).exists():
             (assets / name).write_bytes(data)
         return f"assets/{name}"
+
+    def mesh_extra_props(mstat: dict) -> list[str]:
+        """The vertex attributes a material's cyclestex programs read (program_xml): PLY property names."""
+        props = []   # (Object and Generated coordinates are folded into the program per object: place_program)
+        for _, k in sorted((mstat.get("program_attrs") or {}).items()):
+            props += [f"{k}_r", f"{k}_g", f"{k}_b"]
+        return props
+
+    def mesh_extra_columns(mstat: dict, me, co, lv, flat) -> "np.ndarray":
+        """Those attributes per written corner: Object coordinates (the mesh's own, Blender's frame), Generated (them over
+        the mesh's bounds, Blender's auto texture space) and colour or vector attributes (point or corner domain; 0 when
+        the mesh lacks one, as Cycles reads a missing attribute)."""
+        cols = []
+        for name, _ in sorted((mstat.get("program_attrs") or {}).items(), key=lambda kv: kv[1]):
+            a = me.attributes.get(name)
+            vals = np.zeros((len(flat), 3))
+            if a is not None and a.domain in ("POINT", "CORNER") and len(a.data):
+                if a.data_type in ("FLOAT_COLOR", "BYTE_COLOR"):
+                    arr = np.empty(len(a.data) * 4, np.float32)
+                    a.data.foreach_get("color", arr)
+                    arr = arr.reshape(-1, 4)[:, :3]
+                elif a.data_type == "FLOAT_VECTOR":
+                    arr = np.empty(len(a.data) * 3, np.float32)
+                    a.data.foreach_get("vector", arr)
+                    arr = arr.reshape(-1, 3)
+                elif a.data_type == "FLOAT":
+                    arr = np.empty(len(a.data), np.float32)
+                    a.data.foreach_get("value", arr)
+                    arr = np.repeat(arr[:, None], 3, axis=1)
+                else:
+                    arr = None
+                if arr is not None:
+                    vals = arr[flat] if a.domain == "CORNER" else arr[lv[flat]]
+            cols.append(vals)
+        return np.concatenate(cols, axis=1) if cols else np.zeros((len(flat), 0))
+
+    def place_program(bsdf: str, W, co) -> str:
+        """A material's cyclestex programs for one object: Blender's Object coordinates (``orco``) and Generated (``attr
+        gen``) as the hit position through the object's inverse transform (``opos``), so the renderer reads no per-mesh
+        attribute (a dispatch over every shape at each lookup: PH33's first frame took 300 s, a 16-spp frame 2 s)."""
+        if "cyclestex" not in bsdf:
+            return bsdf
+        Wi = np.linalg.inv(np.asarray(W, float)[:3, :3])
+        Lt = np.asarray(L, float).T
+        Mo = Wi @ Lt                                    # p (Mitsuba) -> Blender world -> the object's own frame
+        to = -Mo @ np.asarray(T, float) - Wi @ np.asarray(W, float)[:3, 3]
+        lo_, hi_ = co.min(0), co.max(0)
+        D = np.diag(1.0 / np.maximum(hi_ - lo_, 1e-9))
+        opos = lambda M, t: "opos " + " ".join(f"{float(v):.7g}" for v in list(M.ravel()) + list(t))
+        o_ins, g_ins = opos(Mo, to), opos(D @ Mo, D @ (to - lo_))
+
+        def prog(m):
+            ins = [o_ins if i == "orco" else g_ins if i == "attr gen" else i for i in m.group(2).split(";")]
+            return m.group(1) + ";".join(ins) + m.group(3)
+        return re.sub(r'(<string name="program" value=")([^"]*)(")', prog, bsdf)
 
     shapes_xml: list[str] = []
     used_ids: set[str] = set()
@@ -866,7 +1290,8 @@ def run_inside(cfg: dict) -> None:
                     break
                 _, em_ = material(mat_)
                 ms_ = report["materials"].get(mat_.name, {})
-                if em_ is not None or ms_.get("coord") == "WORLD" or ms_.get("alpha_texture"):
+                if em_ is not None or ms_.get("coord") == "WORLD" or ms_.get("alpha_texture") or mesh_extra_props(ms_) or \
+                        ms_.get("program_orco") or ms_.get("program_gen"):   # (per-object programs: place_program)
                     grp = False
                     break
             obj_parts: list = []
@@ -881,6 +1306,7 @@ def run_inside(cfg: dict) -> None:
                 N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-12)
                 mat = slots[min(k, len(slots) - 1)]
                 bsdf, emission = material(mat)
+                bsdf = place_program(bsdf, W, co)
                 mstat = report["materials"].get(mat.name, {}) if mat else {}
                 coord = mstat.get("coord", "UV")
                 if coord in ("OBJECT", "GENERATED", "WORLD") and mstat.get("proj"):
@@ -916,19 +1342,22 @@ def run_inside(cfg: dict) -> None:
                     ul = loc[f_]
                     obj_parts.append((write_ply(ul[:, :3], ul[:, 3:6], ul[:, 6:8], inv_.reshape(-1, 3)), bsdf))
                     continue
-                data = np.concatenate([P, N, uvs], axis=1).astype(np.float32)
+                xprops = mesh_extra_props(mstat)
+                xcols = mesh_extra_columns(mstat, me, co, lv, flat) if xprops else np.zeros((len(P), 0))
+                data = np.concatenate([P, N, uvs, xcols], axis=1).astype(np.float32)
                 first, inverse = weld(data)
                 tris = inverse.reshape(-1, 3)
                 u = data[first]
-                if len(u) == 4 and mat is not None and report["materials"].get(mat.name, {}).get("alpha_texture") and mat.name in alpha_of:
+                if len(u) == 4 and not xprops and mat is not None and report["materials"].get(mat.name, {}).get("alpha_texture") and mat.name in alpha_of:
                     cut = cut_quad(u, alpha_of[mat.name])
                     if cut is not None:
                         u, tris, n_quads = cut
                         bsdf, emission = material(mat, cutout=True)
+                        bsdf = place_program(bsdf, W, co)
                         report["cutouts"] = report.get("cutouts", 0) + 1
                         report["cutout_quads"] = report.get("cutout_quads", 0) + n_quads
                 digits = None
-                if emission and mat is not None and mat.name in emission_img and len(u) == 4:
+                if emission and not xprops and mat is not None and mat.name in emission_img and len(u) == 4:
                     # a lit sign (the room numerals, strength 14): the plate stays dark, the bright texels glow as opaque rectangles cut
                     # from the image (a textured emitter breaks Dr.Jit's frozen recording), on both sides as Cycles' Emission is
                     pic, strength = emission_img[mat.name]
@@ -939,7 +1368,7 @@ def run_inside(cfg: dict) -> None:
                         digits = (cut[0], cut[1], [float(x) * strength for x in pic.a[on].mean(0)])
                         bsdf, emission = '    <bsdf type="diffuse">\n      <rgb name="reflectance" value="0.02 0.02 0.02" />\n    </bsdf>\n', None
                         report["glowing_cutouts"] = report.get("glowing_cutouts", 0) + 1
-                path = write_ply(u[:, :3], u[:, 3:6], u[:, 6:8], tris)
+                path = write_ply(u[:, :3], u[:, 3:6], u[:, 6:8], tris, u[:, 8:], xprops)
                 sid = unique_id(o.name if len(parts) == 1 else f"{o.name}__part_{k}_")
                 lo, hi = u[:, :3].min(0), u[:, :3].max(0)
                 note_xml = note(sid, o.name, mat.name if mat else "default", [float((lo[0] + hi[0]) / 2), float((lo[2] + hi[2]) / 2)],
@@ -1069,7 +1498,10 @@ def run_inside(cfg: dict) -> None:
             keep.append(f'  <emitter type="directional">\n    <vector name="direction" x="{f(travel[0])}" y="{f(travel[1])}" z="{f(travel[2])}" />\n'
                         f'    <rgb name="irradiance" value="{rgb(col)}" />\n  </emitter>')
             report["suns"] = report.get("suns", 0) + 1
-    xml = '<scene version="3.0.0">\n' + "\n".join(keep) + "\n" + "".join(shapes_xml) + "".join(lights_xml) + "\n</scene>\n"
+    # the image textures cyclestex programs read, declared once at the top (a texture nested in a texture would break the
+    # server's regex wrappers: nir_scene_text)
+    xml = ('<scene version="3.0.0">\n' + "\n".join(keep) + "\n" + "".join(ctex_defs) + "".join(shapes_xml) + "".join(lights_xml)
+           + "\n</scene>\n")
     (out / "base.xml").write_text(xml)
     # the viewer's bird's-eye map: the scene from above (orthographic, Cycles on the CPU), everything above a standing person's head hidden
     # (ceilings, roofs, tree crowns), around the author cameras; scene.json "map" gets the file and its bounds in the R2R frame the map draws

@@ -363,6 +363,14 @@ export LD_LIBRARY_PATH=/usr/lib/wsl/lib:$LD_LIBRARY_PATH
 * **`path_nocaustics` `unpolarized`** (2026-11-26): in a polarized variant the path carries the light's intensity alone (R, G, B and the near-infrared lane), each BSDF and emitter value its Mueller matrix's (0, 0) entry, no basis rotations; the result is a depolarizer (S0, zero S1 to S3). No BSDF changes: Dr.Jit leaves the BSDF and emitter call outputs nothing reads out of the kernel. REF_CS02 512 x 384, 16 spp, same seeds: GPU 5.5 ms (cuda_rgbn 5.4 ms, polarized 67.1 ms), frozen replay 7.8 / 9.3 / 64.3 ms; S0 within 0.04% of cuda_rgbn per lane. The server then renders its `rgb` mode on the polarized scene (`shared_rgb`): one scene on the GPU for polarized and unpolarized cameras, one load, recordings of one scene; switching polarization after both are recorded takes a second.
 * `path_nocaustics` `hidden` and `hidden_specular`: lights a camera ray (and, for `hidden_specular`, a non-diffuse bounce) passes through, Blender's light visibility switches.
 * Two 3.9.1 build fixes: the `batch` sensor's traversal also registers `m_last_index`, and a build without `_ad_` variants links `drjit-extra`.
+* **`path_nocaustics` light grid** (2026-11-28): the scene's lights picked per place instead of once for the whole building. The server
+  gives the integrator a 1 m grid of alias tables (`grid_meta`, `grid_pdf`, `grid_prob`, `grid_alias`, `grid_lut`; `build_light_grid`);
+  next-event estimation draws the light from the hit point's cell and the emitter-hit MIS uses the same pmf. See *Mitsuba against Cycles*.
+* **`path_nocaustics` `hidden_tab`** (2026-11-28): the hidden lights as a table the server writes (shape registry id -> hidden), not a
+  comparison with each one. The comparisons wrote registry ids into the render kernel; with Mitsuba's parallel XML load those ids
+  changed from run to run, so did the kernel's code, and its compiled form never came from the cache (see *First frame*).
+* **`cyclestex`** (2026-11-28, `mitsuba/cyclestex.cpp`): Blender's texture nodes evaluated per lookup with Cycles' own functions. See
+  *Procedural materials*.
 
 ```bash
 git clone --recursive --branch v3.9.1 https://github.com/mitsuba-renderer/mitsuba3 mitsuba3-3.9.1
@@ -622,6 +630,17 @@ python tools/benchmark_modes.py --pack packs/opticalnav-v0.2 --scene infinigen_a
     --modes rgb,polar --spp 128,256,512,1024,2048 --denoise off,on --frames 3 --out bench.json
 ```
 
+### First frame
+
+A scene's first frame is its load, the render kernel's compile and the frozen recording. The compile dominated (PH33: 6 s, 16–23 s with
+procedural materials) and repeated on every server start: the kernel's code changed from run to run (hidden lights compared by registry
+id, and Mitsuba's parallel XML load giving objects run-dependent ids), so neither Dr.Jit's nor OptiX's cache (`~/.drjit`) ever had it.
+With `hidden_tab` and a one-thread load (`OPTICALNAV_LOAD_PARALLEL=0`, the default, about 3 s slower to load) PH33's first frame is 15 s
+from the second start on (compile 0.13 s), 35 s before; a new scene or material combination still compiles once (25–40 s). What is left:
+Mitsuba parsing about 6 s, Python setup (light grid, hidden shapes, weights) about 2.5 s, tracing and two recordings about 4 s. To see a
+first frame's parts: start the server with `--kernel-history` and read `compile_s` in `X-Render-Timing`; `OPTICALNAV_PRINT_IR=1` writes
+every kernel's code to the log (diff two runs to find what changes a kernel).
+
 ### Pipelining and the frame-rate ceiling
 
 ![Frame rate by samples per pixel: measured, estimated overlap ceiling, GPU limit, and measured with pipelining](docs/media/fps_by_spp.png)
@@ -856,7 +875,7 @@ Then restart the render server (it reads the pack's scenes at start) and pick th
 
 * **Meshes**: evaluated, triangulated, split by material slot, into the Mitsuba world (`(bx + ox, bz + oz, oy - by)`), welded, binary PLY.
 * **Materials** (from the Principled BSDF's values, not from names): `pplastic` (alpha = roughness squared, written here: the server does not apply `--alpha-power` to `blend_direct_v1` scenes), `roughconductor` for metallic >= 0.95 (eta and k from the base colour, Gulbrandsen), a `blendbsdf` of the two for a metallic map or a middle value, `dielectric` / `roughdielectric` for transmission >= 0.5, under `normalmap` (the author's own normal image), `mask` and `twosided`. Emission shaders become area emitters on their shapes.
-* **Node graphs are evaluated, not baked**: an Image Texture seen through Mapping, HSV, Mix, Math, Map Range, Invert, Brightness/Contrast, Color Ramp ... is computed from the image's pixels (numpy); a noise texture counts as its mean. A texture on **Object** or **Generated** coordinates (PH19's wall and floor: Object coordinates through a Mapping) gets its uv from the vertex's object coordinates, with the Mapping as the bitmap's `to_uv`. Mitsuba's PLY loader does not flip v and its images run top down: every `to_uv` includes v' = 1 - v (found on the "16" graffiti: IoU 0.95 against Cycles, 0.35 without).
+* **Node graphs are evaluated, not baked**: an Image Texture seen through Mapping, HSV, Mix, Math, Map Range, Invert, Brightness/Contrast, Color Ramp ... is computed from the image's pixels (numpy). A graph with a procedural texture (Noise) or a colour attribute is written as a `cyclestex` program instead (see *Procedural materials*); a graph with a node the program does not have keeps the numpy path, where a noise texture counts as its mean (`procedural_fallback` in the report). A texture on **Object** or **Generated** coordinates (PH19's wall and floor: Object coordinates through a Mapping) gets its uv from the vertex's object coordinates, with the Mapping as the bitmap's `to_uv`. Mitsuba's PLY loader does not flip v and its images run top down: every `to_uv` includes v' = 1 - v (found on the "16" graffiti: IoU 0.95 against Cycles, 0.35 without).
 * **Instances.** The evaluated depsgraph's instances are exported, not just `scene.objects`: trees, vines and grass are leaf and branch objects instanced on the vertices of a parent (PH37: 1,976 of them; without them the scene had no vegetation). A mesh used three or more times and of at least `--instance-min-polys` polygons becomes one Mitsuba `shapegroup` holding all its material parts, with one `instance` (matrix) per use: PH37's two tree meshes (29,000 polygons, 986 uses) are 29 M of 30 M triangles expanded, 1.0 M as a group. Dr.Jit's frozen recording traces every top-level shape (about 450 s for 8,000 shapes, 46 s for 1,100), so small repeated meshes are expanded instead (Mitsuba merges meshes of one material); mirrored copies, emitters, alpha cutouts and world-space textures stay separate shapes. A roughness under 0.1 (a puddle's 0.02) is floored to alpha 0.01 (`ALPHA_MIN`).
 * **BOX projection** (PH33's brick, tiles, doors, carpet; PH19's wall and floor): an Image Texture on Object coordinates with projection BOX looks the image up by the axis pair of the surface's dominant normal axis (x -> (y, z), y -> (x, z), z -> (y, x), as Cycles does). The Mapping node's 3D scale, rotation and location are applied to the vertex's object coordinates first, per triangle; the uv written is the result. (FLAT, 28 textures of PH33: (x, y).) One mesh may cover a whole floor of walls (PH33's brick: x 4 to 27.5 m, y -1.5 to 26 m), which is why the importer needed a per-object bake of it.
 * **BOX axes measured, not remembered**: on a cube in Cycles with a u = R / v = G gradient image, seen from outside u grows to the right: +x u = +y, -x u = -y, +y u = -x, -y u = +x, +z u = -y, -z u = +y; v = z on the x and y faces, x on the z faces (three faces had the wrong sign before: mirrored textures).
@@ -867,7 +886,7 @@ Then restart the render server (it reads the pack's scenes at start) and pick th
 * **Coordinates a texture is looked up by**: UV (and the UV Map node), Object, Generated, and the Geometry node's Position (world space; the alley scene PH24's brick, asphalt and plaster use it: without it they were white).
 * **Lights the camera does not see.** Every Blender light of PH19 and PH33 (32 area lights, 22 spots) has Ray Visibility > Camera off: Cycles shows no panel on the ceiling, only the light. The importer made visible emitter boxes of them (white squares under every ceiling). The converter names such a light `light_hidden_<i>_<name>`, and for `blend_direct_v1` scenes the server's `hidden` prefix is `light_hidden_` (camera rays pass through, the light still lights the room; the importer's scenes keep `light_softbox_`).
 * **A lit sign** (an image Emission stronger than `--print-max-strength`, the room numerals at 14): the plate stays dark, the texels above half the image's peak glow as opaque rectangles cut from the image, on both sides (`glowing_cutouts`).
-* **Lights** keep the importer's box format and `metadata.light`, so the server's lamp and Blender-power logic reads them unchanged.
+* **Lights** keep the importer's box format and `metadata.light` (now with `basis`: the light's own axes in the scene's frame); the server turns each box into the light's own kind when it loads the scene (`boxes_at_blender_power`): an area light keeps its size, shape and the way it faces; a spot becomes Mitsuba's `spot` (intensity `W / (4 pi)`, the cone's half angle as `cutoff_angle`, `beam_width` where Cycles' `spot_blend` edge reaches full); a point light a `point`, or a glowing sphere when it has a radius. A sun gets no box (it is the `directional` emitter; the server drops the box older conversions wrote).
 
 **Blender's light power, measured.** Against Cycles (a lone light over a Lambertian plane, world black): an area light's radiance is `W / (pi A)` (disk, square and rectangle all within 1% of it), a point or spot light's intensity `W / (4 pi)` W/sr, a sun's irradiance its strength. The formulas the server used for the importer's scenes are `W / (pi^2 A)` and `W / (4 pi^2)`, pi times too weak; the fill softboxes and the sky hid it there, and those scenes keep them (their fill gain and sky were tuned against them). Scenes with the protocol `blend_direct_v1` get `watt_gain = pi`. A closed 6 x 6 m room with one 45 W disk: Mitsuba / Cycles 0.28 before, 0.81 to 0.92 after; PH19's median radiance over four poses: 1.19 to 1.28 times Cycles' (the importer's pack: 1.4 to 4.5 times).
 
@@ -878,6 +897,68 @@ A Blender light whose Ray Visibility has Camera, Glossy and Transmission all off
 build target `path_nocaustics` in the Mitsuba 3.9.1 tree) makes such a shape invisible to the camera and to any ray whose last bounce
 was not diffuse (mirror, metal, glass, rough glossy), front and back; it still lights the room. Lights with only Camera off stay
 `light_hidden_` (still seen in reflections, like Blender). A server on an older plugin loads without the option (the squares show).
+
+## Mitsuba against Cycles
+
+Measured on PH33 (and CS02, PH27) with the scene's `.blend` rendered by the Cycles backend at the same pose. The noise figure is the
+relative MSE of the luminance against the engine's own 4096-spp mean, floored at (0.1 x the image mean)^2 (a fixed floor made it depend
+on the image's exposure).
+
+**Light sampling.** 58 % of PH33's light comes from three LED-strip meshes spanning the building (27 x 26 m); one emitter each, most light
+samples went to a strip in another corridor. Three changes, each unbiased (the mean stays): emitting meshes over 2 m are cut into 1 m pieces
+(`split_emitter_meshes`, `<id>__e<k>`, cached), the lights are weighted by their distance to the camera (`aim_emitter_weights`), and the
+integrator picks each light sample from the hit point's 1 m grid cell (light grid, build b7). Switches: `OPTICALNAV_SPLIT_EMITTERS=0`,
+`OPTICALNAV_VIEW_EMITTER_WEIGHTS=0`, `OPTICALNAV_LIGHT_GRID=0`.
+
+| PH33, server camera | 16 spp | 64 spp |
+|---|---:|---:|
+| Mitsuba before | 1.46 | 0.35 |
+| + meshes cut, camera-distance weights | 0.87 | 0.21 |
+| + light grid | 0.66 | 0.16 |
+| Cycles (no denoiser) | 0.57 | 0.08 |
+
+![PH33 at 16, 64 and 4096 spp: Mitsuba before, Mitsuba with the light grid, Cycles](docs/media/mitsuba_light_grid_noise.jpg)
+
+With the viewer's denoiser (on from 64 spp), the order turns: at 64 spp Mitsuba + denoiser 0.008 (69 ms) against Cycles + denoiser 0.048
+(175 ms; its 64-spp fireflies smear into orange blots).
+
+![PH33 at 64 spp, with and without the denoiser, against each engine's reference](docs/media/mitsuba_cycles_64spp_denoise.jpg)
+
+**Lights.** Every Blender light became a 0.6 m square facing down; the server then made a spot a 5 cm disk inside a black tube (a real
+object: shadows, reflections, a hard edge). With spots and points as Mitsuba's own lights and area lights facing their own way (above), PH33's
+brightness against Cycles went from 1.15–1.26 to 0.92–1.00 and its blue excess (the 1000 W blue spots: B 1.37–1.58 x) is gone; CS02's three
+spawn views read 0.96 / 1.03 / 1.13, PH27's 0.86 / 0.93 / 0.94.
+
+![PH33: Mitsuba with the spot as a disk in a tube, with Mitsuba's spot, and Cycles](docs/media/mitsuba_lights_before_after.jpg)
+
+### Procedural materials (`cyclestex`)
+
+Blender's floors, walls and bricks are image textures under room-sized procedural layers: PH33's floor is a tile image times a Noise
+(scale 0.5, stains) times a colour attribute (grime), mixed toward a dark, smooth colour by a second Noise (scale 1.6: wet patches, a low
+roughness). The converter used to count every Noise as its mean (0.5) and an attribute as its average, so only the tile repeated, with
+no stains and no wet sheen (and no warning).
+
+`mitsuba/cyclestex.cpp` is a Mitsuba texture that evaluates the node graph the converter writes as a program (`op arg ...;` per node),
+with Cycles' own functions taken from the kernel sources Blender ships (`scripts/addons_core/cycles/source/kernel/svm`, Apache-2.0; Perlin
+noise from OSL, BSD-3-Clause): Noise (2D/3D FBM, distortion, colour), Map Range, Mix (every blend), Math, Color Ramp (Blender's 256-entry
+table), Hue/Saturation, Mapping, Separate/Combine, Invert, Gamma, Brightness/Contrast, Clamp, Vector Math, Image and Attribute. The graph is
+fixed per material, so the list is walked once while the kernel is traced: every node is plain Dr.Jit arithmetic in the render kernel.
+Object and Generated coordinates are written per object as the hit position through the object's inverse transform (`opos`); a first
+version read them as a mesh attribute, which is a dispatch over every shape of the scene at each lookup (PH33: first frame 300 s, a frame
+2 s). A pushed object's procedural pattern therefore stays where the object was converted.
+
+* Against Blender (a Noise Texture rendered on a plane, read at pixel centres): correlation 0.999999, mean difference 0.00002
+  (`tests/test_cyclestex.py`).
+* PH33's floor pattern against Cycles (band-pass correlation of the floor): 0.950 -> 0.976 at the stains' scale, 0.944 -> 0.973 finer.
+* Cost (PH33 floor view, 512 x 384, 16 spp): rgb 24 -> 51 ms, polar 139 -> 183 ms.
+* Polarization: the wet patches are smooth, so they reflect polarized: the floor's mean DoLP 0.21 -> 0.30, its 95th percentile 0.40 -> 0.67;
+  the 16-spp DoLP error rises 0.106 -> 0.134 (Cycles renders no polarization to compare with).
+* `OPTICALNAV_PROCEDURAL=0` loads the scene with each program's preview (its image or mean colour) instead; the raster and solid previews
+  always show the preview. A Mitsuba build without the plugin needs that switch.
+
+![PH33: Mitsuba before (noise as its mean), with cyclestex, and Cycles](docs/media/mitsuba_procedural_before_after.jpg)
+
+![PH33 polarized: S0, DoLP and AoLP without and with the procedural layers](docs/media/mitsuba_procedural_polar.jpg)
 
 ## Scenes straight from `.blend` files
 

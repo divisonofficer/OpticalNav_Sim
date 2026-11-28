@@ -307,6 +307,28 @@ NIR_DEFAULTS = {"led": 0.0, "incandescent": 0.45, "daylight": 0.75}
 LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
 
 
+PROCEDURAL = os.environ.get("OPTICALNAV_PROCEDURAL", "1") != "0"
+LOAD_PARALLEL = os.environ.get("OPTICALNAV_LOAD_PARALLEL", "0") != "0"   # see Resident: a cached render kernel
+_CYCLESTEX = re.compile(r'<texture name="([a-z_]+)" type="cyclestex">(.*?)</texture>', re.S)
+
+
+def procedural_off_text(text: str) -> str:
+    """Every ``cyclestex`` texture (tools/blend_to_pack.py's procedural nodes) replaced by its preview: the image it reads
+    (a reference) or its mean colour; a roughness slot (``alpha``) by its preview's level squared, at least 0.01 (the
+    converter's alpha). The look before cyclestex, for speed comparisons and builds without the plugin."""
+    def one(m):
+        name, body = m.group(1), m.group(2)
+        ref = re.search(r'<ref name="preview" id="([^"]+)"\s*/>', body)
+        col = re.search(r'<rgb name="preview" value="([^"]+)"', body)
+        level = float(np.mean([float(v) for v in col.group(1).split()])) if col else 0.5
+        if name == "alpha":
+            return f'<float name="alpha" value="{max(level * level, 0.01):.5f}" />'
+        if ref:
+            return f'<ref name="{name}" id="{ref.group(1)}" />'
+        return f'<rgb name="{name}" value="{col.group(1) if col else "0.5 0.5 0.5"}" />'
+    return _CYCLESTEX.sub(one, text)
+
+
 def nir_scene_text(text: str) -> str:
     """Wrap every base-colour slot in an ``rgb2nir`` texture switched by one shared ``nir_band`` value, so
     the loaded scene renders the visible or the pseudo near-infrared band (robomituba's pseudo_nir_albedo,
@@ -1838,6 +1860,8 @@ class Resident:
             shapes = "".join(m["xml"] for m in pool["mirrors"]) + "".join(g["xml"] for g in pool["glass"])
             text = text[:end] + pool["bsdf_xml"] + shapes + "\n" + text[end:]
             hideable |= {m["id"] for m in pool["mirrors"]} | {g["id"] for g in pool["glass"]}
+        if not PROCEDURAL:   # OPTICALNAV_PROCEDURAL=0: Blender's procedural nodes (cyclestex) off, their previews instead
+            text = procedural_off_text(text)
         if nir:  # base colours behind one visible / near-infrared switch (rgb2nir), lights per band (bandscale)
             text = band_lights_text(nir_scene_text(text), self.classes, self.groups)
         text, self.env_original = controllable_env(mi, text, xml.parent, blank_env_file(mi))
@@ -1853,7 +1877,9 @@ class Resident:
         self.instance_groups = instance_refs(text)   # instance id -> its shapegroup's id: the raster preview draws their meshes
         self.geometry_epoch = 0   # counts moves of bodies and pushed objects (set_bodies, set_objects): the raster preview follows
         with progress.watch_load(mi, text, self.name):
-            self.scene = mi.load_string(text)
+            # one thread (LOAD_PARALLEL=0): objects get their registry ids in file order, the same every load, and so
+            # does the render kernel (its dispatch tables follow those ids): its compiled form comes from the cache
+            self.scene = mi.load_string(text, parallel=LOAD_PARALLEL)
         # OPTICALNAV_UNIFORM_EMITTERS=1: Mitsuba's default, every emitter picked as often (for comparisons)
         self.emitter_weights = {} if os.environ.get("OPTICALNAV_UNIFORM_EMITTERS") else \
             emitter_power_weights(mi, self.scene, radiance)
@@ -2040,7 +2066,32 @@ class Resident:
                     inner["reference_axis"] = self.mi.ScalarVector3f(*spec["reference_axis"])
             self.integrators[key] = self.mi.load_dict(inner)
             self._give_light_grid(self.integrators[key])
+            if self.hidden:
+                self._give_hidden_tab(self.integrators[key], self.hidden,
+                                      HIDDEN_SPEC_PREFIX if self.hidden == HIDDEN_LIGHT_PREFIX and Resident.hidden_specular else "")
         return self.integrators[key]
+
+    def _give_hidden_tab(self, integrator, hidden: str, spec: str) -> bool:
+        """path_nocaustics's hidden shapes as a table (shape registry id -> 1 hidden, 3 hidden_specular too) instead of
+        its comparison with each one: those ids follow the scene's parallel load order, so the comparisons made the
+        render kernel's code, and its cache key, differ from run to run (every first frame compiled anew). A build
+        without ``hidden_tab`` keeps comparing. True when given."""
+        import drjit as dr
+        p = self.mi.traverse(integrator)
+        prefix = "integrator." if "integrator.hidden_tab" in p.keys() else ""
+        if prefix + "hidden_tab" not in p.keys():
+            return False
+        shapes = list(self.scene.shapes())
+        ids = np.array(dr.reinterpret_array(self.mi.UInt32, self.scene.shapes_dr()), np.int64)
+        tab = np.zeros(int(ids.max()) + 1 if len(ids) else 1, np.uint32)
+        for s, rid in zip(shapes, ids):
+            sid = s.id()
+            is_spec = bool(spec) and sid.startswith(spec)
+            if is_spec or sid.startswith(hidden):
+                tab[rid] = 3 if is_spec else 1
+        p[prefix + "hidden_tab"] = self.mi.UInt32(tab)
+        p.update()
+        return True
 
     def _give_light_grid(self, integrator) -> bool:
         """The scene's light grid (build_light_grid) into a path_nocaustics (inside its stokes wrapper or not); a build
@@ -3129,6 +3180,9 @@ class Renderer:
         # work. Off by default; --kernel-history turns it on for measurements (benchmark_modes, frame_overhead).
         self.kernel_history = bool(kernel_history)
         dr.set_flag(dr.JitFlag.KernelHistory, self.kernel_history)
+        if os.environ.get("OPTICALNAV_PRINT_IR"):   # every kernel's code into the log (finding what changes a kernel's hash)
+            dr.set_flag(dr.JitFlag.PrintIR, True)
+            dr.set_log_level(dr.LogLevel.Info)
         # ponytail: one render loop per server process; run one server per GPU to scale out.
         self.executor = MainThreadExecutor()
         self.max_resident = max(1, max_resident)

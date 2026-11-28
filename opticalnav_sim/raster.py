@@ -313,8 +313,12 @@ class RasterScene:
         """(atlas layer, None) for a bitmap, (None, rgbn values) for a constant, (None, None) if absent;
         and whether rgb2nir wraps it."""
         keys = params.keys()
-        wrapped = f"{prefix}.nested.data" in keys or f"{prefix}.nested.value" in keys
+        wrapped = any(k.startswith(f"{prefix}.nested.") for k in (f"{prefix}.nested.data", f"{prefix}.nested.value",
+                                                                     f"{prefix}.nested.preview.data", f"{prefix}.nested.preview.value")
+                      if k in keys)
         p = f"{prefix}.nested" if wrapped else prefix
+        if f"{p}.preview.data" in keys or f"{p}.preview.value" in keys:   # cyclestex: its preview (an image or a colour)
+            p = f"{p}.preview"
         if f"{p}.data" in keys:
             data = params[f"{p}.data"]
             index = data.array.index

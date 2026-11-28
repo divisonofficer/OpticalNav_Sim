@@ -176,6 +176,7 @@ public:
         cb->put("grid_prob", m_grid_prob, ParamFlags::NonDifferentiable);
         cb->put("grid_alias", m_grid_alias, ParamFlags::NonDifferentiable);
         cb->put("grid_lut", m_grid_lut, ParamFlags::NonDifferentiable);
+        cb->put("hidden_tab", m_hidden_tab, ParamFlags::NonDifferentiable);
     }
 
     void parameters_changed(const std::vector<std::string> & /*keys*/) override {
@@ -324,13 +325,31 @@ public:
             if (spec)
                 spec_shapes.push_back(shape.get());
         }
-        auto is_spec_hidden = [&spec_shapes](const ShapePtr &shape) {
+        /* With ``hidden_tab`` (the server's: shape registry id -> 1 hidden, 2 hidden_specular too) the test is a lookup;
+           the comparisons below wrote every hidden shape's registry id into the kernel, and those ids follow the order
+           the scene's shapes were created in (a parallel load): the kernel's code, so its hash, changed from run to run
+           and the compiled-kernel caches never hit (PH33: 6 s, with procedural textures 16 s, every first frame). */
+        bool use_tab = dr::is_jit_v<Float> && dr::width(m_hidden_tab) > 0;
+        auto tab_bits = [this](const ShapePtr &shape) -> UInt32 {
+            if constexpr (dr::is_jit_v<Float>) {
+                UInt32 id = dr::reinterpret_array<UInt32>(shape);
+                return dr::gather<UInt32>(m_hidden_tab, id, (id != 0u) && (id < (uint32_t) dr::width(m_hidden_tab)));
+            } else {
+                (void) shape;
+                return UInt32(0);
+            }
+        };
+        auto is_spec_hidden = [&spec_shapes, use_tab, &tab_bits](const ShapePtr &shape) {
+            if (use_tab)
+                return Mask((tab_bits(shape) & 2u) != 0u);
             Mask hit = false;
             for (const Shape *s : spec_shapes)
                 hit |= (shape == ShapePtr(s));
             return hit;
         };
-        auto is_hidden = [&hidden_shapes](const ShapePtr &shape) {
+        auto is_hidden = [&hidden_shapes, use_tab, &tab_bits](const ShapePtr &shape) {
+            if (use_tab)
+                return Mask((tab_bits(shape) & 1u) != 0u);
             Mask hit = false;
             for (const Shape *s : hidden_shapes)
                 hit |= (shape == ShapePtr(s));
@@ -788,6 +807,7 @@ public:
     // spatial light selection (grid_sample_emitter); m_grid_on once the server set the tables
     Float m_grid_meta, m_grid_pdf, m_grid_prob;
     UInt32 m_grid_alias, m_grid_lut;
+    UInt32 m_hidden_tab;   // shape registry id -> 1 hidden, 3 hidden_specular (the server's; empty: compare the shapes)
     bool m_grid_on = false;
     ScalarPoint3f m_grid_lo = ScalarPoint3f(0.f);
     ScalarFloat m_grid_cellsize = 1.f;
@@ -796,7 +816,7 @@ public:
     AssistMode m_assist_mode;
 
     MI_DECLARE_CLASS(PathNoCausticsIntegrator)
-    MI_TRAVERSE_CB(Base, m_grid_meta, m_grid_pdf, m_grid_prob, m_grid_alias, m_grid_lut)
+    MI_TRAVERSE_CB(Base, m_grid_meta, m_grid_pdf, m_grid_prob, m_grid_alias, m_grid_lut, m_hidden_tab)
 };
 
 MI_EXPORT_PLUGIN(PathNoCausticsIntegrator)

@@ -107,6 +107,12 @@ class _Materials:
                 v = _floats(el.get("value", "0.6"))
                 return tuple((v * 3)[:3]) if len(v) == 1 else tuple(v[:3])
             if el.tag == "texture":
+                if el.get("type") == "cyclestex":   # a procedural texture: its preview (an image it reads, or a colour)
+                    pr = el.find("ref[@name='preview']")
+                    if pr is not None and self.refs.get(pr.get("id")) is not None:
+                        el = self.refs[pr.get("id")]
+                    elif el.find("rgb[@name='preview']") is not None:
+                        return tuple(_floats(el.find("rgb[@name='preview']").get("value"))[:3])
                 f = el.find(".//string[@name='filename']")
                 raw = el.find(".//boolean[@name='raw']")
                 if f is not None:
@@ -155,6 +161,7 @@ class PackSolid:
         self.stamp = self.path.stat().st_mtime_ns
         root = ET.parse(self.path).getroot()
         refs = {e.get("id"): e for e in root.iter("bsdf") if e.get("id")}
+        refs.update({e.get("id"): e for e in root.findall("texture") if e.get("id")})   # cyclestex's images
         mats = _Materials(self.dir, refs)
         groups = {e.get("id"): e for e in root.iter("shape") if e.get("type") == "shapegroup"}
         meshes: dict = {}
