@@ -526,10 +526,18 @@ class Session:
         if not (1.0 <= kw["fps"] <= 60.0 and 16 <= kw["spp"] <= 4096 and 8 <= kw["sensor_spp"] <= 4096):
             raise ValueError("fps is 1..60, spp 16..4096, sensor_spp 8..4096")
         robot.recording = {"phase": "rendering", "done": 0, "frames": int(len(log) * robot.world.dt * kw["fps"]) + 1, "seconds": 0.0}
+        dataset = str(options.get("format") or "mp4") == "npz"   # robot_dataset: ground truth, odometry, IMU, sensor data
 
         def work() -> None:
             try:
-                out = robot_record.render(self, robot, log, **kw)
+                if dataset:
+                    from . import robot_dataset
+                    out = robot_dataset.collect(self, robot, log, name=kw["name"], camera_hz=float(options.get("camera_hz", 10.0)),
+                                                spp=kw["sensor_spp"], imu_hz=float(options.get("imu_hz", 100.0)),
+                                                images=bool(options.get("images", True)), sensors=kw["sensors"],
+                                                seed=int(options.get("seed", 0)))
+                else:
+                    out = robot_record.render(self, robot, log, **kw)
                 robot.recording = {"phase": "done", "file": out.name, "path": str(out), "frames": robot.recording.get("frames"),
                                    "seconds": robot.recording.get("seconds"), "size_mb": round(out.stat().st_size / 1e6, 2)}
             except Exception as exc:  # noqa: BLE001 - shown on the page
