@@ -1157,12 +1157,20 @@ def run_inside(cfg: dict) -> None:
             cols.append(vals)
         return np.concatenate(cols, axis=1) if cols else np.zeros((len(flat), 0))
 
-    def place_program(bsdf: str, W, co) -> str:
+    PROGRAM_OBJECTS_MAX = 16   # a material on more objects reads its Object coordinates in Blender's world instead
+
+    def place_program(bsdf: str, W, co, mat=None) -> str:
         """A material's cyclestex programs for one object: Blender's Object coordinates (``orco``) and Generated (``attr
         gen``) as the hit position through the object's inverse transform (``opos``), so the renderer reads no per-mesh
         attribute (a dispatch over every shape at each lookup: PH33's first frame took 300 s, a 16-spp frame 2 s)."""
         if "cyclestex" not in bsdf:
             return bsdf
+        if mat is not None and len(mat_users.get(mat.name, [])) > PROGRAM_OBJECTS_MAX:
+            # one program (one BSDF) for every user: per-object programs made CS02's 1,875 aluminium and ABS parts 1,586
+            # BSDFs, whose traced kernel took 20 GB of host memory. Its patterns are a grain (50 to 240 per metre), the same
+            # look in world coordinates; Generated over a unit box there
+            W = np.eye(4)
+            co = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]])
         Wi = np.linalg.inv(np.asarray(W, float)[:3, :3])
         Lt = np.asarray(L, float).T
         Mo = Wi @ Lt                                    # p (Mitsuba) -> Blender world -> the object's own frame
@@ -1306,7 +1314,7 @@ def run_inside(cfg: dict) -> None:
                 N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-12)
                 mat = slots[min(k, len(slots) - 1)]
                 bsdf, emission = material(mat)
-                bsdf = place_program(bsdf, W, co)
+                bsdf = place_program(bsdf, W, co, mat)
                 mstat = report["materials"].get(mat.name, {}) if mat else {}
                 coord = mstat.get("coord", "UV")
                 if coord in ("OBJECT", "GENERATED", "WORLD") and mstat.get("proj"):
@@ -1353,7 +1361,7 @@ def run_inside(cfg: dict) -> None:
                     if cut is not None:
                         u, tris, n_quads = cut
                         bsdf, emission = material(mat, cutout=True)
-                        bsdf = place_program(bsdf, W, co)
+                        bsdf = place_program(bsdf, W, co, mat)
                         report["cutouts"] = report.get("cutouts", 0) + 1
                         report["cutout_quads"] = report.get("cutout_quads", 0) + n_quads
                 digits = None
