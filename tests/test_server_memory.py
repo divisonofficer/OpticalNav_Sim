@@ -19,3 +19,21 @@ def test_last_abort_holds_for_a_while(tmp_path, monkeypatch):
     assert server.last_abort()["scan"] == "s"
     (tmp_path / "abort.json").write_text(json.dumps({"time": time.time() - server.ABORT_HOLD_S - 1, "scan": "s"}))
     assert server.last_abort() is None
+
+
+def test_switch_frees_the_other_by_need(monkeypatch):
+    mem = {"used": 0.2}
+    monkeypatch.setattr(server, "machine_memory", lambda: (mem["used"], 20.0))
+    need = server.SwitchNeed()
+    # never seen: half the machine assumed; 4 GB in use + 10 > 17 is false, 8 + 10 is true
+    assert not need.must_free_other("cycles", "small")
+    mem["used"] = 0.4
+    assert need.must_free_other("cycles", "small")
+    # seen: loading it took 2 GB, so 8 GB in use leaves room
+    need.begin("cycles", "small")
+    mem["used"] = 0.5
+    need.done("cycles", "small")
+    assert need.need[("cycles", "small")] >= 2.0 - 1e-6
+    mem["used"] = 0.4
+    assert not need.must_free_other("cycles", "small")
+    assert need.must_free_other("mitsuba", "small")   # per backend

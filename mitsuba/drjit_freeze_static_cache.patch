@@ -1,0 +1,1134 @@
+diff --git a/src/python/freeze.cpp b/src/python/freeze.cpp
+index 77387b2..7cd0032 100644
+--- a/src/python/freeze.cpp
++++ b/src/python/freeze.cpp
+@@ -1381,6 +1381,9 @@ void FlatVariables::traverse_with_registry(nb::handle h, TraverseContext &ctx) {
+ 
+         jit_log(LogLevel::Debug, "registry_bound=%u", registry_pointers.size());
+         jit_log(LogLevel::Debug, "layout_index=%u", this->layout.size());
++        // Remember what was traversed (used by the static cache)
++        this->registry_n_domains    = (uint32_t) domains.size();
++        this->registry_layout_index = layout_index_;
+         for (void *ptr : registry_pointers) {
+             jit_log(LogLevel::Debug, "ptr=%p", ptr);
+             if (!ptr)
+@@ -1403,6 +1406,7 @@ void FlatVariables::traverse_with_registry(nb::handle h, TraverseContext &ctx) {
+         jit_log(LogLevel::Debug, "}");
+ 
+         this->layout[layout_index_].num = num_fields;
++        this->registry_pointers = std::move(registry_pointers);
+     }
+ }
+ 
+@@ -1825,6 +1829,7 @@ nb::object FunctionRecording::record(nb::callable func,
+         {
+             TraverseContext ctx;
+             ctx.postponed = &postponed;
++            input_layout_offset = (uint32_t) out_variables.layout.size();
+             out_variables.traverse_with_registry(input, ctx);
+             out_variables.schedule_jit_variables(false, nullptr);
+         }
+@@ -1977,6 +1982,10 @@ nb::object FunctionRecording::replay(nb::callable func,
+             out_variables.release();
+             throw;
+         }
++
++        // Build the static cache (opt-in) while the outputs are still held
++        if (dryrun_success && frozen_func->static_cand_key)
++            frozen_func->static_build(this);
+     }
+ 
+     // out_variables is assigned by ``jit_record_replay``, which transfers
+@@ -1987,6 +1996,748 @@ nb::object FunctionRecording::replay(nb::callable func,
+     return output;
+ }
+ 
++// ---------------------------------------------------------------------------
++//  Static input cache (opt-in, see ``detail::StaticCache`` in freeze.h)
++// ---------------------------------------------------------------------------
++
++/// Global epoch: changing it invalidates the static cache of every frozen
++/// function (their next call takes the regular path).
++static uint64_t static_epoch_value = 0;
++
++void StaticCache::reset() {
++    if (!vars.empty() || !raw.empty()) {
++        state_lock_guard guard;
++        for (uint32_t index : vars)
++            jit_var_dec_ref(index);
++        for (uint32_t index : raw)
++            if (index)
++                jit_var_dec_ref(index);
++    }
++    key.reset();
++    recording = nullptr;
++    raw.clear();
++    vars.clear();
++    slot_refs.clear();
++    changes.clear();
++    written.clear();
++    is_written.clear();
++    slot_written.clear();
++    needs_cover = false;
++    write_units.clear();
++    write_unit_index.clear();
++    write_targets.clear();
++    valid = false;
++}
++
++void FrozenFunction::static_reset() {
++    if (static_cache)
++        static_cache->reset();
++}
++
++void FrozenFunction::static_drop_candidate() {
++    if (!static_cand_raw.empty()) {
++        state_lock_guard guard;
++        for (uint32_t index : static_cand_raw)
++            if (index)
++                jit_var_dec_ref(index);
++    }
++    static_cand_raw.clear();
++    static_cand_key.reset();
++}
++
++/// Objects with at most this many variables can be assigned after a fast
++/// replay if the function writes to them. Inputs written by the function that
++/// only lie in larger objects (e.g. a scene) must also be reachable through
++/// such a small object (e.g. the sensor, passed as an argument).
++static constexpr uint32_t static_small_object = 4096;
++
++/**
++ * After a replay (or the build call), set the cached state of the inputs the
++ * function writes to the replay outputs: their slot variable and their raw
++ * index (which the objects hold once assigned). Returns false if the result
++ * would not match the cached key (the cache must then be dropped).
++ */
++static bool static_apply_writes(StaticCache &c, const FlatVariables &out,
++                                uint32_t off) {
++    if (c.written.empty())
++        return true;
++    FlatVariables &key = *c.key;
++    bool ok = true;
++
++    // New variable per written slot (all positions of a slot are written,
++    // and must receive the same output)
++    tsl::robin_map<uint32_t, uint32_t, UInt32Hasher> slot_new;
++    for (uint32_t p : c.written) {
++        uint32_t s = key.layout[p].index;
++        uint32_t v = out.variables[out.layout[p + off].index];
++        auto [it, inserted] = slot_new.try_emplace(s, v);
++        if (!inserted && it->second != v)
++            ok = false;
++    }
++    tsl::robin_set<uint32_t, UInt32Hasher> seen;
++    for (auto [s, v] : slot_new) {
++        if (!seen.insert(v).second)
++            ok = false;
++        auto f = key.index_to_slot.find(v);
++        if (f != key.index_to_slot.end() && f->second != s &&
++            !slot_new.contains(f->second))
++            ok = false;
++        const VarLayout &vl = key.var_layout[s];
++        VarInfo info = jit_var_info(v);
++        uint32_t flags =
++            (info.size == 1 ? (uint32_t) LayoutFlag::SingletonArray : 0) |
++            (info.unaligned ? (uint32_t) LayoutFlag::Unaligned : 0);
++        if (info.state != VarState::Evaluated || vl.vt != info.type ||
++            vl.flags != flags || key.sizes[vl.size_index] != (uint32_t) info.size)
++            ok = false;
++    }
++
++    // Apply (even if not ok, so that the references stay consistent)
++    for (auto [s, v] : slot_new) {
++        uint32_t old = c.vars[s];
++        auto f = key.index_to_slot.find(old);
++        if (f != key.index_to_slot.end() && f->second == s)
++            key.index_to_slot.erase(f);
++    }
++    for (auto [s, v] : slot_new) {
++        uint32_t old = c.vars[s];
++        key.index_to_slot[v] = s;
++        c.vars[s] = v;
++        jit_var_inc_ref(v);
++        jit_var_dec_ref(old);
++    }
++    for (uint32_t p : c.written) {
++        uint32_t v = out.variables[out.layout[p + off].index];
++        jit_var_inc_ref(v);
++        jit_var_dec_ref(c.raw[p]);
++        c.raw[p] = v;
++    }
++    return ok;
++}
++
++void FrozenFunction::static_build(FunctionRecording *rec) {
++    std::shared_ptr<FlatVariables> key = static_cand_key;
++    const FlatVariables &in  = *key;
++    const FlatVariables &out = rec->out_variables;
++    const char *reason       = nullptr;
++
++    uint32_t off = rec->input_layout_offset;
++    size_t n     = in.layout.size();
++
++    const uint32_t unsupported = (uint32_t) LayoutFlag::GradEnabled |
++                                 (uint32_t) LayoutFlag::Postponed |
++                                 (uint32_t) LayoutFlag::Literal |
++                                 (uint32_t) LayoutFlag::Undefined;
++
++    drjit::vector<uint32_t> written, written_container;
++    if (off == UINT32_MAX || out.layout.size() < off ||
++        out.layout.size() - off != n || static_cand_raw.size() != n) {
++        reason = "the function changes the layout of its input";
++    } else {
++        uint32_t container = UINT32_MAX;
++        for (size_t p = 0; p < n; ++p) {
++            const Layout &a = in.layout[p];
++            const Layout &b = out.layout[p + off];
++            if (a.flags & unsupported) {
++                reason = "literal, undefined or gradient-enabled input";
++                break;
++            }
++            if (a.flags != b.flags || a.num != b.num) {
++                reason = "the function changes the layout of its input";
++                break;
++            }
++            if (!(a.flags & (uint32_t) LayoutFlag::JitIndex)) {
++                container = (uint32_t) p;
++                continue;
++            }
++            if (in.variables[a.index] != out.variables[b.index]) {
++                // The recording does not pass this input through: it has to
++                // be assigned after every replay.
++                written.push_back((uint32_t) p);
++                written_container.push_back(container);
++            }
++        }
++    }
++
++    // Plan the assignment of written inputs
++    drjit::vector<uint32_t> slot_refs, write_units;
++    tsl::robin_map<uint32_t, uint32_t, UInt32Hasher> write_unit_index;
++    bool needs_cover = false;
++    if (!reason) {
++        slot_refs.resize(in.variables.size(), 0);
++        for (size_t p = 0; p < n; ++p) {
++            const Layout &a = in.layout[p];
++            if (a.flags & (uint32_t) LayoutFlag::JitIndex)
++                slot_refs[a.index]++;
++        }
++
++        tsl::robin_map<uint32_t, uint32_t, UInt32Hasher> written_per_slot;
++        tsl::robin_set<uint32_t, UInt32Hasher> covered_slots;
++        for (size_t i = 0; i < written.size() && !reason; ++i) {
++            uint32_t p = written[i], cp = written_container[i];
++            written_per_slot[in.layout[p].index]++;
++            const Layout *cl = cp == UINT32_MAX ? nullptr : &in.layout[cp];
++            if (!cl || p > cp + cl->num || (cl->type.is_valid() &&
++                                            is_drjit_type(cl->type))) {
++                reason = "the function writes to a Dr.Jit array argument";
++                break;
++            }
++            if (cl->num <= static_small_object) {
++                covered_slots.insert(in.layout[p].index);
++                if (write_unit_index.try_emplace(cp, (uint32_t) write_units.size()).second)
++                    write_units.push_back(cp);
++            }
++        }
++        for (auto [s, count] : written_per_slot) {
++            if (reason)
++                break;
++            if (count != slot_refs[s])
++                reason = "the function writes to a variable that is shared "
++                         "with an input it does not write";
++            else if (!covered_slots.contains(s))
++                reason = "the function writes to an input reachable only "
++                         "through a large object (pass the object holding it, "
++                         "e.g. the sensor, as an argument)";
++        }
++        for (size_t i = 0; i < written.size() && !reason; ++i)
++            if (in.layout[written_container[i]].num > static_small_object)
++                needs_cover = true;
++        if (!reason && needs_cover && static_no_cover)
++            reason = "writes through a large object were not reflected "
++                     "before; disabled until clear()";
++    }
++
++    if (reason) {
++        static_last_reason = reason;
++        jit_log(LogLevel::Debug, "freeze(): static cache not built: %s",
++                reason);
++        return;
++    }
++
++    if (!static_cache)
++        static_cache = std::make_unique<StaticCache>();
++    StaticCache &c = *static_cache;
++    c.reset();
++
++    {
++        state_lock_guard guard;
++        for (uint32_t index : in.variables)
++            jit_var_inc_ref(index);
++    }
++    c.vars      = in.variables; // copy: ``in`` releases its own references
++    c.key       = key;
++    c.recording = rec;
++    c.raw       = std::move(static_cand_raw); // takes over the references
++    static_cand_raw.clear();
++    c.slot_refs = std::move(slot_refs);
++    c.written   = std::move(written);
++    c.write_units = std::move(write_units);
++    c.write_unit_index = std::move(write_unit_index);
++    c.write_targets.resize(c.write_units.size(), nullptr);
++    c.is_written.resize(n, 0);
++    c.slot_written.resize(c.vars.size(), 0);
++    for (uint32_t p : c.written) {
++        c.is_written[p] = 1;
++        c.slot_written[in.layout[p].index] = 1;
++    }
++    c.needs_cover = needs_cover;
++    c.out_offset = off;
++
++    // The objects now hold the outputs of this call at the written positions
++    if (!static_apply_writes(c, out, off)) {
++        c.reset();
++        static_last_reason = "written inputs do not keep their layout";
++        return;
++    }
++
++    c.epoch = static_epoch_value;
++    c.valid = true;
++    static_n_build++;
++    static_last_reason = "built";
++}
++
++namespace {
++
++/**
++ * Walks the input of a frozen function in the same order as
++ * ``FlatVariables::traverse_with_registry``, comparing its structure against
++ * the cached key and collecting leaves whose raw JIT index changed. Nothing
++ * is scheduled or allocated per leaf.
++ */
++struct StaticWalk {
++    StaticCache &c;
++    const FlatVariables &key;
++    uint32_t li = 0;
++    uint32_t depth = 0;
++    const char *fail = nullptr;
++    tsl::robin_map<const void *, nb::object, PointerHasher> visited;
++
++    StaticWalk(StaticCache &c) : c(c), key(*c.key) {}
++
++    bool set_fail(const char *reason) {
++        if (!fail)
++            fail = reason;
++        return false;
++    }
++
++    bool known_domain(const char *domain) const {
++        for (const std::string &d : key.domains)
++            if (d == domain)
++                return true;
++        return false;
++    }
++
++    /// One leaf at position ``li`` (mirrors ``traverse_ad_index``)
++    bool leaf(uint64_t index, const char *domain, uint32_t end) {
++        if (fail)
++            return false;
++        if (li >= end)
++            return set_fail("more variables than recorded");
++        const Layout &l = key.layout[li];
++        if (!(l.flags & (uint32_t) LayoutFlag::JitIndex))
++            return set_fail("layout mismatch (leaf)");
++        if ((index >> 32) && ad_grad_enabled(index))
++            return set_fail("gradient-enabled input");
++        uint32_t raw = (uint32_t) index;
++        if (!raw)
++            return set_fail("empty variable");
++        if (domain && domain[0] != '\0' && !known_domain(domain))
++            return set_fail("new call domain");
++        if (raw != c.raw[li])
++            c.changes.push_back({ li, raw, l.index, 0 });
++        li++;
++        return true;
++    }
++
++    /// A ``TraversableBase``: container node + leaves (mirrors ``traverse_cb``)
++    bool object(const drjit::TraversableBase *t) {
++        if (li >= key.layout.size())
++            return set_fail("layout mismatch (object)");
++        if (!c.write_units.empty()) {
++            auto it = c.write_unit_index.find(li);
++            if (it != c.write_unit_index.end())
++                c.write_targets[it->second] = (drjit::TraversableBase *) t;
++        }
++        const Layout &l = key.layout[li++];
++        uint32_t end = li + l.num;
++        if (end > key.layout.size())
++            return set_fail("layout mismatch (object)");
++
++        struct Payload {
++            StaticWalk *w;
++            uint32_t end;
++        } p{ this, end };
++
++        t->traverse_1_cb_ro(
++            (void *) &p,
++            [](void *p_, uint64_t index, const char *, const char *domain) {
++                if (!index)
++                    return;
++                Payload *p = (Payload *) p_;
++                p->w->leaf(index, domain, p->end);
++            });
++
++        if (fail)
++            return false;
++        if (li != end)
++            return set_fail("fewer variables than recorded");
++        return true;
++    }
++
++    /// Mirrors ``FlatVariables::traverse``
++    bool walk(nb::handle h) {
++        if (fail)
++            return false;
++        if (li >= key.layout.size())
++            return set_fail("layout mismatch");
++        if (depth >= 50)
++            return set_fail("recursion");
++        const Layout &l = key.layout[li++];
++
++        auto [it, inserted] = visited.try_emplace(h.ptr(), nb::borrow(h));
++        if (!inserted)
++            return (l.flags & (uint32_t) LayoutFlag::RecursiveRef)
++                       ? true
++                       : set_fail("aliasing changed");
++        if (l.flags & (uint32_t) LayoutFlag::RecursiveRef)
++            return set_fail("aliasing changed");
++
++        nb::handle tp = h.type();
++        if (!l.type.is(tp))
++            return set_fail("type changed");
++
++        depth++;
++        bool ok = true;
++        if (is_drjit_type(tp)) {
++            const ArraySupplement &s = supp(tp);
++            if (s.is_tensor) {
++                // (new reference, as in ``FlatVariables::traverse``)
++                nb::object array = nb::steal(s.tensor_array(h.ptr()));
++                auto full_shape  = nb::borrow<nb::tuple>(shape(h));
++                nb::list inner_shape;
++                for (size_t i = 1; i < full_shape.size(); i++)
++                    inner_shape.append(full_shape[i]);
++                if (!l.py_object.is_valid() ||
++                    !l.py_object.equal(nb::tuple(inner_shape)))
++                    ok = set_fail("tensor shape changed");
++                else
++                    ok = walk(array);
++            } else if (s.ndim != 1) {
++                Py_ssize_t len = s.shape[0];
++                if (len == DRJIT_DYNAMIC)
++                    len = s.len(inst_ptr(h));
++                if ((uint32_t) len != l.num)
++                    ok = set_fail("array length changed");
++                for (Py_ssize_t i = 0; ok && i < len; ++i)
++                    ok = walk(nb::steal(s.item(h.ptr(), i)));
++            } else {
++                const char *domain = nullptr;
++                nb::str domain_s;
++                if (s.is_class) {
++                    domain_s = nb::borrow<nb::str>(nb::getattr(h, "Domain"));
++                    domain   = domain_s.c_str();
++                }
++                ok = leaf(s.index(inst_ptr(h)), domain,
++                          (uint32_t) key.layout.size());
++            }
++        } else if (tp.is(&PyTuple_Type) || tp.is(&PyList_Type)) {
++            Py_ssize_t size = PySequence_Size(h.ptr());
++            if (size < 0 || (uint32_t) size != l.num)
++                ok = set_fail("sequence length changed");
++            for (Py_ssize_t i = 0; ok && i < size; ++i)
++                ok = walk(nb::steal(PySequence_GetItem(h.ptr(), i)));
++        } else if (tp.is(&PyDict_Type)) {
++            nb::dict dict = nb::borrow<nb::dict>(h);
++            if (dict.size() != l.num || l.fields.size() != l.num) {
++                ok = set_fail("dictionary size changed");
++            } else {
++                size_t i = 0;
++                for (auto [k, v] : dict) {
++                    const nb::object &f = l.fields[i++];
++                    if (f.ptr() != k.ptr() && !f.equal(k)) {
++                        ok = set_fail("dictionary keys changed");
++                        break;
++                    }
++                }
++                if (ok)
++                    for (auto [k, v] : dict) {
++                        ok = walk(v);
++                        if (!ok)
++                            break;
++                    }
++            }
++        } else if (nb::dict ds = get_drjit_struct(tp); ds.is_valid()) {
++            for (auto [k, v] : ds) {
++                ok = walk(nb::getattr(h, k));
++                if (!ok)
++                    break;
++            }
++        } else if (nb::object df = get_dataclass_fields(tp); df.is_valid()) {
++            for (nb::handle field : df) {
++                nb::object k = field.attr(DR_STR(name));
++                ok = walk(nb::getattr(h, k));
++                if (!ok)
++                    break;
++            }
++        } else if (auto traversable = get_traversable_base(h); traversable) {
++            ok = object(traversable);
++        } else if (auto cb = get_traverse_cb_ro(tp); cb.is_valid()) {
++            ok = set_fail("unsupported: Python traversal callback");
++        } else {
++            if (l.py_object.ptr() != h.ptr() &&
++                (!l.py_object.is_valid() || !l.py_object.equal(h)))
++                ok = set_fail("Python value changed");
++        }
++        depth--;
++        return ok;
++    }
++
++    /// Mirrors ``FlatVariables::traverse_with_registry`` (registry part)
++    bool registry() {
++        if (key.registry_layout_index == UINT32_MAX)
++            return true;
++        if (li != key.registry_layout_index)
++            return set_fail("layout mismatch (registry)");
++
++        drjit::vector<void *> ptrs;
++        for (uint32_t i = 0; i < key.registry_n_domains; ++i) {
++            const char *domain = key.domains[i].c_str();
++            uint32_t bound = jit_registry_id_bound(key.variant.c_str(), domain);
++            size_t offset  = ptrs.size();
++            ptrs.resize(offset + bound, nullptr);
++            jit_registry_get_pointers(key.variant.c_str(), domain,
++                                      &ptrs[offset]);
++        }
++        if (ptrs.size() != key.registry_pointers.size() ||
++            (ptrs.size() &&
++             memcmp(ptrs.data(), key.registry_pointers.data(),
++                    ptrs.size() * sizeof(void *)) != 0))
++            return set_fail("registry changed");
++
++        li++; // registry container node
++        for (void *ptr : ptrs) {
++            if (!ptr)
++                continue;
++            auto traversable = (drjit::TraversableBase *) ptr;
++            auto self        = traversable->self_py();
++            if (self) {
++                if (!walk(self))
++                    return false;
++            } else {
++                if (li >= key.layout.size() ||
++                    key.layout[li].type.ptr() != Py_None)
++                    return set_fail("layout mismatch (registry object)");
++                if (!object(traversable))
++                    return false;
++            }
++        }
++        return true;
++    }
++};
++
++} // namespace
++
++bool FrozenFunction::static_try_fast(nb::dict input, nb::object &result) {
++    StaticCache &c = *static_cache;
++    const char *reason = nullptr;
++
++    if (c.epoch != static_epoch_value)
++        reason = "static epoch changed";
++    else if (jit_flags() != c.key->flags)
++        reason = "JIT flags changed";
++
++    FlatVariables &key = *c.key;
++    c.changes.clear();
++
++    // 1. Walk the input, collecting changed leaves
++    if (!reason) {
++        ADScopeContext ad_scope2(drjit::ADScope::Resume, 0, nullptr, 0, true);
++        ProfilerPhase profiler2("static cache: walk input");
++        scoped_set_flag traverse_scope(JitFlag::EnableObjectTraversal, true);
++        StaticWalk w(c);
++        for (auto &t : c.write_targets)
++            t = nullptr;
++        try {
++            if (w.walk(input) && w.registry() && w.li != key.layout.size())
++                w.set_fail("layout mismatch (size)");
++        } catch (const std::exception &) {
++            if (PyErr_Occurred())
++                PyErr_Clear();
++            w.set_fail("exception while walking the input");
++        }
++        if (!w.fail)
++            for (auto t : c.write_targets)
++                if (!t)
++                    w.set_fail("an object written by the function was not found");
++        reason = w.fail;
++    }
++
++    // 2. Schedule changed leaves and check that the key is unchanged
++    tsl::robin_map<uint32_t, uint32_t, UInt32Hasher> slot_new, slot_count;
++    if (!reason) {
++        for (StaticCache::Change &ch : c.changes) {
++            int rv = 0;
++            ch.index = jit_var_schedule_force(ch.raw, &rv);
++        }
++        // Evaluate scheduled variables and pending side effects (as the
++        // regular path does)
++        ProfilerPhase profiler3("static cache: eval");
++        state_unlock_guard guard3;
++        nb::gil_scoped_release guard2;
++        jit_eval();
++    }
++    if (!reason && !c.changes.empty()) {
++        tsl::robin_set<uint32_t, UInt32Hasher> new_indices;
++        for (StaticCache::Change &ch : c.changes) {
++            const Layout &l = key.layout[ch.pos];
++            VarInfo info    = jit_var_info(ch.index);
++            if (info.backend != key.backend) {
++                reason = "backend changed";
++                break;
++            }
++            if (info.state != VarState::Evaluated) {
++                reason = "a changed input is not evaluated";
++                break;
++            }
++            if ((uint32_t) info.type != l.vt) {
++                reason = "variable type changed";
++                break;
++            }
++            auto [it, inserted] = slot_new.try_emplace(ch.slot, ch.index);
++            if (!inserted && it->second != ch.index) {
++                reason = "aliasing changed";
++                break;
++            }
++            slot_count[ch.slot]++;
++        }
++
++        if (!reason) {
++            for (auto [slot, index] : slot_new) {
++                if (slot_count[slot] != c.slot_refs[slot]) {
++                    reason = "aliasing changed (shared variable)";
++                    if (c.needs_cover && c.slot_written[slot]) {
++                        // A written input assigned through a small object
++                        // was not reflected in the large object holding it
++                        // too: they are not the same member.
++                        static_no_cover = true;
++                        reason = "a written input was not reflected in a "
++                                 "large object; disabled until clear()";
++                    }
++                    break;
++                }
++                if (!new_indices.insert(index).second) {
++                    reason = "aliasing changed";
++                    break;
++                }
++                auto f = key.index_to_slot.find(index);
++                if (f != key.index_to_slot.end() && f->second != slot &&
++                    !slot_new.contains(f->second)) {
++                    reason = "aliasing changed (with an unchanged input)";
++                    break;
++                }
++                const VarLayout &vl = key.var_layout[slot];
++                VarInfo info = jit_var_info(index);
++                uint32_t flags =
++                    (info.size == 1 ? (uint32_t) LayoutFlag::SingletonArray : 0) |
++                    (info.unaligned ? (uint32_t) LayoutFlag::Unaligned : 0);
++                if (vl.vt != info.type || vl.vs != info.state ||
++                    vl.flags != flags ||
++                    key.sizes[vl.size_index] != (uint32_t) info.size) {
++                    reason = "size or type of an input changed";
++                    break;
++                }
++            }
++        }
++
++        if (reason) {
++            for (StaticCache::Change &ch : c.changes)
++                if (ch.index)
++                    jit_var_dec_ref(ch.index);
++            c.changes.clear();
++        }
++    }
++
++    if (reason) {
++        static_n_fallback++;
++        static_last_reason = reason;
++        jit_log(LogLevel::Info, "freeze(): static cache miss: %s", reason);
++        return false;
++    }
++
++    // 3. Commit: update the cached key, slots and raw indices
++    for (auto [slot, index] : slot_new) {
++        uint32_t old = c.vars[slot];
++        if (old != index) {
++            auto f = key.index_to_slot.find(old);
++            if (f != key.index_to_slot.end() && f->second == slot)
++                key.index_to_slot.erase(f);
++        }
++    }
++    for (auto [slot, index] : slot_new) {
++        uint32_t old = c.vars[slot];
++        key.index_to_slot[index] = slot;
++        c.vars[slot] = index;
++        jit_var_inc_ref(index);
++        jit_var_dec_ref(old);
++    }
++    for (StaticCache::Change &ch : c.changes) {
++        jit_var_dec_ref(ch.index); // reference from schedule_force
++        jit_var_inc_ref(ch.raw);
++        jit_var_dec_ref(c.raw[ch.pos]);
++        c.raw[ch.pos] = ch.raw;
++    }
++    static_last_changed = c.changes.size();
++    c.changes.clear();
++
++    // 4. Replay
++    FunctionRecording *rec = c.recording;
++    rec->last_used = call_counter - 1;
++    int dryrun_success;
++    {
++        ProfilerPhase profiler2("static cache: dry run");
++        dryrun_success = jit_freeze_dry_run(rec->recording, c.vars.data());
++    }
++    if (!dryrun_success) {
++        static_n_fallback++;
++        static_last_reason = "dry run failed";
++        return false;
++    }
++
++    try {
++        {
++            ProfilerPhase profiler2("static cache: jit replay");
++            state_unlock_guard guard;
++            nb::gil_scoped_release guard2;
++            jit_freeze_replay(rec->recording, c.vars.data(),
++                              rec->out_variables.variables.data());
++        }
++
++        // Construct the output. Inputs that the recording passes through
++        // unchanged are not assigned (verified in ``static_build``); the
++        // ones it writes are assigned through the small objects holding them.
++        ADScopeContext ad_scope(drjit::ADScope::Resume, 0, nullptr, -1, false);
++        FlatVariables &out = rec->out_variables;
++        out.layout_index = 0;
++        bool keep = true;
++        try {
++            ProfilerPhase profiler2("construct output");
++            result = nb::borrow<nb::object>(out.construct());
++
++            if (!c.written.empty()) {
++                ProfilerPhase profiler3("static cache: assign written inputs");
++                scoped_set_flag traverse_scope(JitFlag::EnableObjectTraversal,
++                                               true);
++                struct Payload {
++                    StaticCache *c;
++                    const FlatVariables *out;
++                    uint32_t pos, end;
++                    bool fail;
++                };
++                for (size_t i = 0; i < c.write_units.size(); ++i) {
++                    uint32_t cp = c.write_units[i];
++                    Payload p{ &c, &out, cp + 1, cp + 1 + key.layout[cp].num,
++                               false };
++                    c.write_targets[i]->traverse_1_cb_rw(
++                        (void *) &p,
++                        [](void *p_, uint64_t index, const char *,
++                           const char *) -> uint64_t {
++                            if (!index)
++                                return index;
++                            Payload *p = (Payload *) p_;
++                            if (p->pos >= p->end) {
++                                p->fail = true;
++                                return index;
++                            }
++                            uint32_t pos = p->pos++;
++                            if (!p->c->is_written[pos])
++                                return index;
++                            const Layout &b =
++                                p->out->layout[pos + p->c->out_offset];
++                            // Borrowed by the traversed member
++                            return (uint64_t) p->out->variables[b.index];
++                        });
++                    if (p.fail || p.pos != p.end)
++                        jit_raise("freeze(): static cache: the number of "
++                                  "variables of a written object changed");
++                }
++                keep = static_apply_writes(c, out, c.out_offset);
++            }
++        } catch (std::exception &) {
++            out.release();
++            throw;
++        }
++        out.release();
++        if (!keep) {
++            static_reset();
++            static_last_reason = "written inputs do not keep their layout";
++        }
++    } catch (...) {
++        static_reset();
++        throw;
++    }
++    return true;
++}
++
+ nb::object FrozenFunction::operator()(nb::dict input) {
+     ProfilerPhase profiler("frozen function");
+     state_lock_guard guard;
+@@ -2008,6 +2759,19 @@ nb::object FrozenFunction::operator()(nb::dict input) {
+ 
+         call_counter++;
+ 
++        bool static_mode = static_cache_enabled && !auto_opaque;
++        if (static_mode && static_cache && static_cache->valid &&
++            static_try_fast(input, result)) {
++            static_n_fast++;
++        } else {
++
++        // Regular path. The static cache (if any) is rebuilt at the end of
++        // a successful replay.
++        static_reset();
++        static_drop_candidate();
++        if (static_mode)
++            static_n_slow++;
++
+         auto in_variables =
+             std::make_shared<FlatVariables>(FlatVariables(in_heuristics));
+         uint32_t flags        = jit_flags();
+@@ -2029,6 +2793,33 @@ nb::object FrozenFunction::operator()(nb::dict input) {
+             ctx.visited.reserve(in_heuristics.layout);
+             in_variables->traverse_with_registry(input, ctx);
+ 
++            // Static cache candidate: remember the raw index held at every
++            // leaf before scheduling replaces it by the slot index.
++            if (static_mode) {
++                static_drop_candidate();
++                bool ok = true;
++                size_t n = in_variables->layout.size();
++                static_cand_raw.resize(n);
++                for (size_t j = 0; j < n; ++j) {
++                    const Layout &l = in_variables->layout[j];
++                    uint32_t raw = 0;
++                    if (l.flags & (uint32_t) LayoutFlag::GradEnabled)
++                        ok = false;
++                    if (l.flags & (uint32_t) LayoutFlag::JitIndex) {
++                        raw = l.index;
++                        if (raw)
++                            jit_var_inc_ref(raw);
++                        else
++                            ok = false;
++                    }
++                    static_cand_raw[j] = raw;
++                }
++                if (!ok) {
++                    static_drop_candidate();
++                    static_last_reason = "gradient-enabled or empty input";
++                }
++            }
++
+             // If this is the first time the frozen function has been called or
+             // the layout is not compatible with the previous one, we clear the
+             // opaque_mask.
+@@ -2117,6 +2908,8 @@ nb::object FrozenFunction::operator()(nb::dict input) {
+         }
+ 
+         if (it == this->recordings.end()) {
++            // No static cache is built when recording
++            static_drop_candidate();
+             {
+                 // TODO: single traverse
+                 ADScopeContext ad_scope2(drjit::ADScope::Resume, 0, nullptr, 0,
+@@ -2157,16 +2950,24 @@ nb::object FrozenFunction::operator()(nb::dict input) {
+ 
+             recording->last_used = call_counter - 1;
+ 
++            if (static_mode && static_cand_raw.size() == in_variables->layout.size() &&
++                !static_cand_raw.empty())
++                static_cand_key = in_variables;
++
+             try {
+                 result = recording->replay(func, this, input, *in_variables);
+             } catch (std::exception &) {
++                static_drop_candidate();
++                static_reset();
+                 in_variables->release();
+                 throw;
+             }
++            static_drop_candidate();
+ 
+             // Drop references to variables
+             in_variables->release();
+         }
++        } // regular path
+     }
+     ad_traverse(drjit::ADMode::Backward,
+                 (uint32_t) drjit::ADFlag::ClearVertices);
+@@ -2174,6 +2975,9 @@ nb::object FrozenFunction::operator()(nb::dict input) {
+ }
+ 
+ void FrozenFunction::clear() {
++    static_reset();
++    static_drop_candidate();
++    static_no_cover = false;
+     recordings.clear();
+     prev_key          = std::make_shared<FlatVariables>(FlatVariables());
+     recording_counter = 0;
+@@ -2207,6 +3011,19 @@ int frozen_function_tp_traverse(PyObject *self, visitproc visit, void *arg) {
+         }
+     }
+ 
++    for (const std::shared_ptr<FlatVariables> *k :
++         { &f->static_cand_key,
++           f->static_cache ? &f->static_cache->key : nullptr }) {
++        if (!k || !*k)
++            continue;
++        for (auto &layout : (*k)->layout) {
++            nb::handle type = nb::find(layout.type);
++            Py_VISIT(type.ptr());
++            nb::handle object = nb::find(layout.py_object);
++            Py_VISIT(object.ptr());
++        }
++    }
++
+     return 0;
+ }
+ 
+@@ -2220,6 +3037,8 @@ int frozen_function_clear(PyObject *self) {
+     FrozenFunction *f = nb::inst_ptr<FrozenFunction>(self);
+ 
+     f->func.release();
++    f->static_reset();
++    f->static_drop_candidate();
+ 
+     return 0;
+ }
+@@ -2242,7 +3061,49 @@ void export_freeze(nb::module_ & /*m*/) {
+             [](FrozenFunction &self) { return self.n_cached_recordings(); })
+         .def_ro("n_recordings", &FrozenFunction::recording_counter)
+         .def("clear", &FrozenFunction::clear)
+-        .def("__call__", &FrozenFunction::operator());
++        .def("__call__", &FrozenFunction::operator())
++        .def_prop_rw(
++            "static_cache",
++            [](FrozenFunction &self) { return self.static_cache_enabled; },
++            [](FrozenFunction &self, bool value) {
++                self.static_cache_enabled = value;
++                if (!value) {
++                    self.static_reset();
++                    self.static_drop_candidate();
++                }
++            },
++            "Opt-in: replay cheaply when most of the input is unchanged. "
++            "Requires ``auto_opaque=False``. See ``static_cache_stats``.")
++        .def_prop_ro(
++            "static_cache_stats",
++            [](FrozenFunction &self) {
++                nb::dict d;
++                d["fast"]         = self.static_n_fast;
++                d["slow"]         = self.static_n_slow;
++                d["builds"]       = self.static_n_build;
++                d["fallbacks"]    = self.static_n_fallback;
++                d["last_changed"] = self.static_last_changed;
++                d["last_reason"]  = nb::str(self.static_last_reason.c_str());
++                d["valid"] = (bool) (self.static_cache && self.static_cache->valid);
++                d["n_variables"] =
++                    (self.static_cache && self.static_cache->key)
++                        ? self.static_cache->vars.size() : 0;
++                return d;
++            });
++
++    d.def("freeze_static_epoch",
++          []() { return static_epoch_value; },
++          "Return the global static epoch of frozen functions.");
++    d.def("freeze_static_epoch",
++          [](uint64_t value) {
++              uint64_t old = static_epoch_value;
++              static_epoch_value = value;
++              return old;
++          },
++          "Set the global static epoch of frozen functions; a change makes "
++          "the next call of every frozen function with ``static_cache`` "
++          "enabled take the regular (full traversal) path. Returns the "
++          "previous value.");
+ }
+ 
+ #ifdef _MSC_VER
+diff --git a/src/python/freeze.h b/src/python/freeze.h
+index d96ba37..2f31ad3 100644
+--- a/src/python/freeze.h
++++ b/src/python/freeze.h
+@@ -231,6 +231,15 @@ struct FlatVariables {
+     /// to exceed 100.
+     drjit::vector<std::string> domains;
+ 
++    /// Registry pointers visited by ``traverse_with_registry`` (in order,
++    /// including null entries), the number of ``domains`` they were gathered
++    /// from, and the layout index of the registry container node
++    /// (``UINT32_MAX`` if the registry was not traversed). Used by the static
++    /// cache of ``FrozenFunction`` to re-walk the same objects cheaply.
++    drjit::vector<void *> registry_pointers;
++    uint32_t registry_n_domains   = 0;
++    uint32_t registry_layout_index = UINT32_MAX;
++
+     // Index, used to iterate over the variables/layouts when constructing
+     // python objects
+     uint32_t layout_index = 0;
+@@ -559,6 +568,10 @@ struct FunctionRecording {
+     /// use in \c record and \c replay.
+     FlatVariables out_variables;
+ 
++    /// Index into ``out_variables.layout`` where the traversal of the function
++    /// input (after the function ran) starts. ``UINT32_MAX`` if unknown.
++    uint32_t input_layout_offset = UINT32_MAX;
++
+     FunctionRecording() : out_variables() {}
+     FunctionRecording(const FunctionRecording &)            = delete;
+     FunctionRecording &operator=(const FunctionRecording &) = delete;
+@@ -579,6 +592,7 @@ struct FunctionRecording {
+ 
+         this->recording     = nullptr;
+         this->out_variables = FlatVariables();
++        this->input_layout_offset = UINT32_MAX;
+     }
+ 
+     /*
+@@ -599,6 +613,77 @@ using RecordingMap = tsl::robin_map<std::shared_ptr<FlatVariables>,
+                                     std::unique_ptr<FunctionRecording>,
+                                     FlatVariablesHasher, FlatVariablesEqual>;
+ 
++/**
++ * \brief Opt-in cache that makes replaying a frozen function cheap when most
++ * of its (scene) input is unchanged between calls.
++ *
++ * After a regular (slow) call that replayed a recording, the input key of that
++ * call is kept together with the raw JIT index that every traversed leaf held
++ * at that time. All of these variables stay referenced by the cache, so an
++ * unchanged raw index always denotes the very same variable.
++ *
++ * On the next call, the input is walked again, but only to collect raw
++ * indices (no layout is built, nothing is scheduled). Leaves whose index is
++ * unchanged reuse the cached (scheduled, deduplicated) variable. Changed
++ * leaves are scheduled and checked so that the resulting key is exactly the
++ * one the regular path would have computed (same types, size classes, slot
++ * aliasing). The recording is then replayed directly, without hashing the
++ * key or looking it up, and without assigning the inputs afterwards: when the
++ * cache is built, it is verified that the recording passes every input
++ * variable through unchanged, so that assignment would be a no-op.
++ *
++ * Any mismatch falls back to the regular path, which rebuilds the cache.
++ */
++struct StaticCache {
++    struct Change {
++        uint32_t pos;   // layout position
++        uint32_t raw;   // new raw index (borrowed from the object)
++        uint32_t slot;  // slot in key->variables
++        uint32_t index; // scheduled index (owning), 0 before scheduling
++    };
++
++    /// Key of the cached call (its layout, var_layout, sizes and
++    /// index_to_slot; the latter is kept up to date with ``vars``).
++    std::shared_ptr<FlatVariables> key;
++    /// The input variables per slot (owning references), updated in place by
++    /// fast calls. Passed to the replay.
++    drjit::vector<uint32_t> vars;
++    /// The recording that the key maps to.
++    FunctionRecording *recording = nullptr;
++    /// Per layout position: the raw JIT index the traversed object held
++    /// (an owning reference), 0 for non-leaf nodes.
++    drjit::vector<uint32_t> raw;
++    /// Per slot of ``key->variables``: number of layout positions using it.
++    drjit::vector<uint32_t> slot_refs;
++    /// Value of the global static epoch when the cache was built.
++    uint64_t epoch = 0;
++    bool valid = false;
++
++    /// Layout positions of inputs that the recording writes to (not passed
++    /// through), and a per-position flag.
++    drjit::vector<uint32_t> written;
++    drjit::vector<uint8_t> is_written;
++    /// Per slot: whether it is written by the function
++    drjit::vector<uint8_t> slot_written;
++    /// Whether some written input lies in a large object and is assumed to
++    /// be updated by assigning it through a small one
++    bool needs_cover = false;
++    /// Container layout positions of the (small) objects through which the
++    /// written inputs are assigned after a fast replay, and per call, the
++    /// objects found there by the input walk.
++    drjit::vector<uint32_t> write_units;
++    tsl::robin_map<uint32_t, uint32_t, UInt32Hasher> write_unit_index;
++    drjit::vector<drjit::TraversableBase *> write_targets;
++    /// ``FunctionRecording::input_layout_offset`` of the recording
++    uint32_t out_offset = 0;
++
++    /// Scratch space
++    drjit::vector<Change> changes;
++
++    void reset();
++    ~StaticCache() { reset(); }
++};
++
+ } // namespace detail
+ 
+ struct FrozenFunction {
+@@ -650,14 +735,46 @@ struct FrozenFunction {
+     /// Pre-allocating these vectors helps with performance.
+     detail::FlatVariables::Heuristic in_heuristics;
+ 
++    /// Opt-in static input cache (see ``detail::StaticCache``). Only used
++    /// when ``auto_opaque`` is disabled.
++    bool static_cache_enabled = false;
++    std::unique_ptr<detail::StaticCache> static_cache;
++    /// Candidate for building the static cache during a regular call: the
++    /// raw index of every layout position (owning references) and the key.
++    drjit::vector<uint32_t> static_cand_raw;
++    std::shared_ptr<detail::FlatVariables> static_cand_key;
++    /// Statistics
++    uint64_t static_n_fast = 0, static_n_slow = 0, static_n_build = 0,
++             static_n_fallback = 0, static_last_changed = 0;
++    std::string static_last_reason;
++    /// Set when an input written through a small object was not reflected in
++    /// the large object that also holds it: caches relying on that are not
++    /// built anymore (until ``clear()``).
++    bool static_no_cover = false;
++
++    /// Attempt a fast replay with the static cache. Returns false (and leaves
++    /// ``result`` untouched) if the regular path has to be taken.
++    bool static_try_fast(nb::dict input, nb::object &result);
++    /// Called by ``FunctionRecording::replay`` before releasing the outputs
++    /// of a regular replay, to build the static cache from the candidate.
++    void static_build(detail::FunctionRecording *recording);
++    /// Release the candidate references.
++    void static_drop_candidate();
++    /// Drop the cache (releasing its references)
++    void static_reset();
++
+     FrozenFunction(nb::callable func, int max_cache_size = -1,
+                    uint32_t warn_recording_count = 10,
+                    JitBackend backend            = JitBackend::None,
+                    bool auto_opaque              = false)
+         : func(func), max_cache_size(max_cache_size),
+           warn_recording_count(warn_recording_count), default_backend(backend),
+-          auto_opaque(auto_opaque) {}
+-    ~FrozenFunction() {}
++          auto_opaque(auto_opaque) {
++        // Testing hook: enable the static cache by default
++        const char *env = getenv("DRJIT_FREEZE_STATIC_CACHE");
++        static_cache_enabled = env && env[0] == '1';
++    }
++    ~FrozenFunction() { static_reset(); static_drop_candidate(); }
+ 
+     FrozenFunction(const FrozenFunction &)            = delete;
+     FrozenFunction &operator=(const FrozenFunction &) = delete;

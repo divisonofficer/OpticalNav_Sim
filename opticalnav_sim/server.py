@@ -94,6 +94,41 @@ ABORT_HOLD_S = float(os.environ.get("OPTICALNAV_MEM_ABORT_HOLD_S", "600"))
 # exit only when this server and its children hold at least this share of the machine: another process filling the memory
 # (a test conversion at 10 GB, a viewer) made an idle 0.2 GB server exit twice, to no use
 MEM_SHARE = float(os.environ.get("OPTICALNAV_MEM_SHARE", "0.4"))
+# switching between the Cycles backend and the Mitsuba scenes (a .blend in Blender and a resident scene of the same place can
+# each take over 10 GB): the other one is let go first when what is in use now plus what the one being loaded needs would
+# pass this share of the machine. The need is the peak this server saw the last time that scene was loaded with that backend
+# (SwitchNeed), or, never seen yet, SWITCH_UNKNOWN_NEED of the machine (PH56: Blender 14.8 GB, Mitsuba 11-12 GB of 23)
+SWITCH_FREE_SHARE = float(os.environ.get("OPTICALNAV_SWITCH_FREE_SHARE", "0.85"))
+SWITCH_UNKNOWN_NEED = float(os.environ.get("OPTICALNAV_SWITCH_UNKNOWN_NEED", "0.5"))
+PEAK_USED = {"gb": 0.0}   # the machine's memory in use, highest seen by the memory guard (SwitchNeed resets it)
+
+
+class SwitchNeed:
+    """How much memory loading a scene with one backend took, remembered per (backend, scene) for this server's life."""
+
+    def __init__(self):
+        self.need: dict[tuple, float] = {}
+        self.start: dict[tuple, float] = {}
+
+    def must_free_other(self, backend: str, scan: str) -> bool:
+        used, total = machine_memory()
+        need = self.need.get((backend, scan), SWITCH_UNKNOWN_NEED * total)
+        return used * total + need > SWITCH_FREE_SHARE * total
+
+    def begin(self, backend: str, scan: str) -> None:
+        used, total = machine_memory()
+        PEAK_USED["gb"] = used * total
+        self.start[(backend, scan)] = used * total
+
+    def done(self, backend: str, scan: str) -> None:
+        """After the load (and, for Mitsuba, its first recordings): the peak above where it began."""
+        start = self.start.pop((backend, scan), None)
+        if start is not None:
+            used, total = machine_memory()
+            self.need[(backend, scan)] = max(PEAK_USED["gb"], used * total) - start
+
+
+SWITCH_NEED = SwitchNeed()
 ABORT_FILE = Path(os.environ.get("OPTICALNAV_SIM_CACHE", Path.home() / ".cache" / "opticalnav_sim")) / "server_abort.json"
 LOADING: dict = {"scan": None}   # the scene being loaded or last asked for (_resident)
 
@@ -120,6 +155,7 @@ def start_memory_guard() -> None:
                 used, total = machine_memory()
             except (OSError, ValueError):
                 continue
+            PEAK_USED["gb"] = max(PEAK_USED["gb"], used * total)
             if used < MEM_LIMIT:
                 continue
             tree = _tree_rss_gb()
@@ -214,6 +250,17 @@ def mode_bands(variant: str, nir_plugin: bool) -> list:
 # function is recorded; a replay then walks the sensor alone. Flash scenes always use "scene" (the flash
 # moves with the camera).
 FREEZE_INPUT = os.environ.get("OPTICALNAV_SIM_FREEZE_INPUT", "scene")
+# Dr.Jit's static cache (build b10: FrozenFunction.static_cache): a replay walks the inputs only for the variables that
+# changed since the last call instead of laying out all of them (PH56: ~120k variables, ~70 of a frame's ~90 ms of CPU).
+# It needs the function's written inputs (the film) on a small argument: the sensor is passed explicitly then.
+STATIC_CACHE = os.environ.get("OPTICALNAV_STATIC_CACHE", "1") != "0"
+
+
+def static_cache(frozen):
+    """Turn Dr.Jit's static cache on for ``frozen`` when this build has it (STATIC_CACHE); the function back."""
+    if STATIC_CACHE and hasattr(getattr(frozen, "frozen", None), "static_cache"):
+        frozen.frozen.static_cache = True
+    return frozen
 SPP_CHUNK = {"polar": max(1, int(os.environ.get("OPTICALNAV_SIM_SPP_CHUNK", "64"))),
              "rgb": max(1, int(os.environ.get("OPTICALNAV_SIM_SPP_CHUNK_RGB", "256")))}
 
@@ -286,6 +333,9 @@ COMMENT = re.compile(r"\s*<!--.*?-->", re.S)
 # each sample in its pixel. OPTICALNAV_SIM_RFILTER=gaussian renders as the dataset's exports did.
 RFILTER = os.environ.get("OPTICALNAV_SIM_RFILTER", "box")
 FILM_OPEN = re.compile(r'(<film type="hdrfilm"[^>]*>)(.*?)(</film>)', re.S)
+
+
+SAMPLER = os.environ.get("OPTICALNAV_SIM_SAMPLER", "independent")   # ldsampler, multijitter, stratified, orthogonal
 
 
 def film_filter(text: str) -> str:
@@ -408,7 +458,21 @@ LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
 
 
 PROCEDURAL = os.environ.get("OPTICALNAV_PROCEDURAL", "1") != "0"
+# path_nocaustics with runtime_settings (Mitsuba build b10 on): max_depth, rr_depth, caustics and the sky's near-infrared
+# share are inputs of one integrator per pass (and polarization on or off; that one stays two recordings), written before each render, not part of the integrator
+# or the recording: a viewer's camera, a robot's cameras and API views of one size share one recording (each other
+# setting was a recording of its own: about 8 GB of host memory each on PH56)
+RUNTIME_SETTINGS = os.environ.get("OPTICALNAV_RUNTIME_SETTINGS", "0") != "0"
+# a view smaller than a size already recorded (with the same pass and settings) is rendered at that size, its field of view
+# widened so the pixels keep their pitch, and its centre cut out: no recording of its own (about 8 GB of host memory and
+# 80 s on PH56). Only when both margins are even, so the pixel centres fall on the recorded ones.
+CROP_TO_RECORDED = os.environ.get("OPTICALNAV_CROP_TO_RECORDED", "1") != "0"
 FREEZE_DEBUG = os.environ.get("OPTICALNAV_FREEZE_DEBUG", "0") != "0"   # name what changed when a replay records
+# Settling (Resident._absorb) leaves the sky map alone: its first change after a recording records the render again
+# (Dr.Jit: 12 more opaque inputs, inside the envmap; 64 s on PH56, every load) while a robot or a dataset never changes
+# it. The first sky-map switch in a scene records instead. OPTICALNAV_SETTLE_SKYMAP=1: settled up front, as before.
+SETTLE_SKYMAP = os.environ.get("OPTICALNAV_SETTLE_SKYMAP", "0") != "0"
+FREEZE_WARN_AFTER = 1 if FREEZE_DEBUG else 2   # past this many recordings Dr.Jit names the input that changed (Info)
 RECORD_BOTH_PASSES = os.environ.get("OPTICALNAV_RECORD_BOTH", "0") != "0"   # light on and off recorded together
 LOAD_PARALLEL = os.environ.get("OPTICALNAV_LOAD_PARALLEL", "0") != "0"   # see Resident: a cached render kernel
 _CYCLESTEX = re.compile(r'<texture name="([a-z_]+)" type="cyclestex">(.*?)</texture>', re.S)
@@ -1899,21 +1963,87 @@ def instance_refs(text: str) -> dict:
     return out
 
 
+def traversal_census(r) -> dict:
+    """The JIT variables a frozen replay's input traversal visits on a resident scene, per object kind (each object
+    with what it holds, nested ones included) and the time a walk takes: where the per-frame CPU of a replay goes."""
+    import drjit as dr
+
+    objects: dict[int, object] = {}
+    for s in r.scene.shapes():
+        objects.setdefault(id(s), s)
+        b = s.bsdf()
+        if b is not None:
+            objects.setdefault(id(b), b)
+    for e in r.scene.emitters():
+        objects.setdefault(id(e), e)
+    for s in r.scene.sensors():
+        objects.setdefault(id(s), s)
+    for it in r.integrators.values():
+        objects.setdefault(id(it), it)
+    kinds: dict[str, list] = {}
+    total = 0
+    previous = dr.flag(dr.JitFlag.EnableObjectTraversal)
+    dr.set_flag(dr.JitFlag.EnableObjectTraversal, True)
+    t = time.perf_counter()
+    try:
+        for o in objects.values():
+            n = [0]
+            def cb(*_):
+                n[0] += 1
+            o._traverse_1_cb_ro(cb)
+            k = kinds.setdefault(type(o).__name__, [0, 0])
+            k[0] += 1
+            k[1] += n[0]
+            total += n[0]
+    finally:
+        dr.set_flag(dr.JitFlag.EnableObjectTraversal, previous)
+    walk_ms = 1000 * (time.perf_counter() - t)
+    return {"objects": len(objects), "variables": total, "walk_ms": round(walk_ms, 1),
+            "kinds": {k: {"objects": v[0], "variables": v[1]} for k, v in sorted(kinds.items(), key=lambda kv: -kv[1][1])}}
+
+
 def locate_blocks(meshes: dict, blocks: dict) -> dict:
     """Where each vertex block sits among the scene's meshes: {name: (mesh key, first vertex, count)}.
     The loader merges meshes that share a BSDF into one mesh by appending their vertices, so a shape's
     vertices are one contiguous run in some mesh (its own, if nothing merged with it)."""
     out = {}
-    for name, block in blocks.items():
-        for key, verts in meshes.items():
-            starts = np.flatnonzero(np.all(verts == block[0], axis=1))
-            hit = next((int(s) for s in starts if s + len(block) <= len(verts)
-                        and np.array_equal(verts[s:s + len(block)], block)), None)
-            if hit is not None:
-                out[name] = (key, hit, len(block))
-                break
+    pending = {}
+    for name, block in blocks.items():   # a shape left alone is its own mesh
+        own = f"{name}.vertex_positions"
+        if own in meshes and np.array_equal(meshes[own], block):
+            out[name] = (own, 0, len(block))
         else:
-            raise RuntimeError(f"shape {name!r}: its vertices were not found in the loaded scene")
+            pending[name] = block
+    if not pending:
+        return out
+    # the rest: one pass over the meshes, matching the blocks' first vertices together (searched per block over
+    # every mesh, PH56's 551 shapes took 50 s)
+    def canon(a):     # float32 with -0.0 as +0.0: bits equal exactly when values are (the old search compared values)
+        return np.ascontiguousarray(a, dtype=np.float32) + np.float32(0.0)
+    def keys_of(a):   # one 64-bit key per vertex (its float bits), checked exactly below
+        u = canon(a).view(np.uint32).reshape(-1, 3).astype(np.uint64)
+        return (u[:, 0] * np.uint64(0x9E3779B97F4A7C15)) ^ (u[:, 1] * np.uint64(0xC2B2AE3D27D4EB4F)) ^ u[:, 2]
+    by_first: dict[bytes, list] = {}
+    for name, block in pending.items():
+        by_first.setdefault(canon(block[0]).tobytes(), []).append(name)
+    firsts = keys_of(np.stack([b[0] for b in pending.values()]))
+    for key, verts in meshes.items():
+        if not pending:
+            break
+        taken: set[int] = set()   # runs claimed in this mesh: two equal shapes merged into it take one run each
+        for s in np.flatnonzero(np.isin(keys_of(verts), firsts)):
+            if int(s) in taken:
+                continue
+            for name in by_first.get(canon(verts[s]).tobytes(), ()):
+                block = pending.get(name)
+                if block is not None and s + len(block) <= len(verts) \
+                        and np.array_equal(verts[s:s + len(block)], block):
+                    out[name] = (key, int(s), len(block))
+                    del pending[name]
+                    taken.add(int(s))
+                    break
+    if pending:
+        raise RuntimeError(f"shape {next(iter(pending))!r}: its vertices were not found in the loaded scene")
     return out
 
 
@@ -2043,6 +2173,8 @@ class Resident:
         self.name = f"{xml.parent.name}/{xml.name}" + (f"+{flash_xml.name}" if flash_xml is not None else "")
         self.score = progress.scene_score(text)  # sizes the recording-time estimate before any history
         text = film_filter(text)
+        if SAMPLER != "independent":   # an experiment's switch: the scene files name the independent sampler
+            text = text.replace('<sampler type="independent">', f'<sampler type="{SAMPLER}">')
         self.instance_groups = instance_refs(text)   # instance id -> its shapegroup's id: the raster preview draws their meshes
         self.geometry_epoch = 0   # counts moves of bodies and pushed objects (set_bodies, set_objects): the raster preview follows
         with progress.watch_load(mi, text, self.name):
@@ -2119,14 +2251,19 @@ class Resident:
             # a shape that is a mesh of its own in the loaded scene (a large lamp cut into pieces: thousands of them)
             # reads its vertices from there, the same values; only shapes merged into others are loaded alone, from one
             # index of the file (searched per shape and each loaded alone, PH82's 2669 pieces took over 5 minutes)
+            t_read = time.monotonic() - t
             index = shape_index(source)
-            self.blocks = locate_blocks(meshes, {s: meshes[f"{s}.vertex_positions"] if f"{s}.vertex_positions" in meshes
-                                                 else shape_vertices(mi, source, s, index)
-                                                 for s in sorted(hideable) if s not in self.transforms})
+            wanted = {s: meshes[f"{s}.vertex_positions"] if f"{s}.vertex_positions" in meshes
+                      else shape_vertices(mi, source, s, index)
+                      for s in sorted(hideable) if s not in self.transforms}
+            t_alone = time.monotonic() - t - t_read
+            self.blocks = locate_blocks(meshes, wanted)
+            del wanted
             self.originals = {key: meshes[key] for key, _, _ in self.blocks.values()}
             del meshes, params
             print(f"[resident] {len(self.blocks)} hideable shapes in {len(self.originals)} meshes "
-                  f"({sum(len(v) for v in self.originals.values())} vertices kept, {time.monotonic() - t:.1f} s)", flush=True)
+                  f"({sum(len(v) for v in self.originals.values())} vertices kept, {time.monotonic() - t:.1f} s: "
+                  f"meshes read {t_read:.1f} s, shapes loaded alone {t_alone:.1f} s)", flush=True)
         # Indoor emitters: every emitter radiance but the camera flash's. Written back once (opaque) here.
         import drjit as dr
 
@@ -2208,6 +2345,8 @@ class Resident:
         sky = self.sky_nir if sky is None else float(sky)
         # the flash's near-specular cut (Look.flash_pdf); split cuts the flash's paths with it too
         pdf = float(self.flash_pdf) if name in ("flash", "split") else None
+        if RUNTIME_SETTINGS and name != "own":
+            return self._runtime_integrator(name, sky, pdf)
         key = (name, sky, pdf, self.max_depth, self.rr_depth, self.caustics, self.unpolarized)
         if key not in self.integrators:
             spec = dict(self.depth["passive" if name == "split" else name])
@@ -2245,6 +2384,54 @@ class Resident:
                 self._give_hidden_tab(self.integrators[key], self.hidden,
                                       HIDDEN_SPEC_PREFIX if self.hidden == HIDDEN_LIGHT_PREFIX and Resident.hidden_specular else "")
         return self.integrators[key]
+
+    def _runtime_integrator(self, name: str, sky: float, pdf):
+        """RUNTIME_SETTINGS: the pass's one integrator (path_nocaustics runtime_settings), its inputs written now from the
+        Look (max_depth, rr_depth, caustics, sky_nir, unpolarized) when they differ from the last written."""
+        import drjit as dr
+
+        mi = self.mi
+        key = ("runtime", name, pdf, bool(self.unpolarized))
+        spec = dict(self.depth["passive" if name == "split" else name])
+        if name == "split":
+            spec["max_depth"] = max(spec["max_depth"], self.depth["flash"]["max_depth"])
+        caustics = self.caustics if name in ("passive", "split") else False
+        values = {"rt_max_depth": int(self.max_depth or spec["max_depth"]) & 0xFFFFFFFF,
+                  "rt_rr_depth": int(self.rr_depth or 5),
+                  "rt_caustics": int(bool(caustics)),
+                  "rt_sky_nir": float(sky)}
+        it = self.integrators.get(key)
+        if it is None:
+            inner = {"type": "path_nocaustics", "runtime_settings": True, "max_depth": spec["max_depth"],
+                     "sky_nir": float(sky), "caustics": bool(caustics), "unpolarized": bool(self.unpolarized)}
+            if name != "own":
+                inner["assist"] = ASSIST_PREFIX
+                inner["assist_mode"] = "split" if name == "split" else "exclude" if name == "passive" else "only"
+            if self.hidden:
+                inner["hidden"] = self.hidden
+                if self.hidden == HIDDEN_LIGHT_PREFIX and Resident.hidden_specular:
+                    inner["hidden_specular"] = HIDDEN_SPEC_PREFIX
+            if pdf is not None:
+                inner["specular_pdf_threshold"] = pdf
+            if self.mode != "rgb" or self.rgbn:
+                inner = {"type": "stokes", "integrator": inner}
+                if spec["reference_axis"] is not None:
+                    inner["reference_axis"] = mi.ScalarVector3f(*spec["reference_axis"])
+            it = self.integrators[key] = mi.load_dict(inner)
+            self._give_light_grid(it)
+            if self.hidden:
+                self._give_hidden_tab(it, self.hidden,
+                                      HIDDEN_SPEC_PREFIX if self.hidden == HIDDEN_LIGHT_PREFIX and Resident.hidden_specular else "")
+            self.__dict__.setdefault("_runtime_written", {})[key] = None
+        if self._runtime_written.get(key) != values:
+            p = mi.traverse(it)
+            for k in p.keys():
+                short = k.rsplit(".", 1)[-1]
+                if short in values:   # opaque: a new value, the same recording
+                    p[k] = dr.opaque(mi.Float if short == "rt_sky_nir" else mi.UInt32, values[short])
+            p.update()
+            self._runtime_written[key] = dict(values)
+        return it
 
     def _give_hidden_tab(self, integrator, hidden: str, spec: str) -> bool:
         """path_nocaustics's hidden shapes as a table (shape registry id -> 1 hidden, 3 hidden_specular too) instead of
@@ -2291,15 +2478,15 @@ class Resident:
         tail = ("dual", sky) if dual is not None else ("rgbn", sky) if self.rgbn else ()
         if pass_name in ("active", "flash") and self.flash_pdf != FLASH_PDF:
             tail += ("flash_pdf", float(self.flash_pdf))
-        if self.max_depth:
+        if self.max_depth and not RUNTIME_SETTINGS:
             tail += ("max_depth", int(self.max_depth))
-        if self.rr_depth:
+        if self.rr_depth and not RUNTIME_SETTINGS:
             tail += ("rr_depth", int(self.rr_depth))
-        if not self.caustics and pass_name != "flash":
+        if not self.caustics and pass_name != "flash" and not RUNTIME_SETTINGS:
             tail += ("no_caustics",)
         if pass_name == "active" and self.split:
             tail += ("split",)
-        if self.unpolarized:
+        if self.unpolarized:   # a constant of the traced code (both paths in one recording: 19.5 GB on PH56)
             tail += ("unpolarized",)
         return (int(spp), int(width), int(height), pass_name) + tail
 
@@ -2590,8 +2777,9 @@ class Resident:
             frozen = self.__dict__.setdefault("_lidar_frozen", {})
             key = (int(width), int(height))
             if key not in frozen:
-                frozen[key] = dr.freeze(lambda scene, cx, cy, cz, o, r, t: self._lidar_trace(scene, cx, cy, cz, o, r, t),
-                                        backend=dr.JitBackend.CUDA, auto_opaque=False, warn_after=4)
+                frozen[key] = static_cache(dr.freeze(
+                    lambda scene, cx, cy, cz, o, r, t: self._lidar_trace(scene, cx, cy, cz, o, r, t),
+                    backend=dr.JitBackend.CUDA, auto_opaque=False, warn_after=4))
             n_before = getattr(frozen[key], "n_recordings", 0)
             out = frozen[key](self.scene, cx, cy, cz, o, r, tables)
             if getattr(frozen[key], "n_recordings", 0) > n_before:
@@ -2964,6 +3152,12 @@ class Resident:
         has one); ``look``: hidden shapes, lights and environment. Every pass of one frame passes the same values."""
         mi = self.mi
         follow = (self.k_flash is not None) if follow is None else bool(follow and self.k_flash is not None)
+        crop = self._recorded_host(width, height, spp, pass_name, look)
+        if crop is not None:   # rendered at a recorded size, the centre cut out in finish
+            W, H = crop
+            crop = [(W - int(width)) // 2, (H - int(height)) // 2, int(width), int(height)]
+            hfov_deg = math.degrees(2.0 * math.atan(math.tan(math.radians(float(hfov_deg)) / 2.0) * W / int(width)))
+            width, height = W, H
         breakdown = self._set_camera(c2w, width, height, hfov_deg, follow, look)
         self.flash_pdf = float(look.flash_pdf)  # the flash pass's near-specular cut: integrators and recording keys
         self.max_depth = int(look.max_depth)  # likewise
@@ -3043,7 +3237,13 @@ class Resident:
             img = img / float(repeats)
         breakdown["replay_s"] = time.perf_counter() - t2
         breakdown["objects_s"] = self.__dict__.pop("objects_s", 0.0)   # pushed objects moved for this frame (set_objects)
-        return img, breakdown
+        stats = getattr(getattr(self.frozen[key], "frozen", None), "static_cache_stats", None)
+        if stats is not None:   # Dr.Jit's static cache (STATIC_CACHE): how the replays went, now and then in the log
+            self._replays = getattr(self, "_replays", 0) + 1
+            if self._replays in (3, 30) or self._replays % 300 == 0:
+                print(f"[freeze] static cache after {self._replays} replays: {dict(stats)} "
+                      f"(replay {1000 * breakdown['replay_s']:.1f} ms)", flush=True)
+        return (img, breakdown, crop) if crop is not None else (img, breakdown)
 
     def _place_shapes(self, p, hidden: frozenset) -> None:
         """Write every hideable shape as ``hidden`` has it (see _write_look): lights lifted 3 m at full
@@ -3064,6 +3264,41 @@ class Resident:
                         verts[start:start + n] = verts[start]
             p[key] = mi.Float(verts.ravel())
 
+    SETTLE_PARTS = ("radiance", "sky", "skymap", "flash", "lights")
+
+    def _change_values(self, factor: float, saved: dict, parts=SETTLE_PARTS) -> None:
+        """One step of _absorb's value change: factor 0 turns every light and the sky off, shows another sky map,
+        moves the flash and lifts every light (or puts it down); factor 1 puts all of it back as the Look has it.
+        ``parts``: which of these (OPTICALNAV_SETTLE_PARTS: one at a time, to find the one that records again)."""
+        import drjit as dr
+
+        mi = self.mi
+        lights = {s for s in self.groups if s in self.transforms or s in self.blocks}
+        other = next(iter(sorted(getattr(self.envs, "__self__", None).envmaps)), None) \
+            if self.envs is not None and getattr(self.envs, "__self__", None) is not None else None
+        p = mi.traverse(self.scene)
+        for k in self.light_class if "radiance" in parts else ():
+            p[k] = self._radiance(k, self._emitter_level(k, self.look) * factor)
+        if self.env_original is not None:
+            if "sky" in parts:
+                p[f"{ENV_ID}.scale"] = dr.opaque(mi.Float, float(self.look.sky_level()) * factor)
+            if other is not None and "skymap" in parts:  # another map's pixels, then the current sky's again
+                current = self.env_original if self.look.env == "original" else self.envs(self.look.env)
+                p[f"{ENV_ID}.data"] = mi.TensorXf(self.envs(other) if factor == 0.0 else current)
+        shift = np.eye(4)
+        shift[1, 3] = 1e-3 * (1.0 - factor)
+        # a moved transform: the flash (an acceleration-structure rebuild)
+        for k in [k for k in (self.k_flash,) if k is not None and "flash" in parts]:
+            if factor == 0.0:
+                saved[k] = np.array(p[k].matrix, dtype=np.float64).reshape(4, 4)
+            p[k] = mi.ScalarTransform4f((shift @ saved[k]).tolist())  # shifted, then exactly back
+        if lights and "lights" in parts:  # every light lifted (or put down) once, then as the scene has it
+            flipped = lights - self.look.hidden if factor == 0.0 else frozenset()
+            self._place_shapes(p, (self.look.hidden - lights) | flipped | (
+                (self.look.hidden & lights) if factor == 1.0 else frozenset()))
+        p.update()
+        self._evaluate_transforms(p)
+
     def _absorb(self, keys: list) -> None:
         """After a recording, the first time a shape moves (an acceleration-structure rebuild) and the first
         change of some values made every frozen function record once more (Dr.Jit: "The number of opaque
@@ -3076,36 +3311,21 @@ class Resident:
         mi = self.mi
         if not self.radiance and self.env_original is None:
             return
-        source = self.sensor if self.sensor_input else self.scene
         before = sum(getattr(f, "n_recordings", 0) for f in self.frozen.values())
-        lights = {s for s in self.groups if s in self.transforms or s in self.blocks}
+        settle_t = time.monotonic()
         keys = sorted(self.frozen, key=str)  # every recording, older ones too: the scene's layout is shared
         saved: dict[str, np.ndarray] = {}
+        if FREEZE_DEBUG:   # Dr.Jit says at Info which input changed when a replay records again
+            dr.set_log_level(dr.LogLevel.Info)
+            self._sig_note("before settling")
         with ACTIVITY.doing("recording (settling: one value change)"):
-            other = next(iter(sorted(getattr(self.envs, "__self__", None).envmaps)), None) \
-                if self.envs is not None and getattr(self.envs, "__self__", None) is not None else None
-            for factor in (0.0, 1.0):
-                p = mi.traverse(self.scene)
-                for k in self.light_class:
-                    p[k] = self._radiance(k, self._emitter_level(k, self.look) * factor)
-                if self.env_original is not None:
-                    p[f"{ENV_ID}.scale"] = dr.opaque(mi.Float, float(self.look.sky_level()) * factor)
-                    if other is not None:  # another map's pixels, then the current sky's again
-                        current = self.env_original if self.look.env == "original" else self.envs(self.look.env)
-                        p[f"{ENV_ID}.data"] = mi.TensorXf(self.envs(other) if factor == 0.0 else current)
-                shift = np.eye(4)
-                shift[1, 3] = 1e-3 * (1.0 - factor)
-                # a moved transform: the flash (an acceleration-structure rebuild)
-                for k in [k for k in (self.k_flash,) if k is not None]:
-                    if factor == 0.0:
-                        saved[k] = np.array(p[k].matrix, dtype=np.float64).reshape(4, 4)
-                    p[k] = mi.ScalarTransform4f((shift @ saved[k]).tolist())  # shifted, then exactly back
-                if lights:  # every light lifted (or put down) once, then as the scene has it
-                    flipped = lights - self.look.hidden if factor == 0.0 else frozenset()
-                    self._place_shapes(p, (self.look.hidden - lights) | flipped | (
-                        (self.look.hidden & lights) if factor == 1.0 else frozenset()))
-                p.update()
-                self._evaluate_transforms(p)
+            one_by_one = os.environ.get("OPTICALNAV_SETTLE_PARTS")
+            steps = [(f, (part,)) for part in one_by_one.split(",") for f in (0.0, 1.0)] if one_by_one else \
+                [(f, self.SETTLE_PARTS if SETTLE_SKYMAP else tuple(x for x in self.SETTLE_PARTS if x != "skymap"))
+                 for f in (0.0, 1.0)]
+            for factor, parts in steps:
+                n0 = sum(getattr(f, "n_recordings", 0) for f in self.frozen.values())
+                self._change_values(factor, saved, parts)
                 for key in keys:
                     # A replay that records again bakes the film's size of the moment into the recording: a recording
                     # of another size, replayed here with the film at the size just recorded, came back at that size
@@ -3121,8 +3341,19 @@ class Resident:
                         dr.eval(self.frozen[key](*self.frozen_args[key], dr.opaque(mi.UInt32, 0)))
                     finally:
                         progress.FREEZE.end(False)
+                if one_by_one:
+                    print(f"[freeze] settle step {parts[0]} x{factor:g}: "
+                          f"{sum(getattr(f, 'n_recordings', 0) for f in self.frozen.values()) - n0} recording(s)", flush=True)
+        if FREEZE_DEBUG:
+            dr.set_log_level(dr.LogLevel.Warn)
+            self._sig_diff("settling")
+        if os.environ.get("OPTICALNAV_TRAVERSAL_CENSUS"):   # on this (the render) thread: a walk from another one hung it
+            print(f"[freeze] traversal census: {json.dumps(traversal_census(self))}", flush=True)
         after = sum(getattr(f, "n_recordings", 0) for f in self.frozen.values())
-        print(f"[freeze] settle after a value change: {after - before} more recording(s)", flush=True)
+        if getattr(self, "switch_scan", None):   # the memory this scene took, its first recordings included
+            SWITCH_NEED.done("mitsuba", self.switch_scan)
+        print(f"[freeze] settle after a value change: {after - before} more recording(s) "
+              f"({time.monotonic() - settle_t:.1f} s)", flush=True)
 
     def _signature(self) -> dict:
         """(OPTICALNAV_FREEZE_DEBUG) Each scene and integrator parameter's Dr.Jit state and size: what a recording takes
@@ -3170,19 +3401,27 @@ class Resident:
         with ACTIVITY.doing(f"recording {spp} spp {width}x{height}" + ("" if pass_name == "own" else f" {pass_name}")):
             # the integrators are inputs too: their light grid (light_grid) is arrays a recording must not capture
             if dual is not None:  # scene and dual sensor are inputs: slot poses change between frames
-                frozen = dr.freeze(lambda scene, sn, it_, sd, n=spp: self.render_passes(scene, sn, it_, n, sd),
-                                   backend=dr.JitBackend.CUDA, auto_opaque=False, warn_after=2)
+                frozen = static_cache(dr.freeze(lambda scene, sn, it_, sd, n=spp: self.render_passes(scene, sn, it_, n, sd),
+                                                backend=dr.JitBackend.CUDA, auto_opaque=False,
+                                                warn_after=FREEZE_WARN_AFTER))
                 self.frozen_args[key] = (self.scene, dual, its)
                 self._settle(frozen, self.scene, dual, its)
             elif self.sensor_input:
                 scene = self.scene
                 frozen = dr.freeze(lambda sn, it_, sd, n=spp: self.render_passes(scene, sn, it_, n, sd),
-                                   backend=dr.JitBackend.CUDA, auto_opaque=False, warn_after=2)
+                                   backend=dr.JitBackend.CUDA, auto_opaque=False, warn_after=FREEZE_WARN_AFTER)
                 self.frozen_args[key] = (self.sensor, its)
                 self._settle(frozen, self.sensor, its)
+            elif STATIC_CACHE and hasattr(getattr(dr.freeze(lambda: None), "frozen", None), "static_cache"):
+                # the scene's sensor as an argument too: the film the render writes sits on it (static_cache)
+                frozen = static_cache(dr.freeze(lambda scene, sn, it_, sd, n=spp: self.render_passes(scene, sn, it_, n, sd),
+                                                backend=dr.JitBackend.CUDA, auto_opaque=False,
+                                                warn_after=FREEZE_WARN_AFTER))
+                self.frozen_args[key] = (self.scene, self.sensor, its)
+                self._settle(frozen, self.scene, self.sensor, its)
             else:
                 frozen = dr.freeze(lambda scene, it_, sd, n=spp: self.render_passes(scene, None, it_, n, sd),
-                                   backend=dr.JitBackend.CUDA, auto_opaque=False, warn_after=2)
+                                   backend=dr.JitBackend.CUDA, auto_opaque=False, warn_after=FREEZE_WARN_AFTER)
                 self.frozen_args[key] = (self.scene, its)
                 self._settle(frozen, self.scene, its)
             self.frozen[key] = frozen  # listed by /v1/status only once both recordings are done
@@ -3192,6 +3431,38 @@ class Resident:
         progress.FREEZE.end(ok)
 
     def finish(self, handle: tuple) -> tuple[np.ndarray, dict]:
+        crop = handle[2] if len(handle) > 2 else None   # (x, y, w, h) of a view rendered at a recorded size
+        img, breakdown = self._finish(handle[:2])
+        if crop is not None:   # see _recorded_host
+            x, y, w, h = crop
+            img = np.ascontiguousarray(img[y:y + h, x:x + w])
+        return img, breakdown
+
+    def _recorded_host(self, width: int, height: int, spp: int, pass_name: str, look) -> tuple | None:
+        """CROP_TO_RECORDED: (W, H) of the smallest single-view recording that can render a ``width`` x ``height`` view
+        (same spp per call, pass and settings, at least as large, even margins), or None (this size is recorded, or none
+        fits: it records)."""
+        if not (CROP_TO_RECORDED and self.freeze) or (look.band == 2 and not self.rgbn):
+            return None
+        fs = self.freeze_spp
+        per_call = fs if fs and int(spp) > fs and int(spp) % fs == 0 else int(spp)
+        sky = dict(look.nir).get("daylight", self.sky_nir) if self.rgbn else None
+        saved = (self.flash_pdf, self.max_depth, self.rr_depth, self.caustics, self.split, self.unpolarized)
+        try:   # the key this view would have, with its Look's settings
+            self.flash_pdf, self.max_depth, self.rr_depth = float(look.flash_pdf), int(look.max_depth), int(look.rr_depth)
+            self.caustics, self.split = bool(look.caustics), bool(look.split)
+            self.unpolarized = bool(look.unpolarized) and self.mode == "polar"
+            want = self._key(per_call, width, height, pass_name, None, sky)
+        finally:
+            (self.flash_pdf, self.max_depth, self.rr_depth, self.caustics, self.split, self.unpolarized) = saved
+        if want in self.frozen:
+            return None
+        fits = [(k[1] * k[2], k[1], k[2]) for k in list(self.frozen)
+                if k[0] != "batch" and k[0] == want[0] and k[3:] == want[3:] and k[1] >= width and k[2] >= height
+                and (k[1] - width) % 2 == 0 and (k[2] - height) % 2 == 0]
+        return min(fits)[1:] if fits else None
+
+    def _finish(self, handle: tuple) -> tuple[np.ndarray, dict]:
         img, breakdown = handle
         if isinstance(img, np.ndarray):
             return img, breakdown
@@ -3246,10 +3517,13 @@ class Resident:
         catches anything else a first render leaves different, here rather than on a viewer's next frame."""
         import drjit as dr
 
-        for _ in range(2):
+        for call in range(2):
+            t = time.monotonic()
             progress.FREEZE.next_call()
             dr.eval(frozen(*args, dr.opaque(self.mi.UInt32, 0)))
             trim_host_memory()
+            print(f"[freeze] call {call + 1}: {time.monotonic() - t:.1f} s ({getattr(frozen, 'n_recordings', '?')} "
+                  f"recording(s))", flush=True)
 
     def render_many(self, cams: list, width: int, height: int, hfov_deg: float, spp: int, seed: int,
                     pass_name: str = "own", follow: bool | None = None, look: Look = Look()) -> list:
@@ -3306,10 +3580,10 @@ class Resident:
                 print(f"[freeze] new recording: {self.name} {fkey}", flush=True)
                 # the sensor and seed are arguments, not closure values: a frozen replay only sees updated
                 # slot poses on objects it receives as inputs (production keeps its batch sensor inside the scene)
-                self.frozen[fkey] = dr.freeze(
+                self.frozen[fkey] = static_cache(dr.freeze(
                     lambda scene, sn, it, sd, n=int(spp):
                     mi.render(scene, sensor=sn, integrator=it, spp=n, seed=sd),
-                    backend=dr.JitBackend.CUDA, auto_opaque=False, warn_after=2)
+                    backend=dr.JitBackend.CUDA, auto_opaque=False, warn_after=FREEZE_WARN_AFTER))
                 self.frozen_args[fkey] = (self.scene, sensor, integrator)   # what _absorb replays it with, as the others
                 self._prepare_inputs(sensor, integrator)
                 self._settle(self.frozen[fkey], self.scene, sensor, integrator)
@@ -3610,8 +3884,11 @@ class Renderer:
         blend = self.blend_of(scan)
         if blend is None:
             raise ValueError(f"{scan} has no .blend (tools/attach_blend.py)")
-        if self.cycles_gpu == "exclusive":
+        # the host's memory too: Blender holding a large .blend (PH56: 14.8 GB) beside a resident Mitsuba scene (11 GB) took
+        # the machine to 96 %, the kernel ended Blender and the memory guard the server
+        if self.cycles_gpu == "exclusive" or SWITCH_NEED.must_free_other("cycles", scan):
             self.free_mitsuba()
+        SWITCH_NEED.begin("cycles", scan)
         def stage(name: str) -> None:   # the .blend is open; Cycles prepares its GPU kernels for this scene's features
             ACTIVITY.rename(f"preparing Cycles kernels for {scan}")
         with ACTIVITY.doing(f"loading {scan} in Blender"):
@@ -3626,6 +3903,7 @@ class Renderer:
                 worker = cycles_backend.CyclesWorker(blend[0], blend[1], self.cycles_device, on_stage=stage,
                                                      paths=blend[2] if len(blend) > 2 else None)
         self.cycles = (scan, worker)
+        SWITCH_NEED.done("cycles", scan)
         print(f"[cycles] {scan}: {blend[0].name} ready in {worker.load_s:.0f}s (GPU kernels {worker.info.get('warm_s')}s) {worker.info}", flush=True)
         return worker
 
@@ -3644,7 +3922,9 @@ class Renderer:
         if threading.current_thread() is not threading.main_thread():
             return self.executor.submit(self.free_mitsuba).result()
         had = bool(self.cache)
-        self.cache.clear()
+        while self.cache:   # each let go as an eviction does (its recordings close over it: _evict)
+            _, old = self.cache.popitem(last=False)
+            self._evict(old)
         gc.collect()
         self.dr.flush_malloc_cache()
         if had:
@@ -3896,8 +4176,9 @@ class Renderer:
                                f"({held['total_gb']} GB 중)를 넘어 렌더 서버를 내렸습니다. {left // 60}분 {left % 60}초 뒤 다시 "
                                f"시도할 수 있습니다 (더 작은 씬이나 다른 씬은 바로 됩니다)")
         LOADING["scan"] = scan
-        if self.cycles is not None and self.cycles_gpu == "exclusive":
+        if self.cycles is not None and (self.cycles_gpu == "exclusive" or SWITCH_NEED.must_free_other("mitsuba", scan)):
             self.free_cycles()
+        SWITCH_NEED.begin("mitsuba", scan)   # done after its first recordings (Resident._absorb)   # (the host's memory as well as the GPU's: see cycles_worker)
         while len(self.cache) >= self.max_resident:
             _, old = self.cache.popitem(last=False)
             self._evict(old)
@@ -3932,6 +4213,7 @@ class Renderer:
                 bodies=body_models.scene_xml(self.body_models, [(b, name) for b, name, _ in with_bodies[0]])
                 if with_bodies else "",
                 objects=self.object_shapes(scan) if with_bodies and OBJECT_INSTANCES else None)   # pushed: instances
+        loaded.switch_scan = scan
         loaded.scene_dir, loaded.scene_xml = base, xml   # the Solid preview's object filters read the scene's parts
         self.cache[rkey] = loaded
         # the scenes let go before this load: freed by now? (the GPU loop's last job keeps one until the next is done)
@@ -3954,6 +4236,10 @@ class Renderer:
         before = host_rss_gb()
         if getattr(self, "last_solid", None) is not None and self.last_solid is getattr(old, "_raster", None):
             self.last_solid = None
+        for name in ("frozen", "_lidar_frozen"):   # their recordings and static caches (which hold the scene's arrays)
+            for f in list(getattr(old, name, {}).values()):
+                with contextlib.suppress(Exception):
+                    f.frozen.clear()
         for name in ("frozen", "frozen_args", "dual_sensors", "batch_sensors", "dual_pose", "_lidar_frozen"):
             with contextlib.suppress(Exception):
                 getattr(old, name).clear()
@@ -4278,10 +4564,10 @@ class Renderer:
                 if len(run) > 1:  # added on the GPU, read back once
                     handles = {b: [self._sum_handles(hs)] for b, hs in handles.items()}
                 if unpolarized and resident.rgbn:  # S0 is all an unpolarized frame reads: 4 of the film's 19 channels
-                    handles = {b: [(resident.intensity_lanes(img), bd) for img, bd in hs] for b, hs in handles.items()}
+                    handles = {b: [(resident.intensity_lanes(h[0]), *h[1:]) for h in hs] for b, hs in handles.items()}
                 if self.readback is not None:  # each image copied out behind its own kernels (readback.py)
-                    handles = {b: [(img if isinstance(img, np.ndarray) else self.readback.start(img), bd)
-                                   for img, bd in hs] for b, hs in handles.items()}
+                    handles = {b: [(h[0] if isinstance(h[0], np.ndarray) else self.readback.start(h[0]), *h[1:])
+                                   for h in hs] for b, hs in handles.items()}
             else:  # batch sensor: completes here
                 batch = {b: [resident.render_many(cams, width, height, hfovs or hfov, spp, seed, p, follow, look)
                              for p in passes] for b, look in looks.items()}
@@ -4441,11 +4727,11 @@ class Renderer:
         """One handle for several passes of a view: their images added (lazily, on the GPU when frozen) and
         their timings summed. The film's colour channels are S0, so the sum's are the summed S0 too."""
         img, breakdown = handles[0][0], dict(handles[0][1])
-        for other, parts in handles[1:]:
-            img = img + other
-            for k, v in parts.items():
+        for h in handles[1:]:
+            img = img + h[0]
+            for k, v in h[1].items():
                 breakdown[k] = breakdown.get(k, 0.0) + v
-        return img, breakdown
+        return (img, breakdown, *handles[0][2:])   # (a crop: every pass of a view renders the same way)
 
     def _assemble(self, key: tuple, cams: list, per_band: dict, parts: dict, render_s: float) -> tuple:
         scan, variant, mode, width, height, hfov, spp, seed, denoise = key[:9]

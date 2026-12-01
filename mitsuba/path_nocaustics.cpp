@@ -6,6 +6,7 @@
 #include <mitsuba/render/integrator.h>
 #include <mitsuba/render/mueller.h>
 #include <mitsuba/render/records.h>
+#include <drjit/if_stmt.h>
 
 NAMESPACE_BEGIN(mitsuba)
 
@@ -93,6 +94,19 @@ public:
         m_caustics = props.get<bool>("caustics", false);
         m_sky_nir = props.get<ScalarFloat>("sky_nir", 1.f);
         m_unpolarized = props.get<bool>("unpolarized", false);
+        // runtime_settings: max_depth, rr_depth, caustics, sky_nir and unpolarized are inputs (opaque, traversed as
+        // rt_*), not constants of the traced code: one frozen recording serves every camera's settings
+        m_runtime = props.get<bool>("runtime_settings", false);
+        // runtime_polarization: also polarization on or off as an input (both paths traced: a frozen recording of PH56
+        // took 19.5 GB of host memory instead of ~12, past the machine). Off: 'unpolarized' stays a constant
+        m_runtime_polarization = m_runtime && props.get<bool>("runtime_polarization", false);
+        if constexpr (dr::is_jit_v<Float>) {
+            m_rt_max_depth = dr::opaque<UInt32>(m_max_depth);
+            m_rt_rr_depth = dr::opaque<UInt32>(m_rr_depth);
+            m_rt_caustics = dr::opaque<UInt32>(m_caustics ? 1u : 0u);
+            m_rt_unpolarized = dr::opaque<UInt32>(m_unpolarized ? 1u : 0u);
+            m_rt_sky_nir = dr::opaque<Float>(m_sky_nir);
+        }
         m_assist = std::string(props.get<std::string_view>("assist", ""));
         m_hidden = std::string(props.get<std::string_view>("hidden", ""));
         m_hidden_spec = std::string(props.get<std::string_view>("hidden_specular", ""));
@@ -177,6 +191,13 @@ public:
         cb->put("grid_alias", m_grid_alias, ParamFlags::NonDifferentiable);
         cb->put("grid_lut", m_grid_lut, ParamFlags::NonDifferentiable);
         cb->put("hidden_tab", m_hidden_tab, ParamFlags::NonDifferentiable);
+        if (m_runtime) {
+            cb->put("rt_max_depth", m_rt_max_depth, ParamFlags::NonDifferentiable);
+            cb->put("rt_rr_depth", m_rt_rr_depth, ParamFlags::NonDifferentiable);
+            cb->put("rt_caustics", m_rt_caustics, ParamFlags::NonDifferentiable);
+            cb->put("rt_unpolarized", m_rt_unpolarized, ParamFlags::NonDifferentiable);
+            cb->put("rt_sky_nir", m_rt_sky_nir, ParamFlags::NonDifferentiable);
+        }
     }
 
     void parameters_changed(const std::vector<std::string> & /*keys*/) override {
@@ -201,6 +222,15 @@ public:
                                      const Medium *medium,
                                      Float *aovs,
                                      Bool active) const override {
+        if constexpr (is_polarized_v<Spectrum> && dr::is_jit_v<Float>) {
+            if (m_runtime_polarization) {   // both paths in the traced code, the one run chosen by an input
+                using Ret = dr::tuple<Spectrum, Bool>;
+                Ret rv = dr::if_stmt(dr::make_tuple(ray_, active, ref<Sampler>(sampler)), Bool(m_rt_unpolarized != 0u),
+                                     PathFn<true>{ this, scene, medium }, PathFn<false>{ this, scene, medium },
+                                     "path_nocaustics_polarization");
+                return { dr::get<0>(rv), dr::get<1>(rv) };
+            }
+        }
         if constexpr (is_polarized_v<Spectrum>) {
             if (m_unpolarized) {
                 auto [value, valid] = sample_impl<UnpolarizedSpectrum>(scene, sampler, ray_, medium, aovs, active);
@@ -209,6 +239,22 @@ public:
         }
         return sample_impl<Spectrum>(scene, sampler, ray_, medium, aovs, active);
     }
+
+    /// runtime_settings: one branch of the polarization switch (a named type: dr::if_stmt on lambdas did not compile)
+    template <bool Unpolarized> struct PathFn {
+        const PathNoCausticsIntegrator *self;
+        const Scene *scene;
+        const Medium *medium;
+        dr::tuple<Spectrum, Bool> operator()(RayDifferential3f &r, Bool &a, ref<Sampler> &s) const {
+            if constexpr (Unpolarized) {
+                auto [value, valid] = self->template sample_impl<UnpolarizedSpectrum>(scene, s.get(), r, medium, nullptr, a);
+                return { mueller::depolarizer(value), valid };
+            } else {
+                auto [value, valid] = self->template sample_impl<Spectrum>(scene, s.get(), r, medium, nullptr, a);
+                return { value, valid };
+            }
+        }
+    };
 
     /// The value of a BSDF or an emitter as a path of type ``S`` carries it (the whole Mueller matrix, or its (0, 0) entry)
     template <typename S> S lift(const Spectrum &x) const {
@@ -235,7 +281,7 @@ public:
                                    Bool active) const {
         MI_MASKED_FUNCTION(ProfilerPhase::SamplingIntegratorSample, active);
 
-        if (unlikely(m_max_depth == 0))
+        if (unlikely(!m_runtime && m_max_depth == 0))
             return { dr::zeros<S>(), false };
 
         // --------------------- Configure loop state ----------------------
@@ -533,7 +579,9 @@ public:
                 // Accumulate, being careful with polarization (see spec_fma)
                 // Reached through a near-specular bounce after a rough one: a caustic.
                 Mask hit_active = (ls.prev_bsdf_pdf > 0.f) && counted;
-                if (!m_caustics)
+                if (m_runtime)
+                    hit_active &= (m_rt_caustics != 0u) || !ls.prev_caustic;
+                else if (!m_caustics)
                     hit_active &= !ls.prev_caustic;
                 // the environment: daylight's near-infrared share in the near-infrared lane (RGBN) or slot
                 ls.result = spec_fma(
@@ -543,7 +591,8 @@ public:
             }
 
             // Continue tracing the path at this point?
-            Bool active_next = (ls.depth + 1 < m_max_depth) && si.is_valid();
+            Bool active_next = (m_runtime ? Bool(ls.depth + 1 < m_rt_max_depth) : Bool(ls.depth + 1 < m_max_depth))
+                               && si.is_valid();
 
             if (dr::none_or<false>(active_next)) {
                 ls.active = active_next;
@@ -592,7 +641,7 @@ public:
                             dr::masked(ds.pdf, occluded) = 0.f;
                         }
                     }
-                    if (m_sky_nir != 1.f && scene->environment() != nullptr)
+                    if ((m_runtime || m_sky_nir != 1.f) && scene->environment() != nullptr)
                         em_weight = sky_nir(em_weight, ds.emitter == EmitterPtr(scene->environment()), si.time);
                 }
                 active_em &= (ds.pdf != 0.f);
@@ -619,7 +668,9 @@ public:
             // --------------- Emitter sampling contribution ----------------
 
             // Emitter sample through a near-specular lobe after a rough bounce.
-            if (!m_caustics)
+            if (m_runtime)
+                active_em &= (m_rt_caustics != 0u) || !(ls.rough_seen && (bsdf_pdf > m_specular_pdf_threshold));
+            else if (!m_caustics)
                 active_em &= !(ls.rough_seen && (bsdf_pdf > m_specular_pdf_threshold));
 
             if (dr::any_or<true>(active_em)) {
@@ -703,7 +754,7 @@ public:
             Float throughput_max = dr::max(unpolarized_spectrum(ls.throughput));
 
             Float rr_prob = dr::minimum(throughput_max * dr::square(ls.eta), .95f);
-            Mask rr_active = ls.depth >= m_rr_depth,
+            Mask rr_active = m_runtime ? Mask(ls.depth >= m_rt_rr_depth) : Mask(ls.depth >= m_rr_depth),
                  rr_continue = ls.sampler->next_1d() < rr_prob;
 
             /* Differentiable variants of the renderer require the russian
@@ -760,10 +811,11 @@ public:
      * 0.5 or more).
      */
     template <typename S> S sky_nir(const S &value, Mask sky, Float time) const {
-        if (m_sky_nir == 1.f)
+        if (!m_runtime && m_sky_nir == 1.f)
             return value;
+        Float share = m_runtime ? m_rt_sky_nir : Float(m_sky_nir);
         if constexpr (is_rgbn_v<Spectrum>) {
-            UnpolarizedSpectrum f(1.f, 1.f, 1.f, dr::select(sky, m_sky_nir, 1.f));
+            UnpolarizedSpectrum f(1.f, 1.f, 1.f, dr::select(sky, share, 1.f));
             S out = value;
             if constexpr (is_polarized_v<S>) {
                 for (size_t i = 0; i < 4; ++i)
@@ -774,7 +826,7 @@ public:
             }
             return out;
         } else {
-            return value * dr::select(sky && (time > .5f), m_sky_nir, 1.f);
+            return value * dr::select(sky && (time > .5f), share, 1.f);
         }
     }
 
@@ -801,6 +853,10 @@ public:
     bool m_caustics;
     ScalarFloat m_sky_nir;
     bool m_unpolarized;
+    bool m_runtime = false;
+    bool m_runtime_polarization = false;
+    UInt32 m_rt_max_depth, m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized;   // runtime_settings: the inputs
+    Float m_rt_sky_nir;
     std::string m_assist;
     std::string m_hidden;
     std::string m_hidden_spec;
@@ -816,7 +872,8 @@ public:
     AssistMode m_assist_mode;
 
     MI_DECLARE_CLASS(PathNoCausticsIntegrator)
-    MI_TRAVERSE_CB(Base, m_grid_meta, m_grid_pdf, m_grid_prob, m_grid_alias, m_grid_lut, m_hidden_tab)
+    MI_TRAVERSE_CB(Base, m_grid_meta, m_grid_pdf, m_grid_prob, m_grid_alias, m_grid_lut, m_hidden_tab, m_rt_max_depth,
+                   m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized, m_rt_sky_nir)
 };
 
 MI_EXPORT_PLUGIN(PathNoCausticsIntegrator)
