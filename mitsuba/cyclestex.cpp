@@ -573,8 +573,39 @@ protected:
     int m_n_ramps = 0;
     ScalarFloat m_mean = .5f;
 
-    MI_TRAVERSE_CB(Texture, m_img[0], m_img[1], m_img[2], m_img[3], m_img[4], m_img[5], m_img[6], m_img[7], m_preview,
-                   m_ramps)
+    /// A named texture is one of the scene's own (a top-level ``ctex_img_k``, a preview by ``<ref>``): the scene traverses
+    /// it already, and a frozen function's input reached again by another path is copied. Every program sharing an image
+    /// copied it once more (PH56: past 20 GB of GPU memory at its first recording); only inline textures are traversed here.
+    static bool scene_level(const Texture *t) {
+        if (!t)
+            return true;
+        std::string_view id = t->id();
+        return !id.empty() && !string::starts_with(id, "_unnamed_");
+    }
+
+    void traverse_1_cb_ro(void *payload, drjit::detail::traverse_callback_ro fn) const override {
+        if (!jit_flag(JitFlag::EnableObjectTraversal))
+            return;
+        Texture::traverse_1_cb_ro(payload, fn);
+        for (size_t k = 0; k < MaxImages; ++k)
+            if (!scene_level(m_img[k].get()))
+                drjit::traverse_1_fn_ro(m_img[k], payload, fn);
+        if (!scene_level(m_preview.get()))
+            drjit::traverse_1_fn_ro(m_preview, payload, fn);
+        drjit::traverse_1_fn_ro(m_ramps, payload, fn);
+    }
+
+    void traverse_1_cb_rw(void *payload, drjit::detail::traverse_callback_rw fn) override {
+        if (!jit_flag(JitFlag::EnableObjectTraversal))
+            return;
+        Texture::traverse_1_cb_rw(payload, fn);
+        for (size_t k = 0; k < MaxImages; ++k)
+            if (!scene_level(m_img[k].get()))
+                drjit::traverse_1_fn_rw(m_img[k], payload, fn);
+        if (!scene_level(m_preview.get()))
+            drjit::traverse_1_fn_rw(m_preview, payload, fn);
+        drjit::traverse_1_fn_rw(m_ramps, payload, fn);
+    }
 };
 
 MI_EXPORT_PLUGIN(CyclesTexture)

@@ -30,6 +30,15 @@ a mirror. ``measure`` turns that into what the sensor reports:
    least ``second_ratio`` of the first: real OS0 data has second returns on 0.3 % of beams). NEAR_IR (ambient light)
    is not simulated: 0.
 
+6. **Wet surfaces.** A surface the scene makes wet (a puddle's or wet asphalt's smooth coat, its darker base) returns
+   less on its own: the return is its material's BSDF toward the sensor, so at a grazing angle almost nothing comes back
+   and, with the detection law under 10 % (r90), such points drop out a few metres away. ``wet`` adds a water film where
+   the scene has none (for a weather layer; 0 by default).
+   Film model: Water over a surface reflects part of the beam away at the water's surface, in
+   and out (Fresnel, n = 1.33: 2 % head-on, half at grazing incidence), and the surface under it is darker (WET_DARKEN,
+   an estimate). A road seen at a grazing angle then sends back too little to be detected beyond a few metres, as
+   real sensors lose wet roads; walls seen head-on keep theirs. Raindrops in the air are not simulated.
+
 Each beam leaves at its own azimuth offset from the column's (the staggering of the real sensors' metadata) and from its
 origin on the optics' circle (``origin_mm``). The data's B x C arrays are as the sensor gives them, staggered
 (``destagger`` lines a row up with the azimuths, as ouster-sdk's does); the picture is destaggered. A whole turn is
@@ -40,6 +49,7 @@ ouster-sdk's test metadata; what they do not give is marked "estimate".
 from __future__ import annotations
 
 import math
+import os
 import zlib
 from dataclasses import dataclass
 
@@ -76,6 +86,29 @@ Z90 = 1.2815515655446004      # the standard normal's 90 % point
 RETRO_TOP = 864.0             # REFLECTIVITY 255: this many times a white Lambertian target
 
 
+LOW_GAMMA = 0.5               # below a 10 % target the detection range goes with sqrt(rho): the signal's inverse square
+WET_DARKEN = 0.25             # a wet road's diffuse return against the dry one's, under the water (estimate: wet
+                              # asphalt's darkening; to be fitted to a real wet drive's returns)
+USE_TORCH = os.environ.get("OPTICALNAV_LIDAR_TORCH", "1") != "0"   # 0: numpy alone (the reference)
+
+
+def _lib(a):
+    """numpy for numpy values, else torch (the module of a tensor)."""
+    if isinstance(a, (np.ndarray, float, int, np.floating)):
+        return np
+    import torch
+    return torch
+
+
+def _fresnel_water(c, lib):
+    """Unpolarized Fresnel reflectance of water (n = 1.33) at incidence cosine ``c``."""
+    n = 1.33
+    s = lib.sqrt(1.0 - (1.0 - c * c) / (n * n))
+    rs = (c - n * s) / (c + n * s)
+    rp = (s - n * c) / (s + n * c)
+    return 0.5 * (rs * rs + rp * rp)
+
+
 def _phi(x: np.ndarray) -> np.ndarray:
     from scipy.special import ndtr
     return ndtr(x)
@@ -107,8 +140,17 @@ class OusterLidar(Lidar):
     photons_10: float = 60.0          # SIGNAL of the 10 % target at its 10 % range (estimate)
     oversample: int = 2               # rendered pixels per column, each way
     rate_hz: float = 10.0
+    wet: float = 0.0                  # a water film over every surface (wet_factor), for a weather layer to set (not a user
+                                      # setting): the scene's own wet materials already return less through their BSDF
     display: str = "all"              # the picture (VIEWS): "all" (the 3D view over the range and reflectivity images),
                                       # "cloud" (the 3D view), "range" or "intensity" (one image); a viewer's buttons switch it
+
+    # the sensor's own lidar_mode settings (columns x Hz): 2048 columns turn at 10 Hz only
+    LIDAR_MODES = ("512x10", "512x20", "1024x10", "1024x20", "2048x10")
+
+    @property
+    def lidar_mode(self) -> str:
+        return f"{self.samples}x{int(round(self.rate_hz))}"
 
     def __post_init__(self):
         if self.model not in MODELS:
@@ -171,7 +213,11 @@ class OusterLidar(Lidar):
         return offs, w / w.sum()
 
     def _gather(self, outs: list) -> tuple[np.ndarray, np.ndarray]:
-        """Each beam's footprint rays: (B x C x K x 6 channels, the columns' azimuths in deg)."""
+        """Each beam's footprint rays: (B x C x K x 6 channels, the columns' azimuths in deg). With torch: a tensor on
+        its device, the pixels each ray reads cached per image size (they are geometry alone)."""
+        torch = self._torch()
+        if torch is not None:
+            return self._gather_torch(outs, torch), np.arange(self.samples) * (360.0 / self.samples)
         az = self.beam_azimuths()
         el = np.radians(np.asarray(self.elevations_deg))[:, None] * np.ones_like(az)
         offs, _ = self.footprint()
@@ -190,6 +236,120 @@ class OusterLidar(Lidar):
                 out[sel, j] = img[row[sel], col[sel]]
         return out, np.arange(self.samples) * (360.0 / self.samples)
 
+    # --- the same on torch (the viewer's GPU, else its CPU threads): _gather and measure took ~0.4 s of Python a scan ---
+    @staticmethod
+    def _torch():
+        if not USE_TORCH:
+            return None
+        try:
+            import torch
+        except ImportError:
+            return None
+        return torch
+
+    @staticmethod
+    def _device(torch):
+        return torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+
+    def _gather_torch(self, outs: list, torch):
+        dev = self._device(torch)
+        rows = outs[0]["lidar"].shape[0]
+        cache = self.__dict__.setdefault("_pixels", {})
+        if (rows, str(dev)) not in cache:
+            az = self.beam_azimuths()
+            el = np.radians(np.asarray(self.elevations_deg))[:, None] * np.ones_like(az)
+            offs, _ = self.footprint()
+            per = []
+            for da, de in offs:
+                a = az + math.degrees(da)
+                q = np.floor(((a + 45.0) % 360.0) / 90.0).astype(int)
+                rel = np.radians((a - 90.0 * q + 180.0) % 360.0 - 180.0)
+                u, v = self._pixel(rel, np.tan(el + de), rows)
+                col = np.clip(np.rint(u).astype(int), 0, self.resolution_px - 1)
+                row = np.clip(np.rint(v).astype(int), 0, rows - 1)
+                # one index into the four images stacked: quadrant, row, column
+                per.append(torch.as_tensor((q * rows + row) * self.resolution_px + col, device=dev, dtype=torch.long))
+            cache[(rows, str(dev))] = torch.stack(per, -1)                       # B x C x K
+        index = cache[(rows, str(dev))]
+        stack = torch.stack([torch.as_tensor(np.asarray(o["lidar"], np.float32)) for o in outs[:4]]).to(dev)  # 4 x R x W x 6
+        return stack.reshape(-1, stack.shape[-1])[index]                         # B x C x K x 6
+
+    def _measure_torch(self, rays, rng, unit: str) -> dict:
+        """measure (noise on) in torch: the same steps, numbers drawn from a generator seeded from ``rng``."""
+        torch = self._torch()
+        t = rays if torch.is_tensor(rays) else torch.as_tensor(np.asarray(rays, np.float32), device=self._device(torch))
+        dev, f64 = t.device, torch.float64
+        g = torch.Generator(device=dev)
+        g.manual_seed(int(rng.integers(0, 2 ** 62)))
+        lo, hi = self.range_m
+        rng_m, ret, cos, first_m, first_kind, first_cos = (t[..., i].to(f64) for i in range(6))
+        ret = ret * self.wet_factor(cos)                                          # 6. a wet surface
+        _, w = self.footprint()
+        w = torch.as_tensor(w, device=dev, dtype=f64)
+        cand_r = torch.cat([rng_m, first_m[..., :1]], -1)
+        fresnel = torch.where(first_kind[..., 0] == 1, 0.9, 0.04)
+        ang = torch.rad2deg(torch.arccos(first_cos[..., 0].clamp(0.0, 1.0)))
+        spec_rho = torch.where(first_kind[..., 0] > 0, fresnel * self.specular_gain * torch.exp(-(ang / self.specular_cone_deg) ** 2),
+                               torch.zeros_like(ang))
+        cand_rho = torch.cat([ret * w, spec_rho[..., None]], -1)
+        live = (cand_r > 0.0) & (cand_rho > 0.0)
+        FAR = 1e9
+        rs, order = torch.sort(torch.where(live, cand_r, torch.full_like(cand_r, FAR)), -1)
+        ps = torch.gather(torch.where(live, cand_rho, torch.zeros_like(cand_rho)), -1, order)
+        real = rs < FAR
+        gap = torch.diff(rs, dim=-1) > self.pulse_m
+        group = torch.cat([torch.zeros(rs.shape[:-1] + (1,), dtype=torch.long, device=dev), torch.cumsum(gap.long(), -1)], -1)
+        n = rs.shape[-1]
+        onehot = (group[..., None] == torch.arange(n, device=dev)) & real[..., None]
+        sig = ps / torch.where(real, rs, torch.ones_like(rs)).clamp(min=lo) ** 2
+        g_sig = (onehot * sig[..., None]).sum(-2)
+        g_rng = (onehot * (sig * torch.where(real, rs, torch.zeros_like(rs)))[..., None]).sum(-2) / g_sig.clamp(min=1e-30)
+        g_rho = g_sig * g_rng.clamp(min=lo) ** 2
+        rsx = rs[..., None].expand(onehot.shape)
+        spread = (torch.where(onehot, rsx, torch.full_like(rsx, -FAR)).amax(-2)
+                  - torch.where(onehot, rsx, torch.full_like(rsx, FAR)).amin(-2)) > 0.10
+        best = torch.argsort(-g_sig, -1)[..., :2]
+        take = lambda a, i: torch.gather(a, -1, best[..., i:i + 1])[..., 0]
+        s1, s2, r1, r2, p1, p2 = take(g_sig, 0), take(g_sig, 1), take(g_rng, 0), take(g_rng, 1), take(g_rho, 0), take(g_rho, 1)
+        mixed = take(spread.long(), 0) > 0
+        K = t.shape[2]
+        spec_group = torch.gather(group, -1, torch.argmax((order == K).int(), -1)[..., None])[..., 0]
+        specular = (cand_rho[..., K] > 0) & (cand_r[..., K] > 0) & (spec_group == best[..., 0])
+        rand = lambda: torch.rand(s1.shape, generator=g, device=dev, dtype=f64)
+        normal = lambda: torch.randn(s1.shape, generator=g, device=dev, dtype=f64)
+        # 2. detection
+        det = lambda r, p: torch.special.ndtr(Z90 + torch.log(self.r90(p) / r.clamp(min=1e-6)) * Z90 / self.spec["fall"])
+        d1 = (s1 > 0) & (rand() < det(r1, p1))
+        d2 = (s2 > 0) & (s2 >= self.second_ratio * s1) & (rand() < det(r2, p2))
+        # 4. range noise, each beam's offset, the millimetre
+        beam = np.random.default_rng(zlib.crc32(f"{self.model}/{unit}".encode()))
+        bias = torch.as_tensor(beam.normal(0.0, self.bias_m, (s1.shape[0], 1)), device=dev, dtype=f64)
+        edges = torch.as_tensor([b[0] for b in self.spec["precision"]], device=dev, dtype=f64)
+        sigs = torch.as_tensor([b[1] for b in self.spec["precision"]], device=dev, dtype=f64)
+        lo_s, hi_s = self.spec["span"]
+
+        def prec(r, rho):
+            base = sigs[torch.searchsorted(edges, r.contiguous(), side="left").clamp(max=len(sigs) - 1)]
+            return (base * torch.sqrt(0.1 / rho.clamp(min=1e-6))).clamp(lo_s, max(hi_s, float(sigs.max())))
+        r1n = torch.round((r1 + bias + normal() * prec(r1, p1)) * 1000.0) / 1000.0
+        r2n = torch.round((r2 + bias + normal() * prec(r2, p2)) * 1000.0) / 1000.0
+        ok1 = d1 & (r1 >= lo) & (r1n <= hi)
+        ok2 = d2 & (r2 >= lo) & (r2n <= hi) & ok1
+        # 5. channels
+        expect = p1 / 0.1 * (self.range10 / r1.clamp(min=lo)) ** 2 * self.photons_10
+        photons = torch.poisson(expect.clamp(max=1e12), generator=g)
+        rho1 = photons / expect.clamp(min=1e-9) * p1
+        zero = torch.zeros_like(r1)
+        host = lambda a: a.cpu().numpy()
+        out = {"range": torch.where(ok1, r1n, zero), "signal": torch.where(ok1, photons.clamp(max=65535.0), zero),
+               "range2": torch.where(ok2, r2n, zero), "mixed": ok1 & mixed, "specular": ok1 & specular,
+               "phantom": ok1 & ~specular & (first_kind[..., 0] == 1)}
+        out = {k: host(v) for k, v in out.items()}
+        ok1h, ok2h = host(ok1), host(ok2)
+        out["reflectivity"] = np.where(ok1h, reflectivity_code(host(rho1)), 0.0)
+        out["reflectivity2"] = np.where(ok2h, reflectivity_code(host(p2)), 0.0)
+        return out
+
     def precision(self, r: np.ndarray, rho: np.ndarray) -> np.ndarray:
         """1-sigma range noise: the Rev 6 table's (10 % Lambertian) at range ``r``, scaled by sqrt(0.1 / rho), within
         the Rev 7 span (and the table's largest)."""
@@ -200,15 +360,38 @@ class OusterLidar(Lidar):
         lo, hi = self.spec["span"]
         return np.clip(base * np.sqrt(0.1 / np.maximum(rho, 1e-6)), lo, max(hi, float(sig.max())))
 
+    def r90(self, rho):
+        """The range a return of reflectance ``rho`` is still seen 90 % of the time at (module docstring, 2): the
+        datasheet's power law between its 10 % and 80 % targets; below 10 % the signal's own inverse square (rho / r^2 at
+        a fixed threshold: R ~ sqrt(rho)), not the datasheet's flatter law carried on, which saw a wet road's 0.3 %
+        returns out to 30 m. Works on numpy arrays and torch tensors."""
+        lib = _lib(rho)
+        x = lib.clip(rho, 1e-9, None) / 0.1 if lib is np else rho.clamp(min=1e-9) / 0.1
+        return self.range10 * lib.where(x >= 1.0, x ** self.gamma, x ** LOW_GAMMA)
+
     def detection(self, r: np.ndarray, rho: np.ndarray) -> np.ndarray:
         """The probability of detecting a return of reflectance ``rho`` at range ``r`` (module docstring, 2)."""
-        r90 = self.range10 * np.power(np.maximum(rho, 1e-9) / 0.1, self.gamma)
-        return _phi(Z90 + np.log(r90 / np.maximum(r, 1e-6)) * Z90 / self.spec["fall"])
+        return _phi(Z90 + np.log(self.r90(rho) / np.maximum(r, 1e-6)) * Z90 / self.spec["fall"])
+
+    def wet_factor(self, cos):
+        """What a wet surface sends back of what it sent dry, at the incidence ``cos`` (module docstring, 6): the beam
+        crosses the water's surface in and out (Fresnel, n = 1.33) and the wet surface under it is darker (WET_DARKEN),
+        mixed with the dry surface by ``wet``. Works on numpy arrays and torch tensors."""
+        if self.wet <= 0.0:
+            return 1.0
+        lib = _lib(cos)
+        c = lib.clip(cos, 0.0, 1.0) if lib is np else cos.clamp(0.0, 1.0)
+        t = 1.0 - _fresnel_water(c, lib)
+        return 1.0 - self.wet + self.wet * t * t * WET_DARKEN
 
     def measure(self, rays: np.ndarray, rng: np.random.Generator | None, unit: str = "") -> dict:
         """What the sensor reports from the footprint rays (B x C x K x 6, Resident.LIDAR_CHANNELS); ``rng`` None: the
         ideal sensor (the footprint's centre, no noise, every return). ``unit`` names the sensor: its beams' offsets."""
         lo, hi = self.range_m
+        if rng is not None and self._torch() is not None:   # the same, on the GPU (or torch's CPU threads, the GIL let go)
+            return self._measure_torch(rays, rng, unit)
+        if not isinstance(rays, np.ndarray):   # a tensor from _gather (torch)
+            rays = rays.cpu().numpy()
         rng_m, ret, cos, first_m, first_kind, first_cos = (rays[..., i].astype(np.float64) for i in range(6))
         if rng is None:
             r = rng_m[..., 0]
@@ -218,6 +401,7 @@ class OusterLidar(Lidar):
                     "signal": np.where(ok, rho / 0.1 * (self.range10 / np.maximum(r, lo)) ** 2 * self.photons_10, 0.0),
                     "range2": np.zeros_like(r), "reflectivity2": np.zeros_like(r), "mixed": np.zeros_like(r, bool),
                     "specular": np.zeros_like(r, bool), "phantom": ok & (first_kind[..., 0] == 1)}
+        ret = ret * self.wet_factor(cos)   # 6. a wet surface
         _, w = self.footprint()
         # 1. candidate returns: the footprint's rays by their weight, and glass or a mirror met first near its normal
         cand_r = np.concatenate([rng_m, first_m[..., :1]], axis=-1)                         # B x C x (K + 1)

@@ -403,31 +403,43 @@ def _expand(scene_dir: Path, texts: dict[str, str], dynamic: dict, write: bool =
         else:
             labels, n = np.zeros(len(faces), np.int64), 1
         blocks = []
-        for k in range(n):
-            part = f"{sid}__p{k + 1}" if split else sid
-            for j, a in enumerate(arrays):
-                pick = (labels == k) & (child == j)
-                if not pick.any():
-                    continue
-                sub_f = faces[pick] - offs[j]
-                used, inv = np.unique(sub_f, return_inverse=True)
-                sub = {"positions": a["positions"][used], "faces": inv.reshape(-1, 3).astype(np.uint32), "extra": [],
-                       "normals": a["normals"][used] if a["normals"] is not None else None,
-                       "uvs": a["uvs"][used] if a["uvs"] is not None else None}
-                rest = rest_of(inners[j])
-                nid = f"{sid}__p{k + 1}m{j + 1}"
-                file = write_merged(scene_dir, [sub], f'\n    <string name="filename" value="assets/merged.ply" />{rest}')[0] \
-                    if write else f"assets/{nid}.ply"
-                mat = _REF_ID.search(rest) or re.search(r'<bsdf\b[^>]*\bid="([^"]+)"', rest)
-                note = {"id": nid, "label": f"{(s['note'] or {}).get('label') or sid} (piece {k + 1})" if isinstance(s["note"], dict)
-                        else f"{sid} (piece {k + 1})", "material": mat.group(1) if mat else nid, "piece_of": sid,
-                        "nav": {"blocks": True}}
-                blocks.append(f"\n  {NOTE_HEAD}{json.dumps(note, separators=(',', ':'))}-->\n  <shape type=\"ply\" id=\"{nid}\">"
-                              f'\n    <string name="filename" value="{file}" />{rest}</shape>')
-                info["part"][nid] = part
-                info["fresh"].add(nid)
-                if dynamic.get(part):
-                    info["dynamic"][nid] = dynamic[part]
+
+        def write_pieces():
+            for k in range(n):
+                part = f"{sid}__p{k + 1}" if split else sid
+                for j, a in enumerate(arrays):
+                    pick = (labels == k) & (child == j)
+                    if not pick.any():
+                        continue
+                    sub_f = faces[pick] - offs[j]
+                    used, inv = np.unique(sub_f, return_inverse=True)
+                    sub = {"positions": a["positions"][used], "faces": inv.reshape(-1, 3).astype(np.uint32), "extra": [],
+                           "normals": a["normals"][used] if a["normals"] is not None else None,
+                           "uvs": a["uvs"][used] if a["uvs"] is not None else None,
+                           "attrs": {k: v[used] for k, v in (a.get("attrs") or {}).items()}}
+                    rest = rest_of(inners[j])
+                    nid = f"{sid}__p{k + 1}m{j + 1}"
+                    file = write_merged(scene_dir, [sub], f'\n    <string name="filename" value="assets/merged.ply" />{rest}')[0] \
+                        if write else f"assets/{nid}.ply"
+                    mat = _REF_ID.search(rest) or re.search(r'<bsdf\b[^>]*\bid="([^"]+)"', rest)
+                    note = {"id": nid, "label": f"{(s['note'] or {}).get('label') or sid} (piece {k + 1})" if isinstance(s["note"], dict)
+                            else f"{sid} (piece {k + 1})", "material": mat.group(1) if mat else nid, "piece_of": sid,
+                            "nav": {"blocks": True}}
+                    blocks.append(f"\n  {NOTE_HEAD}{json.dumps(note, separators=(',', ':'))}-->\n  <shape type=\"ply\" id=\"{nid}\">"
+                                  f'\n    <string name="filename" value="{file}" />{rest}</shape>')
+                    info["part"][nid] = part
+                    info["fresh"].add(nid)
+                    if dynamic.get(part):
+                        info["dynamic"][nid] = dynamic[part]
+        try:
+            write_pieces()
+        except ValueError as exc:   # a merged PLY that does not read back as its parts (normals): the object left whole
+            print(f"  ! {sid}: {exc} (left whole)", flush=True)
+            for key_ in ("part", "dynamic"):
+                for nid_ in [x for x in info[key_] if x.startswith(f"{sid}__p")]:
+                    info[key_].pop(nid_, None)
+            info["fresh"] -= {x for x in info["fresh"] if x.startswith(f"{sid}__p")}
+            continue
         xml = "".join(blocks)
         block = s["lead"] + s["shape"]
         for name in names:
@@ -519,10 +531,20 @@ def load_arrays(scene_dir: Path, kind: str, inner: str) -> dict:
     mesh = mi.load_string(_geometry_xml(scene_dir, kind, inner))
     p = mi.traverse(mesh)
     extra = [k for k in p.keys() if k not in STANDARD_KEYS and not k.startswith("bsdf.")]
+    n = mesh.vertex_count()
+    # per-vertex attributes (vertex_<name>: a cyclestex program's colour or coordinate): merged with the vertices; any other
+    # extra parameter (a face attribute ...) keeps the shape apart
+    attrs = {}
+    for k in extra:
+        if k.startswith("vertex_"):
+            v = np.array(p[k], np.float32)
+            if n and v.size % n == 0:
+                attrs[k] = v.reshape(n, -1)
     return {"positions": np.array(p["vertex_positions"], np.float32).reshape(-1, 3),
             "normals": np.array(p["vertex_normals"], np.float32).reshape(-1, 3) if mesh.has_vertex_normals() else None,
             "uvs": np.array(p["vertex_texcoords"], np.float32).reshape(-1, 2) if mesh.has_vertex_texcoords() else None,
-            "faces": np.array(p["faces"], np.uint32).reshape(-1, 3), "extra": extra}
+            "faces": np.array(p["faces"], np.uint32).reshape(-1, 3), "extra": [k for k in extra if k not in attrs],
+            "attrs": attrs}
 
 
 def write_merged(scene_dir: Path, arrays: list[dict], merged_inner: str, body: bool = False) -> tuple[str, dict]:
@@ -545,6 +567,10 @@ def write_merged(scene_dir: Path, arrays: list[dict], merged_inner: str, body: b
         if merged[key] is not None:
             p[name] = type(p[name])(np.ascontiguousarray(merged[key]).ravel())
     p.update()
+    names = sorted((arrays[0].get("attrs") or {}).keys())
+    merged["attrs"] = {k: np.concatenate([a["attrs"][k] for a in arrays]) for k in names}
+    for k, v in merged["attrs"].items():   # the parts' vertex attributes, in the order of their vertices
+        mesh.add_attribute(k, v.shape[1], np.ascontiguousarray(v).ravel().tolist())
     if body:
         mesh.add_attribute(BODY_ATTRIBUTE, 1, [0.0] * len(merged["positions"]))
     assets = scene_dir / "assets"
@@ -558,6 +584,10 @@ def write_merged(scene_dir: Path, arrays: list[dict], merged_inner: str, body: b
         if (back["normals"] is None) != (merged["normals"] is None) or (merged["normals"] is not None and not np.allclose(
                 back["normals"], merged["normals"], rtol=0, atol=NORMAL_TOLERANCE)):
             bad.append("normals")
+        for k, v in merged["attrs"].items():
+            got = (back.get("attrs") or {}).get(k)
+            if got is None or got.shape != v.shape or not np.array_equal(got, v):
+                bad.append(k)
         if bad:
             raise ValueError(f"the merged PLY differs from its parts in {bad}")
         h = hashlib.sha1(tmp.read_bytes()).hexdigest()[:20]
@@ -725,8 +755,9 @@ def _merge_scene(scene_dir: Path, keep, dry_run: bool) -> dict:
             if a["extra"]:
                 kept["mesh_attributes"] += 1
                 continue
-            layouts.setdefault((a["normals"] is not None, a["uvs"] is not None), []).append(sid)
-        for (has_n, has_uv), sub in layouts.items():
+            attr_key = tuple(sorted((k, v.shape[1]) for k, v in (a.get("attrs") or {}).items()))
+            layouts.setdefault((a["normals"] is not None, a["uvs"] is not None, attr_key), []).append(sid)
+        for (has_n, has_uv, _attrs), sub in layouts.items():
             if len(sub) < 2 and not obj:
                 kept["single"] += 1
                 continue

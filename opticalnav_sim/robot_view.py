@@ -8,6 +8,8 @@ on through the render server, with the editor's lighting:
 
     GET  /api/robot/state                  pose, velocity, odometry, slip and friction per wheel, sensors, messages
     GET  /api/robot/frame/<sensor>.jpg     that sensor's latest image (through its sensor model and ISP)
+    GET  /api/robot/points/<sensor>.bin    a LiDAR's latest scan as points (the page's 3D view: _cloud_bytes)
+    GET  /api/robot/overlay/<camera>.bin?lidar=<sensor>   that LiDAR's points in that camera's picture (overlay)
     GET  /api/robot/map.png                the ground map around the robot: friction (red slippery .. green grippy), obstacles
     GET  /api/robot/configs                the registered robots and rigs (hw.config), and the ones in use
     GET  /api/robot/preview.png?config=&rig=   a configuration's picture (hw.preview; made once, cached)
@@ -50,31 +52,58 @@ import numpy as np
 CONTROL_TIMEOUT_S = 0.5      # the Ranger's CAN command timeout: no command for this long stops it
 PUSH_LAG_M = 0.05            # the robot's body in the physics this far behind its drive: it is stuck pushing (stop there)
 # sensors measured at once (_measure): their renders side by side on the server, their readings beside
-MEASURE_WORKERS = max(1, int(os.environ.get("OPTICALNAV_ROBOT_MEASURE_WORKERS", "3")))
+# A robot camera's render is denoised from this many samples when its switch is on. The editor's view waits for 64
+# (gui.DENOISE_MIN_SPP: under that the denoiser leaves blotches), but a camera's Monte Carlo noise is no sensor's: its
+# sensor model adds the real noise afterwards, and a moving robot's 16 spp frames were shown as raw path-tracing noise.
+SENSOR_DENOISE_MIN_SPP = int(os.environ.get("OPTICALNAV_SENSOR_DENOISE_MIN_SPP", "16"))
+MEASURE_WORKERS = max(1, int(os.environ.get("OPTICALNAV_ROBOT_MEASURE_WORKERS", "6")))
+# measurements of one sensor under way at once while the robot moves: the next frame's render would overlap this one's
+# reading (a camera's sensor model and ISP, 60-75 ms, after a ~100 ms round trip). At 2 the render requests of a camera
+# stopped being answered within a minute (2026-11-30, PH71; cause not found yet): 1 until it is
+SENSOR_PIPELINE = max(1, int(os.environ.get("OPTICALNAV_SENSOR_PIPELINE", "1")))
 DEFAULT_CONFIG = "ranger_mini"
 # what a sensor's view takes from the editor's: the scene as it is lit and dressed there (and so the same resident
 # scene on the render server: another variant or lighting would not load a second one, but these keep one picture)
+FREEZE_SPP = 16   # the render server's --freeze-spp: an spp it replays without a recording of its own
 LOOK = ("variant", "lights", "env", "flash_band", "nir", "lighting", "lamps", "flash_scale", "flash_offset", "max_depth",
-        "rr_depth", "caustics", "nir_range", "active_split", "mirrors")
+        "rr_depth", "caustics", "nir_range", "active_split", "mirrors", "light_scale")
 
 
-def clean_render(client, view: dict, passes: int = 8, abort=None, denoise: bool = True) -> dict | None:
+def clean_render(client, view: dict, passes: int = 8, abort=None, denoise: bool = True, progress=None) -> dict | None:
     """A view rendered as ``passes`` passes of ``view["spp"]`` samples, their mean with fireflies held back
     (gui.robust_mean: a pass's pixel far above the others' median is scaled down), then denoised: the server's
     answer as one render would give it (``s0``.. or ``radiance``). The denoiser alone leaves a firefly as a white
     speck; the mean alone leaves the grain. For a camera standing still, and for recordings. ``abort()`` true between
-    passes: given up, None (the robot moved off: 64 passes of 16 spp are seconds the camera would show nothing new)."""
-    from .gui import DENOISE_MIN_SPP, robust_mean
+    passes: given up, None (the robot moved off: 64 passes of 16 spp are seconds the camera would show nothing new).
+    ``progress(out, spp)``: called at every doubling of the passes (2, 4, 8, ...) with the answer so far, as the editor's
+    view grows its picture (16 spp, then 32, 64, ...), instead of one jump from the moving frame to the last."""
+    spp0 = int(view.get("spp", FREEZE_SPP))
+    if spp0 % FREEZE_SPP and passes > 1:
+        # the same samples in passes of the server's recorded spp (a multiple of it replays that recording): 8 passes
+        # of 8 recorded every camera size again at 8 spp (two recordings, ~35 s a camera, for nothing)
+        total = spp0 * passes
+        spp0 = max(FREEZE_SPP, spp0 - spp0 % FREEZE_SPP)
+        passes = max(2, round(total / spp0))
+        view = dict(view, spp=spp0)
     outs = []
     for i in range(passes):
         if abort is not None and abort():
             return None
         outs.append(client.render([dict(view, seed=int(view.get("seed", 0)) * 1000 + i, denoise=False)], "float32")[0])
+        n = len(outs)
+        if progress is not None and 2 <= n < passes and n & (n - 1) == 0:
+            progress(_mean_of(client, outs, float(view["spp"]), denoise), int(float(view["spp"]) * n))
+    return _mean_of(client, outs, float(view["spp"]), denoise)
+
+
+def _mean_of(client, outs: list, spp: float, denoise: bool) -> dict:
+    """clean_render's answer of the passes ``outs``: their mean, fireflies held back, denoised when asked."""
+    from .gui import robust_mean
+    passes = len(outs)
     keys = [k for k in ("s0", "s1", "s2", "radiance") if k in outs[0]]
-    spp = float(view["spp"])
     acc = {("s0" if k == "radiance" else k): np.stack([np.asarray(o[k], dtype=np.float32) for o in outs]) * spp for k in keys}
     mean = robust_mean(acc, [spp] * passes)
-    if denoise and spp * passes >= DENOISE_MIN_SPP:   # fewer samples: the mean as it is (the denoiser makes blotches of it)
+    if denoise and spp * passes >= SENSOR_DENOISE_MIN_SPP:   # (see SENSOR_DENOISE_MIN_SPP)
         try:
             den = client.denoise({k: mean[k] for k in ("s0", "s1", "s2") if k in mean})
             mean.update({k: den[k] for k in den if k in mean})
@@ -94,12 +123,20 @@ def _jpeg(image: np.ndarray, quality: int = 82) -> bytes:
 
 
 class RobotSession:
-    def __init__(self, server_url: str | None = None, calibration: str | None = None, client=None, config: str | None = None):
+    def __init__(self, server_url: str | None = None, calibration: str | None = None, client=None, config: str | None = None,
+                 remember: bool = False):
         from .hw import config as robot_config
         self.server_url, self.client = server_url, client
+        self.remember = bool(remember)   # PREFS read and written (the viewer's robot; not a script's or a test's)
         self.calibration = calibration or os.environ.get("OPTICALNAV_RIG_CALIBRATION")
-        self.source = config or os.environ.get("OPTICALNAV_ROBOT") or DEFAULT_CONFIG   # the robot's name or file
-        self.config = robot_config.load(self.source)     # what it is, with its rig
+        # the robot as the viewer last had it (PREFS: its configuration, rig and sensors' settings), unless one is named
+        prefs = {} if (config or os.environ.get("OPTICALNAV_ROBOT")) else self._read_prefs()
+        self.source = config or os.environ.get("OPTICALNAV_ROBOT") or prefs.get("source") or DEFAULT_CONFIG   # its name or file
+        try:
+            self.config = robot_config.load(self.source, prefs.get("rig"))     # what it is, with its rig
+        except Exception:  # noqa: BLE001 - a saved rig gone since: the robot's own
+            self.source, prefs = config or os.environ.get("OPTICALNAV_ROBOT") or DEFAULT_CONFIG, {}
+            self.config = robot_config.load(self.source)
         self.calibrated = False
         self.lock = threading.RLock()
         self.view_source = None          # () -> the editor's current view (dict) or None: the viewer sets it
@@ -111,7 +148,7 @@ class RobotSession:
         self.enabled: set = set()        # the sensors switched on by a call (POST /api/robot/sensors): rendered whoever watches
         self.modes: list = ["polar"]     # the render server's modes (the viewer sets them): "rgb" is unpolarized RGB+NIR
         self.polar_policy = "split"      # the viewer's: "off" all unpolarized, "split" by each camera's model, "unified" all polarized
-        self.settings: dict = {}         # sensor name -> its own render settings (sensor_settings): pass spp, target, accumulate, scale
+        self.settings: dict = dict(prefs.get("settings") or {})   # sensor name -> its own render settings (sensor_settings)
         self.frames: dict = {}           # name -> {"jpeg", "seq", "spp", "exposure_ms", "gain_db", "size", "seconds"}
         self._tones: dict = {}           # camera name -> its display tone with the ISP off (exposure, white), followed slowly
         self.message, self.error = "", ""
@@ -132,9 +169,35 @@ class RobotSession:
         self.recording: dict = {"phase": "idle"}   # logging / rendering / encoding / done / error, with its numbers
         self._bodies: list = []          # the robot's links as the render server's view field, as of pose_seq
         self.push = None                 # hw.physics.PushWorld of the robot's scene: what the robot pushes (built at spawn)
+        self.blockers: list = []         # until it is built: the pushed objects' boxes, as walls (_blocked)
+        self._read_gates: dict = {}      # sensor name -> lock: its readings one at a time (_measure_one)
         self.pushed: dict = {}           # physics object id -> its pose change (4x4 list), the render server's "objects" field
 
     # --- lifecycle ------------------------------------------------------------------------------------------------
+    PREFS = Path(os.environ.get("OPTICALNAV_SIM_CACHE", Path.home() / ".cache" / "opticalnav_sim")) / "viewer_robot.json"
+
+    def _read_prefs(self) -> dict:
+        if not self.remember:
+            return {}
+        try:
+            return json.loads(self.PREFS.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def _save_prefs(self) -> None:
+        """The robot as chosen (configuration, rig) and its sensors' settings, for the next start of the viewer: a rig
+        lost on a restart made the scene load again when the robot was put back with it (other bodies)."""
+        if not getattr(self, "remember", False):
+            return
+        try:
+            self.PREFS.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.PREFS.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"source": str(self.source), "rig": self.config.rig, "settings": self.settings},
+                                      default=str))
+            tmp.replace(self.PREFS)
+        except OSError:
+            pass
+
     def use(self, config=None, rig=None) -> None:
         """Another robot (a registered name, or the path of a structure file; None: the one in use) and another rig on it
         (None: the robot's own; "none": no rig). A wrong one fails here and changes nothing. A robot that stands in the
@@ -147,6 +210,7 @@ class RobotSession:
             self.config = cfg
             self.enabled &= {s["name"] for s in cfg.sensors()}
             there = (self.scene, self.robot.pose) if self.robot is not None and changed else None
+            self._save_prefs()
         if there is not None:
             self._start(there[0], lambda *a: self._build_at(*a, pose=there[1]))
 
@@ -207,7 +271,7 @@ class RobotSession:
             self.running = False
             self.world = self.robot = None
             self.sensors, self.frames, self._bodies, self.control = {}, {}, [], None
-            self.push, self.pushed = None, {}   # the objects back where the scene has them (the next view names none)
+            self.push, self.pushed, self.blockers = None, {}, []   # the objects back where the scene has them (the next view names none)
             self.message = ""
             if had:
                 self.pose_seq += 1
@@ -322,6 +386,8 @@ class RobotSession:
             if self.run_id != run:
                 return
             self.world, self.robot, self.sensors, self.start_pose = world, robot, dict(built.sensors), start
+            for n, a in self.sensors.items():   # what was set on the robot's LiDARs before it was built again
+                self._apply_lidar_mode(n, a)
             self.tree = robot_tree(built)
             self.calibrated = built.calibrated
             self._bodies = bodies
@@ -381,13 +447,19 @@ class RobotSession:
             if spec is None or not hasattr(spec, "footprint"):
                 return
             height = float(getattr(spec, "size", (0.0, 0.0, 0.3))[2]) + 0.1   # the body over its wheels
+            # the build takes a while (89 s for PH40's 24 objects): meanwhile they are walls, not left out of the ground
+            # map and passed through (a robot drove through a bin)
+            blockers = _object_boxes(folder)
+            with self.lock:
+                if self.run_id == run:
+                    self.blockers = blockers
             push = PushWorld.from_scene(folder, np.asarray(spec.footprint())[:, :2], height)
         except Exception as exc:  # noqa: BLE001 - the robot drives without it
             print(f"[physics] {type(exc).__name__}: {exc}", flush=True)
             return
         with self.lock:
             if self.run_id == run:
-                self.push, self.pushed = push, {}
+                self.push, self.pushed, self.blockers = push, {}, []
                 self.push_rest = {oid: np.asarray(m) for oid, m in push.world_poses().items()}
 
     def _pushed_report(self) -> dict:   # (under the lock)
@@ -446,6 +518,10 @@ class RobotSession:
                                 break
                     last += steps * world.dt if steps < 20 else (now - last)
                     ticks += steps
+                    if self.push is None and self.blockers and drives and _blocked(robot, self.blockers):
+                        robot.pose = before   # a pushed object while its physics is still being built: a wall
+                        robot.spec.stop(robot.state)
+                        robot.state.collided = True
                     if self.push is not None:   # what the robot pushes (hw.physics), drawn by the render server
                         moved = self.push.step(robot.pose, steps * world.dt)
                         if drives and self.push.lag > PUSH_LAG_M:
@@ -502,7 +578,7 @@ class RobotSession:
         return "rgb" if self.polar_policy == "off" else "polar" if self.polar_policy == "unified" or polarized else "rgb"
 
     SETTING_KEYS = ("pass_spp", "target_spp", "accumulate", "scale", "isp", "denoise", "view", "auto_exposure", "ev",
-                    "exposure_ms", "gain_db")
+                    "exposure_ms", "gain_db", "lidar_mode")
     AE_TARGET = 0.27   # hw.sensor.ExposureControl's target at 0 EV (LUCID's default brightness)
 
     def sensor_settings(self, name: str, mode: str | None = None) -> dict:
@@ -522,11 +598,13 @@ class RobotSession:
                    "scale": float(spec.render_scale) if hasattr(spec, "render_scale") else None,
                    # a camera's sensor model and ISP (False: the render itself, lens distortion and a tone alone)
                    "isp": True if getattr(spec, "kind", None) == "camera" else None,
-                   # the denoiser on this camera's pictures (from DENOISE_MIN_SPP samples on); geometry sensors have none
+                   # the denoiser on this camera's renders (from SENSOR_DENOISE_MIN_SPP samples on); geometry sensors have none
                    "denoise": True if spec.lit else None,
                    # what its picture shows, of the model's VIEWS (a LiDAR: 3D points, depth, intensity, all): the sub viewer's buttons
                    "view": getattr(spec, "display", None) if getattr(spec, "VIEWS", None) else None,
                    "views": [list(v) for v in getattr(spec, "VIEWS", ())] or None}
+        if getattr(spec, "LIDAR_MODES", None):   # a LiDAR: its own modes (columns x Hz) instead of samples
+            default.update(lidar_mode=spec.lidar_mode, lidar_modes=list(spec.LIDAR_MODES), beams=len(spec.elevations_deg))
         ctl = getattr(getattr(actor, "state", None), "exposure", None)
         if ctl is not None:   # a camera's exposure (hw.sensor.ExposureControl): auto or set, and where it stands now
             default.update(auto_exposure=bool(ctl.auto), ev=0.0,
@@ -537,6 +615,18 @@ class RobotSession:
             own.pop("exposure_ms", None)
             own.pop("gain_db", None)
         return {**default, **own}
+
+    def _apply_lidar_mode(self, name: str, actor) -> None:
+        """A LiDAR's own lidar_mode setting onto its spec (columns and rotation rate; a robot built again keeps it). Its
+        picture is made again at the new resolution."""
+        mode = self.settings.get(name, {}).get("lidar_mode")
+        spec = actor.spec
+        if not mode or not getattr(spec, "LIDAR_MODES", None) or spec.lidar_mode == mode:
+            return
+        import dataclasses
+        columns, hz = (int(v) for v in mode.split("x"))
+        actor.spec = dataclasses.replace(spec, columns=columns, rate_hz=float(hz))
+        self.frames.pop(name, None)
 
     def _apply_exposure(self, name: str, actor) -> None:
         """A camera's own exposure settings onto its ExposureControl (each frame: a robot built again keeps them)."""
@@ -576,6 +666,14 @@ class RobotSession:
                 if not actor.spec.lit:
                     raise ValueError(f"{name} measures geometry: nothing to denoise")
                 own["denoise"] = bool(changes["denoise"])
+            if "lidar_mode" in changes:   # columns x rotation rate, as the sensor's lidar_mode setting
+                modes = getattr(actor.spec, "LIDAR_MODES", None)
+                if not modes:
+                    raise ValueError(f"{name} is not a LiDAR: it has no lidar_mode")
+                if str(changes["lidar_mode"]) not in modes:
+                    raise ValueError(f"lidar_mode: one of {', '.join(modes)}")
+                own["lidar_mode"] = str(changes["lidar_mode"])
+                self._apply_lidar_mode(name, actor)
             if "isp" in changes:
                 if getattr(actor.spec, "kind", None) != "camera":
                     raise ValueError(f"{name} is not a camera: it has no ISP")
@@ -615,6 +713,7 @@ class RobotSession:
                     raise ValueError("scale: a share of the sensor's resolution, 0 < scale <= 1")
                 own["scale"] = actor.spec.render_scale = scale
             self.pose_seq += 1   # rendered again as asked
+            self._save_prefs()
             return self._settings_of(name, actor, None)
 
     def sense(self, name: str, settled: bool, spp: int, template: dict | None, before=None, client=None, passes: int = 8,
@@ -630,16 +729,15 @@ class RobotSession:
         return self._read(name, actor, request, outs, isp), shown, look
 
     def _render(self, name: str, settled: bool, spp: int, template: dict | None, before=None, client=None, passes: int = 8,
-                abort=None, denoise: bool = True):
+                abort=None, denoise: bool = True, progress=None):
         """sense's first half: the render server's answer, ``(actor, request, outs, spp shown, look)`` or None (also when
         ``abort()`` stopped a clean render). ``denoise`` False: never denoised (the camera's own switch)."""
         with self.lock:   # the poses of this moment
             world, actor = self.world, self.sensors[name]
             spec = actor.spec
-            from .gui import DENOISE_MIN_SPP
-            # moving: one pass, denoised only when it has the samples for it (DENOISE_MIN_SPP)
+            # moving: one pass, denoised when the camera's switch is on (SENSOR_DENOISE_MIN_SPP)
             request = spec.request(world, actor, spp=spp,
-                                   denoise=bool(denoise and spec.lit and not settled and spp >= DENOISE_MIN_SPP),
+                                   denoise=bool(denoise and spec.lit and not settled and spp >= SENSOR_DENOISE_MIN_SPP),
                                    preview=False)
             looks = [self._sensor_view(v, template, spec.polarized) for v in request["views"]]
         views, look = [v for v, _ in looks], looks[0][1]
@@ -647,7 +745,9 @@ class RobotSession:
             return None
         client = client or world.client
         if spec.lit and settled:
-            outs = [clean_render(client, v, passes, abort, denoise) for v in views]
+            # a one-view camera shows its picture growing (progress: actor, request, outs, spp, look)
+            grow = (lambda out, n: progress(actor, request, [out], n, look)) if progress is not None and len(views) == 1 else None
+            outs = [clean_render(client, v, passes, abort, denoise, grow) for v in views]
             if any(o is None for o in outs):
                 return None
         else:
@@ -730,7 +830,7 @@ class RobotSession:
         from concurrent.futures import wait as wait_any
         pool = ThreadPoolExecutor(MEASURE_WORKERS, thread_name_prefix="robot-measure" if lit else "robot-measure-geometry")
         local = threading.local()
-        under_way: dict = {}   # sensor name -> the future of its measurement
+        under_way: dict = {}   # sensor name -> the futures of its measurements (SENSOR_PIPELINE while moving)
         turn = 0
 
         def client():   # one connection per worker: requests travel side by side
@@ -748,12 +848,17 @@ class RobotSession:
                 wanted = self.rendering()   # a sensor nobody shows is not rendered
                 with self.lock:
                     order = [n for n, a in self.sensors.items() if n in wanted and a.spec.lit == lit]
-                for n in [n for n, f in under_way.items() if f.done()]:
-                    under_way.pop(n)
-                free = [n for n in order if n not in under_way]
-                if not free or len(under_way) >= MEASURE_WORKERS:
+                for n in list(under_way):
+                    under_way[n] = [f for f in under_way[n] if not f.done()]
+                    if not under_way[n]:
+                        under_way.pop(n)
+                # standing still a camera makes one clean picture at a time (its passes); moving, frames overlap
+                depth = SENSOR_PIPELINE if time.monotonic() - self.moved_at < 0.6 else 1
+                free = [n for n in order if len(under_way.get(n, ())) < depth]
+                busy = sum(len(v) for v in under_way.values())
+                if not free or busy >= MEASURE_WORKERS:
                     if under_way:
-                        wait_any(list(under_way.values()), timeout=0.1, return_when=FIRST_COMPLETED)
+                        wait_any([f for v in under_way.values() for f in v], timeout=0.1, return_when=FIRST_COMPLETED)
                     else:
                         time.sleep(0.05)
                     continue
@@ -763,10 +868,13 @@ class RobotSession:
                     if self.run_id != run:
                         return
                     spec, have = self.sensors[name].spec, self.frames.get(name, {})
-                if spec.rate_hz and time.monotonic() - have.get("at", 0.0) < 1.0 / spec.rate_hz:   # not due yet
+                started = max([have.get("at", 0.0)] + [getattr(f, "started", 0.0) for f in under_way.get(name, ())])
+                if spec.rate_hz and time.monotonic() - started < 1.0 / spec.rate_hz:   # not due yet
                     time.sleep(0.01 / len(free))
                     continue
-                under_way[name] = pool.submit(lambda n=name: self._measure_one(run, n, client()))
+                fut = pool.submit(lambda n=name: self._measure_one(run, n, client()))
+                fut.started = time.monotonic()
+                under_way.setdefault(name, []).append(fut)
         finally:
             pool.shutdown(wait=False)
 
@@ -789,37 +897,60 @@ class RobotSession:
             settled = settled and own["accumulate"]
             spp = int(own["pass_spp"])
             passes = max(1, min(64, int(own["target_spp"]) // spp))
+            used = client or (self.world.client if self.world is not None else None)
+
+            def show(actor, request, outs, shown_spp, look, still=False):
+                """The sensor's reading of ``outs`` as its frame (``still``: the last of a camera standing still). One
+                reading of a sensor at a time, in order (its auto exposure follows them one by one); a render that
+                came back after a newer one is dropped."""
+                with self.lock:
+                    gate = self._read_gates.setdefault(name, threading.Lock())
+                with gate:
+                    with self.lock:
+                        if self.frames.get(name, {}).get("at", 0.0) > t0:
+                            return
+                    _show(actor, request, outs, shown_spp, look, still)
+
+            def _show(actor, request, outs, shown_spp, look, still=False):
+                t1 = time.monotonic()
+                server = dict(getattr(used, "last_timing", {}) or {})
+                reading = self._read(name, actor, request, outs, own.get("isp") is not False)
+                jpeg = _jpeg(reading.picture)
+                lidar = isinstance(reading.data, dict) and "points" in reading.data
+                cloud = _cloud_bytes(reading.data) if lidar else None
+                xyz = np.asarray(reading.data["points"], np.float32).reshape(-1, 3) if lidar else None
+                # where the frame's time went (ms): the render's round trip and the server's part of it, the reading
+                timing = {"trip_ms": round(1000 * (t1 - t0), 1), "read_ms": round(1000 * (time.monotonic() - t1), 1),
+                          "server_ms": round(1000 * float(getattr(used, "last_render_seconds", 0.0) or 0.0), 1),
+                          **{k[:-2] + "_ms": round(1000 * float(v), 1) for k, v in server.items()
+                             if k.endswith("_s") and isinstance(v, (int, float)) and v}}
+                with self.lock:
+                    if self.run_id != run or name not in self.sensors:
+                        return
+                    self.frames[name] = {"jpeg": jpeg, "seq": self.frames.get(name, {}).get("seq", 0) + 1,
+                                         "spp": shown_spp, "still": still, "look": look, "pose_seq": seq_at, "at": t0,
+                                         "modality": reading.modality, "info": reading.info,
+                                         "seconds": round(time.monotonic() - t0, 3), "timing": timing, "cloud": cloud,
+                                         # for overlays: where it was (world pose: a camera's optical frame, a LiDAR's
+                                         # own), its picture's size, a LiDAR's points (its frame)
+                                         "pose": np.asarray(reading.pose, np.float64), "xyz": xyz,
+                                         "size": tuple(int(v) for v in np.asarray(reading.picture).shape[1::-1])}
+                    self.error = ""
+                    if self.message.startswith("로봇이 든 씬"):
+                        self.message = ""
+
             got = self._render(name, settled, spp, template, lambda look: not (
                 settled and have.get("still") and have.get("look") == look and have.get("pose_seq") == seq_at), client, passes,
                 abort=lambda: self.pose_seq != seq_at,   # moved on: a moving frame now, not the rest of this clean one
-                denoise=own.get("denoise") is not False)
+                denoise=own.get("denoise") is not False, progress=show)
             if got is None:
                 time.sleep(0.03)
                 return
             actor, request, outs, shown_spp, look = got
-            t1 = time.monotonic()
-            used = client or (self.world.client if self.world is not None else None)
-            server = dict(getattr(used, "last_timing", {}) or {})
-            reading = self._read(name, actor, request, outs, own.get("isp") is not False)
-            jpeg = _jpeg(reading.picture)
-            # where the frame's time went (ms): the render's round trip and the server's part of it, the reading
-            timing = {"trip_ms": round(1000 * (t1 - t0), 1), "read_ms": round(1000 * (time.monotonic() - t1), 1),
-                      "server_ms": round(1000 * float(getattr(used, "last_render_seconds", 0.0) or 0.0), 1),
-                      **{k[:-2] + "_ms": round(1000 * float(v), 1) for k, v in server.items()
-                         if k.endswith("_s") and isinstance(v, (int, float)) and v}}
+            show(actor, request, outs, shown_spp, look, still=settled)
         except Exception as exc:  # noqa: BLE001 - the render server went away (a restart): say so, try again
             self._failed(run, exc)
             return
-        with self.lock:
-            if self.run_id != run or name not in self.sensors:
-                return
-            self.frames[name] = {"jpeg": jpeg, "seq": self.frames.get(name, {}).get("seq", 0) + 1,
-                                 "spp": shown_spp, "still": settled, "look": look, "pose_seq": seq_at, "at": t0,
-                                 "modality": reading.modality, "info": reading.info, "seconds": round(time.monotonic() - t0, 3),
-                                 "timing": timing}
-            self.error = ""
-            if self.message.startswith("로봇이 든 씬"):
-                self.message = ""
 
     def _failed(self, run: int, exc: Exception) -> None:
         with self.lock:
@@ -842,6 +973,43 @@ class RobotSession:
         """The robot's links for a view of ``scene`` (the render server's ``bodies`` field): none elsewhere."""
         with self.lock:
             return list(self._bodies) if self.robot is not None and scene == self.scene else []
+
+    def parked_bodies(self, scene: str) -> list:
+        """The configured robot's bodies 1000 m under ``scene`` (the ``bodies`` field of a view without the robot): the
+        scene then loads with them from its first view, as it does with the robot placed. Without them a robot placed
+        later was another resident scene: the place loaded again and every freeze recording made again (~150 s on
+        PH33). The same models and ids as a placed robot's, so placing it finds that scene. [] if it cannot be built."""
+        key = (scene, self.config.name, self.config.rig, self.calibration)
+        cached = getattr(self, "_parked", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        # built on a thread of its own, waited for 3 s at most: it asks the render server (the scene's meta, the
+        # models), and the viewer calls this holding its lock; a server busy recording would hold the whole viewer
+        job = getattr(self, "_parking", None)
+        if job is None or job[0] != key:
+            done = threading.Event()
+            job = self._parking = (key, done)
+            threading.Thread(target=self._build_parked, args=(key, scene, done), name="parked-bodies", daemon=True).start()
+        job[1].wait(3.0)
+        cached = getattr(self, "_parked", None)
+        return cached[1] if cached is not None and cached[0] == key else []
+
+    def _build_parked(self, key: tuple, scene: str, done) -> None:
+        from .hw import config as robot_config
+        from .hw.transform import Transform
+        try:
+            world = self._world(scene)
+            robot_config.spawn(world, self.config, at=Transform((0.0, 0.0, -1000.0)), name="robot",
+                               calibration=self.calibration if self.calibration and Path(self.calibration).is_file() else None)
+            away = np.eye(4)
+            away[1, 3] = -1000.0   # Mitsuba's y is up
+            out = [dict(b, links={k: (away @ np.asarray(m, np.float64).reshape(4, 4)).tolist() for k, m in b["links"].items()})
+                   for b in world.bodies()]
+        except Exception as exc:  # noqa: BLE001 - a view without them still renders
+            print(f"[robot] parked bodies for {scene}: {type(exc).__name__}: {exc}", flush=True)
+            out = []
+        self._parked = (key, out)
+        done.set()
 
     def loaded(self) -> None:
         """The viewer's own camera has drawn the scene with the robot in it."""
@@ -902,9 +1070,11 @@ class RobotSession:
                    "recording": {k: v for k, v in self.recording.items() if k != "cancel"},
                    # a robot's sensors exist once it stands in the scene (the viewer's camera list shows them then)
                    "sensors": [{**listed, "enabled": listed["name"] in rendering,
-                                "polarized": bool(getattr(self.sensors[listed["name"]].spec, "polarized", False)) if listed["name"] in self.sensors else False, "settings": self._settings_of(listed["name"], self.sensors[listed["name"]], None)
+                                "polarized": bool(getattr(self.sensors[listed["name"]].spec, "polarized", False)) if listed["name"] in self.sensors else False, "settings": self._settings_of(listed["name"], self.sensors[listed["name"]],   # its render's mode: the defaults it renders with
+                                              self.camera_mode(bool(getattr(self.sensors[listed["name"]].spec, "polarized", False))))
                                 if listed["name"] in self.sensors else {},
-                                **{k: v for k, v in self.frames.get(listed["name"], {}).items() if k not in ("jpeg", "look", "at")}}
+                                **{k: v for k, v in self.frames.get(listed["name"], {}).items() if k not in ("jpeg", "look", "at", "cloud", "pose", "xyz", "size")},
+                                "points": bool(self.frames.get(listed["name"], {}).get("cloud"))}
                                for listed in self.config.sensors()] if self.robot is not None else []}
             robot = self.robot
             if robot is None:
@@ -932,6 +1102,87 @@ class RobotSession:
         with self.lock:
             f = self.frames.get(name)
             return None if f is None else f["jpeg"]
+
+    def overlay(self, camera: str, lidar: str) -> bytes | None:
+        """A LiDAR's latest points in a camera's latest picture: little-endian uint32 width, height, count, then float32
+        (u, v, depth m) per point in view. Each sensor at its own pose of its own moment (the scene stands still), the
+        camera's own lens (its intrinsics and distortion, at its picture's size)."""
+        import struct
+        with self.lock:
+            fc, fl, actor = self.frames.get(camera), self.frames.get(lidar), self.sensors.get(camera)
+            if not fc or not fl or actor is None or fl.get("xyz") is None or fc.get("pose") is None:
+                return None
+            spec, cam_pose, lid_pose, pts, (w, h) = actor.spec, fc["pose"], fl["pose"], fl["xyz"], fc["size"]
+        if not hasattr(spec, "full_intrinsics") or not len(pts):
+            return None
+        m = np.linalg.inv(cam_pose) @ lid_pose                          # optical <- LiDAR
+        p = pts.astype(np.float64) @ m[:3, :3].T + m[:3, 3]
+        p = p[p[:, 2] > 0.1]
+        k = spec.full_intrinsics().scaled(w, h)
+        # only what the lens can take: within a margin of the view before the distortion is applied (the rational model
+        # folds back far outside it)
+        x, y = p[:, 0] / p[:, 2], p[:, 1] / p[:, 2]
+        near = (np.abs(x) < 1.3 * max(abs(k.cx), abs(w - k.cx)) / k.fx) & (np.abs(y) < 1.3 * max(abs(k.cy), abs(h - k.cy)) / k.fy)
+        p = p[near]
+        uv = k.project(p) if len(p) else np.zeros((0, 2))
+        inside = (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
+        out = np.c_[uv[inside], np.linalg.norm(p[inside], axis=1)].astype("<f4")
+        return struct.pack("<III", w, h, len(out)) + out.tobytes()
+
+    def cloud(self, name: str) -> bytes | None:
+        """A LiDAR's latest scan as points (_cloud_bytes), for the page's own 3D view (orbit, pan, zoom)."""
+        with self.lock:
+            f = self.frames.get(name)
+            return None if f is None else f.get("cloud")
+
+
+def _object_boxes(folder) -> list:
+    """The pushed objects of a scene (groundmap.pushed_parts: kept out of the ground map) as boxes, (x0, y0, x1, y1, z0)
+    in the simulator's frame, from physics.json."""
+    path = Path(folder) / "physics.json"
+    if not path.is_file():
+        return []
+    data = json.loads(path.read_text())
+    kept = {k for k, v in ((data.get("merge") or {}).get("objects") or {}).items() if v.get("kept")}
+    out = []
+    for o in data.get("objects") or []:
+        if o.get("id") in kept and o.get("bbox"):
+            (x0, y0, z0), (x1, y1, _) = o["bbox"]
+            out.append((float(x0), float(y0), float(x1), float(y1), float(z0)))
+    return out
+
+
+def _blocked(robot, boxes: list) -> bool:
+    """Whether the robot's footprint (its spec's, at its pose) overlaps one of ``boxes`` (separating axes: the box's two,
+    the footprint's edges)."""
+    fp = getattr(robot.spec, "footprint", None)
+    if fp is None:
+        return False
+    p = robot.pose
+    yaw = math.radians(p.rpy_deg[2])
+    c, s = math.cos(yaw), math.sin(yaw)
+    local = np.asarray(fp(), dtype=np.float64)[:, :2]
+    poly = local @ np.array([[c, s], [-s, c]]) + np.asarray(p.xyz[:2], dtype=np.float64)
+    lo, hi = poly.min(0), poly.max(0)
+    edges = np.roll(poly, -1, 0) - poly
+    axes = np.stack([-edges[:, 1], edges[:, 0]], 1)
+    for x0, y0, x1, y1, z0 in boxes:
+        if hi[0] < x0 or lo[0] > x1 or hi[1] < y0 or lo[1] > y1 or z0 > p.xyz[2] + 1.5:
+            continue
+        corners = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+        if all((poly @ a).min() <= (corners @ a).max() and (corners @ a).min() <= (poly @ a).max() for a in axes):
+            return True
+    return False
+
+
+def _cloud_bytes(data: dict) -> bytes:
+    """A scan's returns for the page: little-endian uint32 counts (first returns, second returns), then float32 x, y, z
+    of each (the sensor's frame: x forward, y left, z up; metres), first returns then second."""
+    import struct
+
+    p = np.asarray(data["points"], np.float32).reshape(-1, 3)
+    q = np.asarray(data.get("points2", np.zeros((0, 3))), np.float32).reshape(-1, 3)
+    return struct.pack("<II", len(p), len(q)) + np.ascontiguousarray(np.concatenate([p, q])).astype("<f4").tobytes()
 
 
 def get(handler, robot: RobotSession, parts: list, query: dict) -> None:
@@ -969,6 +1220,14 @@ def get(handler, robot: RobotSession, parts: list, query: dict) -> None:
         with robot.lock:
             png = robot.map_png
         return handler._send(200, png, "image/png") if png else handler._json(404, {"error": "no map yet"})
+    if len(tail) == 2 and tail[0] == "overlay" and tail[1].endswith(".bin"):   # ?lidar=: its points in this camera (overlay)
+        body = robot.overlay(tail[1][:-4], str(query.get("lidar") or ""))
+        return handler._send(200, body, "application/octet-stream", {"Cache-Control": "no-store"}) if body \
+            else handler._json(404, {"error": "no camera frame or LiDAR scan yet"})
+    if len(tail) == 2 and tail[0] == "points" and tail[1].endswith(".bin"):   # a LiDAR's latest scan (_cloud_bytes)
+        body = robot.cloud(tail[1][:-4])
+        return handler._send(200, body, "application/octet-stream", {"Cache-Control": "no-store"}) if body \
+            else handler._json(404, {"error": "no scan yet"})
     if len(tail) == 2 and tail[0] == "frame" and tail[1].endswith(".jpg"):
         body = robot.frame(tail[1][:-4])
         return handler._send(200, body, "image/jpeg") if body else handler._json(404, {"error": "no frame yet"})

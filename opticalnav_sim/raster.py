@@ -1169,10 +1169,14 @@ class RasterScene:
         if aa not in AA_MODES:
             raise ValueError(f"raster antialiasing is one of {AA_MODES}")
         k = 2 if aa == "ssaa2" else 1
+        overlay = bool(filt) and filt.endswith(":overlay")   # the filter alone, to lay over another picture (see below)
+        filt = filt.split(":")[0] if filt else filt
         dev = self.dev
         w, h = int(width) * k, int(height) * k
         m = torch.as_tensor(np.asarray(c2w, dtype=np.float64), device=dev, dtype=torch.float32)
         surf = self._rasterize(m, self._projection(hfov_deg, w, h), w, h)
+        if overlay:
+            return self._overlay(filt, surf, m, w, h, k, width, height, look)
         film = torch.zeros((w * h, 4), device=dev)   # S0 alone: R, G, B, near-infrared (read back: a third of render's)
         depth = torch.zeros(w * h, device=dev)
         if surf.hit.numel():
@@ -1214,6 +1218,34 @@ class RasterScene:
             depth = depth[::k, ::k]
         return [film.contiguous().cpu().numpy(), None, None, None], depth.contiguous().cpu().numpy()
 
+    def _overlay(self, filt, surf, m, w, h, k, width, height, look):
+        """The filter alone (``<name>:overlay``): each pixel's filter colour, flat (linear, no light), where the filter
+        marks something; exactly 0 elsewhere (the rest of the scene and the backdrop), which the viewer reads as clear. The viewer lays
+        it over the path tracer's or another renderer's picture. Glass (bsdf, lights) is marked over what is behind it."""
+        dev = self.dev
+        film = torch.zeros((w * h, 4), device=dev)
+        depth = torch.zeros(w * h, device=dev)
+        if surf.hit.numel():
+            kd, f0, alpha, _, _ = self._surface(surf.mat, surf.uv, surf.duv, look.nir_range)
+            col, on = self._filtered(filt, surf, (kd + f0).clamp(0.0, 1.0), alpha, None, flat=True)
+            # the reply carries R, G, B only: what the filter does not mark is exactly black, what it marks at least 1e-3
+            film[surf.hit, :3] = torch.where(on[:, None], col.clamp_min(1e-3), torch.zeros_like(col))
+            film[surf.hit, 3] = on.float()
+            depth[surf.hit] = surf.zbuf[surf.hit]
+        if filt in ("bsdf", "lights") and self.n_glass:
+            rg, _ = drt.rasterize(self.ctx, surf.clip, self.tri_g, (h, w))
+            gid, gz = rg[0, :, :, 3].reshape(-1), rg[0, :, :, 2].reshape(-1)
+            g = torch.nonzero((gid > 0) & ((surf.tid <= 0) | (gz < surf.rast[0, :, :, 2].reshape(-1))))[:, 0]
+            if g.numel():
+                film[g, :3] = torch.tensor(solid_filters.colour(filt, "glass" if filt == "bsdf" else "window"), device=dev)
+                film[g, 3] = 1.0
+        self._keep_pick(surf, w, h, k)
+        film, depth = film.view(h, w, 4), depth.view(h, w)
+        if k > 1:
+            film = film.view(int(height), k, int(width), k, 4).mean(dim=(1, 3))
+            depth = depth[::k, ::k]
+        return [film.contiguous().cpu().numpy(), None, None, None], depth.contiguous().cpu().numpy()
+
     # --- the Solid preview's filters (solid_filters) ---
     @staticmethod
     def _hashed(ids: torch.Tensor) -> torch.Tensor:
@@ -1238,9 +1270,10 @@ class RasterScene:
     def _weight(self, mat, uv, duv) -> torch.Tensor:
         return self._lookup(self.m_wtex[mat], uv, duv, self.m_wconst[mat][:, None].expand(-1, 3))[:, 0]
 
-    def _filtered(self, filt: str, surf, base: torch.Tensor, alpha: torch.Tensor, light: torch.Tensor) -> torch.Tensor:
+    def _filtered(self, filt: str, surf, base: torch.Tensor, alpha: torch.Tensor, light, flat: bool = False):
         """The hit pixels' colours (P x 4) under filter ``filt``: what it is about in its colours, the rest grey, all
-        under the studio light (emitters unlit, at full colour)."""
+        under the studio light (emitters unlit, at full colour). ``flat``: (colours P x 3 unlit, what the filter marks
+        P), for an overlay."""
         dev, P = self.dev, surf.hit.shape[0]
         lum = base[:, :3] @ torch.tensor(LUMA, device=dev)
         grey = (0.16 + 0.3 * lum)[:, None].expand(-1, 3)
@@ -1289,6 +1322,8 @@ class RasterScene:
             on = obj >= 0
         elif filt == "materials":
             col, on = self._hashed(mat), torch.ones(P, dtype=torch.bool, device=dev)
+        if flat:
+            return col, on
         shade = 1.35 * light   # the plain preview's light, a little brighter: the colours read on the dark side too
         out = col * shade[:, None]
         out = torch.where((emitter & (filt in ("bsdf", "lights")))[:, None], col, out)

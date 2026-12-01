@@ -81,12 +81,14 @@ def legend() -> dict:
     return out
 
 
-def check(name) -> str | None:
+def check(name, overlay: bool = False) -> str | None:
+    """A filter's name as the renderer takes it; ``overlay``: "<name>:overlay", the filter's flat colours and what it
+    marks as an alpha lane (raster.render_solid), for laying over another renderer's picture."""
     if name in (None, "", "none"):
         return None
     if name not in NAMES:
         raise ValueError(f"solid_filter must be one of {NAMES} (or none)")
-    return str(name)
+    return f"{name}:overlay" if overlay else str(name)
 
 
 # ---------------------------------------------------------------- the scene's objects

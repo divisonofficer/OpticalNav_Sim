@@ -95,6 +95,7 @@ class Simulator:
         self.lamps = False  # setLamps
         self.flash_scale = 1.0  # setFlashScale
         self.flash_offset = (0.0, 0.0, 0.0)  # setFlashOffset
+        self.light_scales: dict = {}  # scene -> {light id: factor}: single lights dimmed or off (setLightScale)
         self.camera_offset = (0.0, 0.0, 0.0)  # setCameraOffset
         self.max_depth = 0  # setMaxDepth: 0 is the scene's own
         self.rr_depth = 0  # setRussianRouletteDepth: 0 is Mitsuba's 5
@@ -572,7 +573,16 @@ class Simulator:
                 "bands": self.bands, "flash_band": self.flash_band, "nir": dict(self.nir), "lighting": self.lighting, "lamps": self.lamps,
                 "flash_scale": self.flash_scale, "flash_offset": list(self.flash_offset), "max_depth": self.max_depth, "rr_depth": self.rr_depth,
                 "renderer": self.renderer, "raster_aa": self.raster_aa, "solid_filter": self.solid_filter, "caustics": self.caustics, "nir_range": list(self.nir_range), "active_split": self.active_split,
-                "mirrors": dict(self.mirrors) if self.mirrors is not None else None}
+                "mirrors": dict(self.mirrors) if self.mirrors is not None else None,
+                "light_scale": dict(self.light_scales.get(scene, {}))}
+
+    def setLightScale(self, scene: str, light_id: str, factor: float | None) -> None:
+        """One light of ``scene`` at ``factor`` times its own power (0: off); None or 1: as the scene has it."""
+        own = self.light_scales.setdefault(str(scene), {})
+        if factor is None or float(factor) == 1.0:
+            own.pop(str(light_id), None)
+        else:
+            own[str(light_id)] = max(0.0, min(100.0, float(factor)))
 
     def _set_heading_elevation(self, heading, elevation) -> None:
         for state, h, e in zip(self.states, heading, elevation):

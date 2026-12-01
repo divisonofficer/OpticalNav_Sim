@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import threading
 import os
 from urllib.parse import urlsplit
 
@@ -11,6 +12,11 @@ import numpy as np
 
 DEFAULT_URL = "http://127.0.0.1:18770"
 
+
+
+# body models registered per render server URL (register_body), to register them again after the server restarts
+_BODIES: dict = {}
+_BODIES_LOCK = threading.Lock()
 
 class RenderClient:
     def __init__(self, url: str | None = None, timeout: float = 900.0, token: str | None = None):
@@ -54,10 +60,12 @@ class RenderClient:
                 else:
                     data = resp.read()
                 break
-            except (http.client.HTTPException, ConnectionError, OSError):
+            except (http.client.HTTPException, ConnectionError, OSError) as exc:
                 conn.close()
                 self._conn = None
-                if attempt:
+                # a request that timed out is under way on the server: sent again, it ran twice (a .blend conversion of
+                # 20 minutes started over beside the first one at the client's 15-minute timeout, and spoiled it)
+                if attempt or isinstance(exc, TimeoutError):
                     raise
         if resp.status != 200:
             try:
@@ -81,6 +89,12 @@ class RenderClient:
         """What the server's last Solid frame shows at pixel (x, y): shape, material, object (raster.RasterScene.pick)."""
         return self._json(f"/v1/pick?x={int(x)}&y={int(y)}")
 
+    def lights(self, scan: str, point, radius: float = 1.5) -> list[dict]:
+        """The lights of a loaded scene within ``radius`` m of ``point`` (scene frame), nearest first (GET /v1/lights)."""
+        import urllib.parse
+        q = urllib.parse.urlencode({"scan": scan, "x": point[0], "y": point[1], "z": point[2], "r": radius})
+        return self._json(f"/v1/lights?{q}").get("lights", [])
+
     def scans(self) -> list[str]:
         return self._json("/v1/scans")
 
@@ -91,7 +105,14 @@ class RenderClient:
     def open_blend(self, id_or_path: str) -> dict:
         """Have the server convert (once) and serve a .blend: ``{"scan", "variants"}``. Takes seconds to minutes the first time."""
         key = "id" if not str(id_or_path).startswith("/") and "=" not in str(id_or_path) else "path"
-        return json.loads(self._request("POST", "/v1/blend", json.dumps({key: id_or_path}).encode())[0])
+        # a large scene converts, finds its movable objects and merges for over half an hour: a connection of its own
+        # that waits that long (the shared one's timeout would end the wait and leave the server converting)
+        slow = RenderClient(self.url, timeout=float(os.environ.get("OPTICALNAV_BLEND_TIMEOUT_S", "10800")), token=self.token)
+        try:
+            return json.loads(slow._request("POST", "/v1/blend", json.dumps({key: id_or_path}).encode())[0])
+        finally:
+            if slow._conn is not None:
+                slow._conn.close()
 
     def refresh_physics(self, scan: str) -> dict:
         """Have the server find the scene's movable objects again (physics_tag: decisions set by hand changed) and merge
@@ -104,7 +125,20 @@ class RenderClient:
         def plain(v):
             return {k: (np.asarray(x).tolist() if k == "origin" else list(x) if isinstance(x, tuple) else x) for k, x in v.items()}
         payload = {"name": name, "links": {link: [plain(v) for v in visuals] for link, visuals in links.items()}}
-        return json.loads(self._request("POST", "/v1/bodies", json.dumps(payload).encode())[0])
+        body = json.dumps(payload).encode()
+        out = json.loads(self._request("POST", "/v1/bodies", body)[0])
+        with _BODIES_LOCK:   # kept, to register again with a render server started since (_reregister_bodies)
+            _BODIES.setdefault(self.url, {})[name] = body
+        return out
+
+    def _reregister_bodies(self) -> bool:
+        """Every body model this process registered with this server, again: a server started anew knows none of them,
+        and every view naming one failed ("unknown body model ... register it")."""
+        with _BODIES_LOCK:
+            bodies = list(_BODIES.get(self.url, {}).values())
+        for body in bodies:
+            self._request("POST", "/v1/bodies", body)
+        return bool(bodies)
 
     def meta(self, scan: str) -> dict:
         return self._json(f"/v1/scans/{scan}/meta")
@@ -128,7 +162,13 @@ class RenderClient:
 
         payload = {"views": [plain(v) for v in views],
                    "stokes_dtype": stokes_dtype, "format": "raw"}
-        data, headers = self._request("POST", "/v1/render", json.dumps(payload).encode())
+        body = json.dumps(payload).encode()
+        try:
+            data, headers = self._request("POST", "/v1/render", body)
+        except RuntimeError as exc:   # a render server started since the bodies were registered: again, then once more
+            if "unknown body model" not in str(exc) or not self._reregister_bodies():
+                raise
+            data, headers = self._request("POST", "/v1/render", body)
         self.last_render_seconds = float(headers.get("X-Render-Seconds", 0.0))
         self.last_timing = json.loads(headers.get("X-Render-Timing", "{}"))
         if headers.get("Content-Type") == "application/x-opticalnav-arrays":  # header + raw bytes: views, no copy

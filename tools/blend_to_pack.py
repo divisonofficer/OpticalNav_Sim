@@ -148,6 +148,7 @@ def run_inside(cfg: dict) -> None:
 
     IDENT = [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0]
     px_cache: dict[str, "np.ndarray"] = {}
+    hsv_cache: dict = {}   # (image array, hue, saturation, value, factor) -> the HSV node's result
 
     def skip_reroute(sock):
         while sock.is_linked and sock.links[0].from_node.type == "REROUTE":
@@ -254,6 +255,8 @@ def run_inside(cfg: dict) -> None:
     def fit(a: "np.ndarray", shape: tuple) -> "np.ndarray":
         """``a`` (h, w, c) resampled (nearest) to ``shape`` (H, W): two images of different sizes meeting in one node."""
         h, w = a.shape[:2]
+        if (h, w) == tuple(shape[:2]):   # the same size: as it is (resampling it was a full copy, 0.15 s a 2K image)
+            return a
         return a[(np.arange(shape[0]) * h // shape[0])][:, (np.arange(shape[1]) * w // shape[1])]
 
     def combine(f, *vs: "V") -> V:
@@ -370,6 +373,23 @@ def run_inside(cfg: dict) -> None:
 
             def hsv(x):
                 x = np.asarray(x, dtype=np.float32)
+                ck = (id(x), x.shape, hue, sat, val, fc)
+                if ck in hsv_cache and hsv_cache[ck][0] is x:   # the same image, the same change (materials share them)
+                    return hsv_cache[ck][1]
+                if abs(hue - 0.5) < 1e-6:
+                    # no hue shift (most of infinigen's: a value or saturation change): each channel keeps its place
+                    # between min and max, rgb' = v' (1 - s' (max - c) / (max - min)); far fewer passes over the image
+                    mx = x[..., :3].max(-1, keepdims=True)
+                    d = mx - x[..., :3].min(-1, keepdims=True)
+                    s0 = np.where(mx > 0, d / np.maximum(mx, 1e-9), 0.0)
+                    v1 = mx * val
+                    s1 = np.clip(s0 * sat, 0, 1)
+                    res = v1 * (1.0 - s1 * np.where(d > 0, (mx - x[..., :3]) / np.maximum(d, 1e-9), 0.0))
+                    out_ = lerp(fc, x[..., :3], res.astype(np.float32))
+                    if x.shape[-1] > 3:
+                        out_ = np.concatenate([out_, x[..., 3:]], -1)
+                    hsv_cache[ck] = (x, out_)
+                    return out_
                 r, g, b = x[..., 0], x[..., 1], x[..., 2]
                 mx, mn = x.max(-1), x.min(-1)
                 d = mx - mn
@@ -381,7 +401,9 @@ def run_inside(cfg: dict) -> None:
                 k = lambda nn: (nn + hh * 6) % 6
                 fn = lambda nn: vv_ - vv_ * ss * np.clip(np.minimum(k(nn), 4 - k(nn)), 0, 1)
                 res = np.stack([fn(5), fn(3), fn(1)], axis=-1)
-                return lerp(fc, x, res)
+                out_ = lerp(fc, x, res)
+                hsv_cache[ck] = (x, out_)
+                return out_
             return combine(hsv, c)
         if t in ("MIX_RGB", "MIX"):
             if t == "MIX" and n.data_type == "VECTOR":
@@ -1100,9 +1122,27 @@ def run_inside(cfg: dict) -> None:
 
     # ------------------------------------------------ meshes
     def weld(arr: "np.ndarray"):
-        void = np.ascontiguousarray(arr).view(np.dtype((np.void, arr.dtype.itemsize * arr.shape[1])))
+        """(first row of each distinct row, each row's index among the distinct ones), rows in the order of their first
+        appearance's sort: a 64-bit hash of each row sorted (a byte-wise sort of the rows took 67 s of PH82's 470), then
+        every row checked against its representative; a collision falls back to the byte-wise sort."""
+        a = np.ascontiguousarray(arr)
+        words = a.view(np.uint32).reshape(len(a), -1).astype(np.uint64) if a.dtype.itemsize == 4 else None
+        if words is not None and len(a):
+            h = np.full(len(a), 0xcbf29ce484222325, dtype=np.uint64)
+            with np.errstate(over="ignore"):
+                for j in range(words.shape[1]):
+                    h = (h ^ words[:, j]) * np.uint64(0x100000001b3)
+                    h ^= h >> np.uint64(29)
+            _, first, inverse = np.unique(h, return_index=True, return_inverse=True)
+            inverse = inverse.ravel()
+            if np.array_equal(a[first[inverse]], a):
+                return first, inverse
+        void = a.view(np.dtype((np.void, a.dtype.itemsize * a.shape[1])))
         _, first, inverse = np.unique(void, return_index=True, return_inverse=True)
         return first, inverse.ravel()
+
+    from concurrent.futures import ThreadPoolExecutor
+    writer, writes, written = ThreadPoolExecutor(4, thread_name_prefix="ply"), [], set()
 
     def write_ply(P, N, UV, tris, extra=None, props=()) -> str:
         """A binary PLY; ``extra`` (vertices x k) are vertex attributes named ``props`` (``orco_x`` ...: Mitsuba reads
@@ -1118,8 +1158,9 @@ def run_inside(cfg: dict) -> None:
         face["n"], face["i"] = 3, tris
         data = head + vert + face.tobytes()
         name = f"mesh_{hashlib.sha1(data).hexdigest()[:20]}.ply"
-        if not (assets / name).exists():
-            (assets / name).write_bytes(data)
+        if name not in written and not (assets / name).exists():
+            written.add(name)   # written by a thread of its own: closing 1,700 files took 23 s of PH82's conversion
+            writes.append(writer.submit((assets / name).write_bytes, data))
         return f"assets/{name}"
 
     def mesh_extra_props(mstat: dict) -> list[str]:
@@ -1157,7 +1198,9 @@ def run_inside(cfg: dict) -> None:
             cols.append(vals)
         return np.concatenate(cols, axis=1) if cols else np.zeros((len(flat), 0))
 
-    PROGRAM_OBJECTS_MAX = 16   # a material on more objects reads its Object coordinates in Blender's world instead
+    # a material on more objects reads its Object coordinates in Blender's world instead (one BSDF for all its objects);
+    # OPTICALNAV_B2M_PROGRAM_OBJECTS_MAX=0: every material (PH56's 8,364 per-object BSDFs took a recording past 19.5 GB)
+    PROGRAM_OBJECTS_MAX = int(os.environ.get("OPTICALNAV_B2M_PROGRAM_OBJECTS_MAX", "16"))
 
     def place_program(bsdf: str, W, co, mat=None) -> str:
         """A material's cyclestex programs for one object: Blender's Object coordinates (``orco``) and Generated (``attr
@@ -1165,7 +1208,7 @@ def run_inside(cfg: dict) -> None:
         attribute (a dispatch over every shape at each lookup: PH33's first frame took 300 s, a 16-spp frame 2 s)."""
         if "cyclestex" not in bsdf:
             return bsdf
-        if mat is not None and len(mat_users.get(mat.name, [])) > PROGRAM_OBJECTS_MAX:
+        if mat is None or len(mat_users.get(mat.name, [])) > PROGRAM_OBJECTS_MAX:
             # one program (one BSDF) for every user: per-object programs made CS02's 1,875 aluminium and ABS parts 1,586
             # BSDFs, whose traced kernel took 20 GB of host memory. Its patterns are a grain (50 to 240 per metre), the same
             # look in world coordinates; Generated over a unit box there
@@ -1237,6 +1280,81 @@ def run_inside(cfg: dict) -> None:
         if inst_.object.type == "MESH" and (inst_.is_instance or (not inst_.object.original.hide_render and inst_.object.original.name in view_layer.objects)):
             use_counts[mesh_key(inst_.object, inst_.object.original)] += 1
     n_total, n_done = max(sum(use_counts.values()), 1), [0]
+    mesh_cache: dict = {}   # mesh data name -> its arrays (local space), for meshes drawn more than once without modifiers
+
+    def mesh_arrays(m_):
+        """(loop triangles, their materials, vertices, loop vertices, corner normals, uv, polygons) of a mesh, local space."""
+        m_.calc_loop_triangles()
+        nt_ = len(m_.loop_triangles)
+        tl_ = np.empty(nt_ * 3, np.int32)
+        m_.loop_triangles.foreach_get("loops", tl_)
+        tm_ = np.empty(nt_, np.int32)
+        m_.loop_triangles.foreach_get("material_index", tm_)
+        co_ = np.empty(len(m_.vertices) * 3, np.float32)
+        m_.vertices.foreach_get("co", co_)
+        lv_ = np.empty(len(m_.loops), np.int32)
+        m_.loops.foreach_get("vertex_index", lv_)
+        nr_ = np.empty(len(m_.loops) * 3, np.float32)
+        m_.corner_normals.foreach_get("vector", nr_)
+        uvl_ = m_.uv_layers.active
+        if uvl_ is not None:
+            uv_ = np.empty(len(m_.loops) * 2, np.float32)
+            uvl_.data.foreach_get("uv", uv_)
+            uv_ = uv_.reshape(-1, 2)
+        else:
+            uv_ = np.zeros((len(m_.loops), 2), np.float32)
+        return (tl_, tm_, co_.reshape(-1, 3).astype(np.float64), lv_, nr_.reshape(-1, 3).astype(np.float64), uv_, len(m_.polygons))
+
+    # A triangle budget for the scene: a mesh repeated thousands of times (PH56: six tree meshes of 29k triangles, 10,100 copies,
+    # 294 of its 305 M triangles, 40 GB of mesh files, more than the server's memory) is simplified (Blender's Decimate, once per
+    # mesh, before the copies are written) so the scene fits; a mesh is never cut under ``min_tris``, single objects are kept.
+    budget, min_tris = float(cfg.get("tri_budget") or 0), int(cfg.get("min_tris") or 1500)
+    if budget > 0:
+        tris_of: dict = {}
+        rep: dict = {}   # mesh data name -> an evaluated object showing it (one without modifiers or shape keys)
+        for inst_ in dg.object_instances:
+            ob_ = inst_.object
+            if ob_.type != "MESH" or not (inst_.is_instance or (not ob_.original.hide_render and ob_.original.name in view_layer.objects)):
+                continue
+            o_ = ob_.original
+            k_ = mesh_key(ob_, o_)
+            if k_ not in tris_of:
+                lt = np.empty(len(ob_.data.polygons), np.int32)
+                ob_.data.polygons.foreach_get("loop_total", lt)
+                tris_of[k_] = int((lt - 2).sum())
+                if not o_.modifiers and getattr(o_.data, "shape_keys", None) is None:
+                    rep[k_] = (o_.data.name, o_.name, inst_.is_instance)
+        total_tris = sum(tris_of[k_] * n_ for k_, n_ in use_counts.items() if k_ in tris_of)
+        repeated = {k_: tris_of[k_] for k_, n_ in use_counts.items() if n_ >= 2 and k_ in rep and tris_of.get(k_, 0) > min_tris}
+        fixed = total_tris - sum(t_ * use_counts[k_] for k_, t_ in repeated.items())
+        if total_tris > budget and repeated:
+            f_ = max(0.0, budget - fixed) / max(sum(t_ * use_counts[k_] for k_, t_ in repeated.items()), 1)
+            plan = {k_: max(min_tris / t_, f_) for k_, t_ in repeated.items() if f_ < 1.0}
+            for k_, ratio in plan.items():
+                data_name, obj_name, _ = rep[k_]
+                src = bpy.data.objects.get(obj_name)
+                if src is None or data_name in mesh_cache:
+                    continue
+                tmp = bpy.data.objects.new("__b2m_decimate", src.data.copy())
+                scene.collection.objects.link(tmp)
+                mod = tmp.modifiers.new("decimate", "DECIMATE")
+                mod.ratio = float(ratio)
+                dg.update()
+                ev_t = tmp.evaluated_get(dg)
+                m_t = ev_t.to_mesh()
+                try:
+                    mesh_cache[data_name] = mesh_arrays(m_t)
+                finally:
+                    ev_t.to_mesh_clear()
+                    old_mesh = tmp.data
+                    bpy.data.objects.remove(tmp)
+                    bpy.data.meshes.remove(old_mesh)
+            dg.update()
+            report["decimated"] = {"budget": budget, "scene_triangles": total_tris,
+                                   "meshes": {rep[k_][0]: {"triangles": tris_of[k_], "copies": use_counts[k_], "ratio": round(r_, 4)}
+                                              for k_, r_ in plan.items()}}
+            print(f"[blend_to_pack] {total_tris / 1e6:.1f} M triangles over the budget of {budget / 1e6:.0f} M: "
+                  f"{len(plan)} repeated meshes simplified (x{f_:.3f})", flush=True)
     groups: dict = {}  # (mesh key, material slot) -> shapegroup id
     group_xml: dict = {}  # shapegroup id -> its xml, written only if one of its instances is kept
     pending_inst: list = []  # (distance to the nearest author camera, group id, matrix, object name)
@@ -1252,45 +1370,63 @@ def run_inside(cfg: dict) -> None:
             continue
         if not inst.is_instance and (o.hide_render or o.name not in view_layer.objects):
             continue
-        me = ev.to_mesh()
         n_done[0] += 1
         if n_done[0] % 25 == 0:
             progress(0.06 + 0.52 * n_done[0] / n_total, f"메시·재질 변환 {n_done[0]}/{n_total}")
+        key = mesh_key(ev, o)
+        W = np.array(inst.matrix_world, dtype=np.float64)
+        W3 = W[:3, :3]
+        flip = np.linalg.det(W3) < 0
+        plain = not o.modifiers and getattr(o.data, "shape_keys", None) is None   # its evaluated mesh is its mesh data
+        if key in groups and plain and not flip:
+            # a further use of a mesh already made a shapegroup: its matrix alone (each one was evaluated, welded and written
+            # again, the same file every time: PH56's 21,400 instances)
+            report["objects"] += 1
+            dist = float(np.linalg.norm(cam_pos - W[:3, 3], axis=1).min()) if len(cam_pos) else 0.0
+            pending_inst.append((dist, groups[key], A4 @ W, o.name))
+            continue
+        # a mesh drawn more than once without modifiers: read from Blender once (to_mesh evaluated it for every copy)
+        mkey = o.data.name if plain and use_counts[key] >= 2 else None
+        got = mesh_cache.get(mkey) if mkey else None
+        me = None
         try:
-            me.calc_loop_triangles()
-            nt = len(me.loop_triangles)
-            if nt == 0:
-                continue
-            tl = np.empty(nt * 3, np.int32)
-            me.loop_triangles.foreach_get("loops", tl)
-            tmat = np.empty(nt, np.int32)
-            me.loop_triangles.foreach_get("material_index", tmat)
-            co = np.empty(len(me.vertices) * 3, np.float32)
-            me.vertices.foreach_get("co", co)
-            co = co.reshape(-1, 3).astype(np.float64)
-            lv = np.empty(len(me.loops), np.int32)
-            me.loops.foreach_get("vertex_index", lv)
-            nrm = np.empty(len(me.loops) * 3, np.float32)
-            me.corner_normals.foreach_get("vector", nrm)
-            nrm = nrm.reshape(-1, 3).astype(np.float64)
-            uvl = me.uv_layers.active
-            if uvl is not None:
-                uv = np.empty(len(me.loops) * 2, np.float32)
-                uvl.data.foreach_get("uv", uv)
-                uv = uv.reshape(-1, 2)
+            if got is None:
+                me = ev.to_mesh()
+                me.calc_loop_triangles()
+                nt = len(me.loop_triangles)
+                tl = np.empty(nt * 3, np.int32)
+                me.loop_triangles.foreach_get("loops", tl)
+                tmat = np.empty(nt, np.int32)
+                me.loop_triangles.foreach_get("material_index", tmat)
+                co = np.empty(len(me.vertices) * 3, np.float32)
+                me.vertices.foreach_get("co", co)
+                co = co.reshape(-1, 3).astype(np.float64)
+                lv = np.empty(len(me.loops), np.int32)
+                me.loops.foreach_get("vertex_index", lv)
+                nrm = np.empty(len(me.loops) * 3, np.float32)
+                me.corner_normals.foreach_get("vector", nrm)
+                nrm = nrm.reshape(-1, 3).astype(np.float64)
+                uvl = me.uv_layers.active
+                if uvl is not None:
+                    uv = np.empty(len(me.loops) * 2, np.float32)
+                    uvl.data.foreach_get("uv", uv)
+                    uv = uv.reshape(-1, 2)
+                else:
+                    uv = np.zeros((len(me.loops), 2), np.float32)
+                npoly = len(me.polygons)
+                if mkey:
+                    mesh_cache[mkey] = (tl, tmat, co, lv, nrm, uv, npoly)
             else:
-                uv = np.zeros((len(me.loops), 2), np.float32)
-            W = np.array(inst.matrix_world, dtype=np.float64)
-            W3 = W[:3, :3]
-            flip = np.linalg.det(W3) < 0
+                tl, tmat, co, lv, nrm, uv, npoly = got
+            if len(tmat) == 0:
+                continue
             nmat = np.linalg.inv(W3).T
             slots = [s.material for s in o.material_slots] or [None]
             tree = hierarchy(inst, o)
             report["objects"] += 1
             parts = sorted(set(tmat.tolist()))
-            key = mesh_key(ev, o)
             # one shapegroup holds every material part of the mesh, one ``instance`` per use: all parts must qualify
-            grp = (use_counts[key] >= 3 and len(me.polygons) >= int(cfg["instance_min_polys"]) and not o.modifiers and not flip)
+            grp = (use_counts[key] >= 3 and npoly >= int(cfg["instance_min_polys"]) and not o.modifiers and not flip)
             for k in parts if grp else ():
                 mat_ = slots[min(k, len(slots) - 1)]
                 if mat_ is None:
@@ -1298,8 +1434,9 @@ def run_inside(cfg: dict) -> None:
                     break
                 _, em_ = material(mat_)
                 ms_ = report["materials"].get(mat_.name, {})
-                if em_ is not None or ms_.get("coord") == "WORLD" or ms_.get("alpha_texture") or mesh_extra_props(ms_) or \
-                        ms_.get("program_orco") or ms_.get("program_gen"):   # (per-object programs: place_program)
+                # (a program's Object / Generated coordinates and attributes are written into the group's mesh: the same
+                # for every copy; an emitter, world-space texture coordinates or an alpha cut-out stay per object)
+                if em_ is not None or ms_.get("coord") == "WORLD" or ms_.get("alpha_texture"):
                     grp = False
                     break
             obj_parts: list = []
@@ -1314,7 +1451,8 @@ def run_inside(cfg: dict) -> None:
                 N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-12)
                 mat = slots[min(k, len(slots) - 1)]
                 bsdf, emission = material(mat)
-                bsdf = place_program(bsdf, W, co, mat)
+                if not grp:   # (a group's copies read their coordinates from the mesh: vertex_orco, vertex_gen)
+                    bsdf = place_program(bsdf, W, co, mat)
                 mstat = report["materials"].get(mat.name, {}) if mat else {}
                 coord = mstat.get("coord", "UV")
                 if coord in ("OBJECT", "GENERATED", "WORLD") and mstat.get("proj"):
@@ -1344,13 +1482,26 @@ def run_inside(cfg: dict) -> None:
                 else:
                     uvs = uv[flat].astype(np.float64)
                 if grp:
+                    gprops, gcols = [], []
+                    if mstat.get("program_attrs"):   # the attributes the program reads, per corner
+                        if me is None:
+                            me = ev.to_mesh()
+                        gprops += mesh_extra_props(mstat)
+                        gcols.append(mesh_extra_columns(mstat, me, co, lv, flat))
+                    if mstat.get("program_orco") or mstat.get("program_gen"):   # the object's own coordinates (Blender frame)
+                        lo_g, hi_g = co.min(0), co.max(0)
+                        gprops += ["orco_x", "orco_y", "orco_z", "gen_x", "gen_y", "gen_z"]
+                        gcols += [co[lv[flat]], (co[lv[flat]] - lo_g) / np.maximum(hi_g - lo_g, 1e-9)]
                     loc = np.concatenate([co[lv[flat]], nrm[flat] / np.maximum(np.linalg.norm(nrm[flat], axis=1, keepdims=True), 1e-12),
-                                          uvs], axis=1).astype(np.float32)
+                                          uvs] + gcols, axis=1).astype(np.float32)
                     f_, inv_ = weld(loc)
                     ul = loc[f_]
-                    obj_parts.append((write_ply(ul[:, :3], ul[:, 3:6], ul[:, 6:8], inv_.reshape(-1, 3)), bsdf))
+                    obj_parts.append((write_ply(ul[:, :3], ul[:, 3:6], ul[:, 6:8], inv_.reshape(-1, 3), ul[:, 8:] if gprops else None,
+                                                gprops), bsdf))
                     continue
                 xprops = mesh_extra_props(mstat)
+                if xprops and me is None:   # (a cached mesh: its attributes read from Blender after all)
+                    me = ev.to_mesh()
                 xcols = mesh_extra_columns(mstat, me, co, lv, flat) if xprops else np.zeros((len(P), 0))
                 data = np.concatenate([P, N, uvs, xcols], axis=1).astype(np.float32)
                 first, inverse = weld(data)
@@ -1424,22 +1575,46 @@ def run_inside(cfg: dict) -> None:
                 dist = float(np.linalg.norm(cam_pos - W[:3, 3], axis=1).min()) if len(cam_pos) else 0.0
                 pending_inst.append((dist, groups[key], A4 @ W, o.name))
         finally:
-            ev.to_mesh_clear()
+            if me is not None:
+                ev.to_mesh_clear()
 
     progress(0.6, "인스턴스·조명")
     # the instances kept: the ones nearest an author camera, up to the budget (Dr.Jit's frozen recording gives each instance variables of its
     # own: PH37's 999 tree instances took the server's RAM from 7.7 to 22 GB and the OOM killer ended it)
     pending_inst.sort(key=lambda x: x[0])
-    kept = pending_inst[:int(cfg["max_instances"])]
-    for gid in dict.fromkeys(g for _, g, _, _ in kept):
-        shapes_xml.append(group_xml[gid])
-        report["shapegroups"] = report.get("shapegroups", 0) + 1
-    for _, gid, mw, oname in kept:
-        sid = unique_id(f"{oname}__inst")
-        shapes_xml.append(f'\n  <shape type="instance" id="{sid}">\n    <ref id="{gid}" />\n'
-                          f'    <transform name="to_world"><matrix value="{" ".join(f(v) for v in mw.ravel())}" /></transform>\n  </shape>')
-        report["instances"] = report.get("instances", 0) + 1
-        report["shapes"] += 1
+    if cfg.get("instancer"):
+        # every copy kept: one ``instancer`` shape per group (the opticalnav Mitsuba build's plugin: one shape for all its
+        # copies, where an ``instance`` each made Dr.Jit trace every one: more than 20 GB at 10,000), its transforms a file
+        # of float32 rows (3 x 4 each); a group of more than 65,536 copies is split
+        kept = pending_inst
+        by_group: dict = collections.defaultdict(list)
+        for _, gid, mw, oname in kept:
+            by_group[gid].append(mw)
+        for gid, mats in by_group.items():
+            shapes_xml.append(group_xml[gid])
+            report["shapegroups"] = report.get("shapegroups", 0) + 1
+            for part_ in range(0, len(mats), 65536):
+                rows = np.asarray([m[:3, :4] for m in mats[part_:part_ + 65536]], dtype="<f4")
+                data = rows.tobytes()
+                name = f"inst_{hashlib.sha1(data).hexdigest()[:20]}.bin"
+                (assets / name).write_bytes(data)
+                sid = unique_id(f"{gid}__copies")
+                shapes_xml.append(f'\n  <shape type="instancer" id="{sid}">\n    <ref id="{gid}" />\n'
+                                  f'    <string name="filename" value="assets/{name}" />\n  </shape>')
+                report["instancers"] = report.get("instancers", 0) + 1
+                report["shapes"] += 1
+            report["instances"] = report.get("instances", 0) + len(mats)
+    else:
+        kept = pending_inst[:int(cfg["max_instances"])]
+        for gid in dict.fromkeys(g for _, g, _, _ in kept):
+            shapes_xml.append(group_xml[gid])
+            report["shapegroups"] = report.get("shapegroups", 0) + 1
+        for _, gid, mw, oname in kept:
+            sid = unique_id(f"{oname}__inst")
+            shapes_xml.append(f'\n  <shape type="instance" id="{sid}">\n    <ref id="{gid}" />\n'
+                              f'    <transform name="to_world"><matrix value="{" ".join(f(v) for v in mw.ravel())}" /></transform>\n  </shape>')
+            report["instances"] = report.get("instances", 0) + 1
+            report["shapes"] += 1
     if len(pending_inst) > len(kept):
         report["instances_dropped"] = len(pending_inst) - len(kept)
         warn(f"{len(pending_inst) - len(kept)} of {len(pending_inst)} instances dropped (farthest from the author cameras; --max-instances)")
@@ -1513,7 +1688,13 @@ def run_inside(cfg: dict) -> None:
     (out / "base.xml").write_text(xml)
     # the viewer's bird's-eye map: the scene from above (orthographic, Cycles on the CPU), everything above a standing person's head hidden
     # (ceilings, roofs, tree crowns), around the author cameras; scene.json "map" gets the file and its bounds in the R2R frame the map draws
-    if cfg.get("map", True):
+    heavy = budget > 0 and "decimated" in report   # Blender's own scene still holds every triangle (PH56: 305 M)
+    if heavy:
+        # Cycles rendering the whole scene from above took the memory to 97 % (the server's guard stopped the conversion);
+        # the viewer's map then has no picture, its ground map draws the floor as before
+        print("[blend_to_pack] bird's-eye map skipped: the scene is over the triangle budget", flush=True)
+        report["map_skipped"] = "over the triangle budget"
+    if cfg.get("map", True) and not heavy:
         progress(0.64, "버드아이 지도 렌더")
         from mathutils import Matrix, Vector
         cams_ = [np.array(o_.matrix_world)[:3, 3] for o_ in scene.objects if o_.type == "CAMERA"]
@@ -1586,6 +1767,9 @@ def run_inside(cfg: dict) -> None:
         report["sky"] = "sky/world.exr"
     progress(0.86, "씬 파일 쓰는 중")
     report["seconds"] = round(time.perf_counter() - t_start, 1)
+    for w_ in writes:   # every mesh file on disk before the scene is
+        w_.result()
+    writer.shutdown()
     (out / "convert_report.json").write_text(json.dumps(report, indent=1))
     print(f"[blend_to_pack] {report['objects']} objects -> {report['shapes']} shapes, {report['triangles']} triangles, "
           f"{len(report['materials'])} materials, {report['lights']} lights in {report['seconds']} s", flush=True)
@@ -1674,6 +1858,8 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     cfg = {"blend": str(blend), "out": str(out), "origin_offset": list(offset) if offset else None, "max_texture": args.max_texture,
            "print_max_strength": args.print_max_strength, "instance_min_polys": args.instance_min_polys, "max_instances": args.max_instances, "map": not args.no_map,
+           "instancer": os.environ.get("OPTICALNAV_B2M_INSTANCER", "0") == "1",
+           "tri_budget": float(os.environ.get("OPTICALNAV_B2M_TRI_BUDGET", "30e6")), "min_tris": int(os.environ.get("OPTICALNAV_B2M_MIN_TRIS", "1500")),
            "template_xml": str(template / "base.xml"), "origin": args.origin, "moves": args.moves}
     env = dict(os.environ, OPTICALNAV_B2M_INSIDE="1", OPTICALNAV_B2M_CFG=json.dumps(cfg),
                LD_LIBRARY_PATH=f"{cb.DRIVER_DIRS}:{cb.BLENDER.parent / 'lib'}:{cb.lib_dir()}")
@@ -1785,6 +1971,10 @@ def main() -> int:
 
 if __name__ == "__main__":
     if INSIDE:
-        run_inside(json.loads(os.environ["OPTICALNAV_B2M_CFG"]))
+        if os.environ.get("OPTICALNAV_B2M_PROFILE"):   # a cProfile of the conversion inside Blender, to this file
+            import cProfile
+            cProfile.run('run_inside(json.loads(os.environ["OPTICALNAV_B2M_CFG"]))', os.environ["OPTICALNAV_B2M_PROFILE"])
+        else:
+            run_inside(json.loads(os.environ["OPTICALNAV_B2M_CFG"]))
     else:
         raise SystemExit(main())

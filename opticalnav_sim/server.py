@@ -83,6 +83,106 @@ class Activity:
 
 
 ACTIVITY = Activity()
+
+# --- memory guard: a scene too large for this machine must not take WSL down with it ---------------------------------
+# Loading a large scene (or two at once, an evicted one not yet freed) filled the 23 GB of RAM and the kernel's OOM killer,
+# or WSL itself, went down with everything. Above MEM_LIMIT of the machine's memory the server records what it was
+# loading and exits at once (the loop script starts it again); for ABORT_HOLD_S after that the same scene is refused
+# with a message instead of being loaded into the same crash again.
+MEM_LIMIT = float(os.environ.get("OPTICALNAV_MEM_LIMIT", "0.95"))
+ABORT_HOLD_S = float(os.environ.get("OPTICALNAV_MEM_ABORT_HOLD_S", "600"))
+# exit only when this server and its children hold at least this share of the machine: another process filling the memory
+# (a test conversion at 10 GB, a viewer) made an idle 0.2 GB server exit twice, to no use
+MEM_SHARE = float(os.environ.get("OPTICALNAV_MEM_SHARE", "0.4"))
+ABORT_FILE = Path(os.environ.get("OPTICALNAV_SIM_CACHE", Path.home() / ".cache" / "opticalnav_sim")) / "server_abort.json"
+LOADING: dict = {"scan": None}   # the scene being loaded or last asked for (_resident)
+
+
+def machine_memory() -> tuple[float, float]:
+    """(used share, total GB) of the machine's memory, from /proc/meminfo (MemAvailable)."""
+    info = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, v = line.split(":", 1)
+            info[k] = float(v.split()[0])
+    total = info.get("MemTotal", 1.0)
+    return 1.0 - info.get("MemAvailable", total) / total, total / 1048576.0
+
+
+def start_memory_guard() -> None:
+    """The watchdog thread (MEM_LIMIT)."""
+    warned = [0.0]
+
+    def watch():
+        while True:
+            time.sleep(0.5)
+            try:
+                used, total = machine_memory()
+            except (OSError, ValueError):
+                continue
+            if used < MEM_LIMIT:
+                continue
+            tree = _tree_rss_gb()
+            if tree < MEM_SHARE * total:   # another process is filling the memory (a conversion of someone else's, a
+                if time.monotonic() - warned[0] > 60:   # viewer): exiting would not help; said once a minute
+                    warned[0] = time.monotonic()
+                    print(f"[memory] {100 * used:.0f}% of {total:.0f} GB in use, this server and its children {tree:.1f} GB: "
+                          f"not ours to free, running on", flush=True)
+                continue
+            what = ACTIVITY.snapshot().get("what", "")
+            note = {"time": time.time(), "scan": LOADING.get("scan"), "activity": what, "used": round(used, 3),
+                    "total_gb": round(total, 1), "rss_gb": round(host_rss_gb(), 1)}
+            with contextlib.suppress(OSError):
+                ABORT_FILE.parent.mkdir(parents=True, exist_ok=True)
+                ABORT_FILE.write_text(json.dumps(note))
+            print(f"[memory] {100 * used:.0f}% of {total:.0f} GB in use ({note['rss_gb']} GB this server) while "
+                  f"{what or 'idle'} ({note['scan']}): exiting before the machine runs out", flush=True)
+            _kill_children()   # a .blend conversion's Blender, a merge: they would go on filling memory without us
+            os._exit(75)
+    threading.Thread(target=watch, name="memory-guard", daemon=True).start()
+
+
+def _descendants() -> set:
+    """This process's descendants' pids (from /proc's parent links)."""
+    parent: dict[int, int] = {}
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            with contextlib.suppress(OSError, ValueError, IndexError):
+                with open(f"/proc/{d}/stat") as f:
+                    parent[int(d)] = int(f.read().rsplit(")", 1)[1].split()[1])
+    mine, grew = {os.getpid()}, True
+    while grew:
+        more = {p for p, pp in parent.items() if pp in mine and p not in mine}
+        grew = bool(more)
+        mine |= more
+    return mine - {os.getpid()}
+
+
+def _tree_rss_gb() -> float:
+    """Resident memory (GB) of this server and its children (a .blend conversion's Blender, a merge)."""
+    total = host_rss_gb()
+    for p in _descendants():
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            with open(f"/proc/{p}/statm") as f:
+                total += int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1e9
+    return total
+
+
+def _kill_children() -> None:
+    """SIGKILL every process descended from this one."""
+    import signal
+    for p in _descendants():
+        with contextlib.suppress(OSError):
+            os.kill(p, signal.SIGKILL)
+
+
+def last_abort() -> dict | None:
+    """The memory guard's last exit, while it holds (ABORT_HOLD_S), else None."""
+    try:
+        note = json.loads(ABORT_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+    return note if time.time() - float(note.get("time", 0.0)) < ABORT_HOLD_S else None
 MAX_SPP = 8192
 MAX_VIEWS = 64
 MAX_BODY = 1 << 20
@@ -308,6 +408,8 @@ LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
 
 
 PROCEDURAL = os.environ.get("OPTICALNAV_PROCEDURAL", "1") != "0"
+FREEZE_DEBUG = os.environ.get("OPTICALNAV_FREEZE_DEBUG", "0") != "0"   # name what changed when a replay records
+RECORD_BOTH_PASSES = os.environ.get("OPTICALNAV_RECORD_BOTH", "0") != "0"   # light on and off recorded together
 LOAD_PARALLEL = os.environ.get("OPTICALNAV_LOAD_PARALLEL", "0") != "0"   # see Resident: a cached render kernel
 _CYCLESTEX = re.compile(r'<texture name="([a-z_]+)" type="cyclestex">(.*?)</texture>', re.S)
 
@@ -1172,6 +1274,50 @@ def gpu_memory() -> list[dict]:
     return rows
 
 
+def _holders(target, depth: int = 5, most: int = 12) -> list:
+    """Chains of objects holding ``target`` (gc referrers, interpreter frames and this function's own left out), each as
+    'type:name <- type:name ...', for the eviction log."""
+    import types
+
+    def label(o):
+        name = getattr(o, "__qualname__", None) or getattr(o, "__name__", None)
+        if isinstance(o, dict):
+            keys = [k for k in list(o)[:5] if isinstance(k, str)]
+            return f"dict{keys}"
+        if isinstance(o, (list, tuple)):
+            return f"{type(o).__name__}[{len(o)}]"
+        return f"{type(o).__name__}" + (f":{name}" if name else "")
+    out, seen = [], {id(target)}
+    walk = [(target, [])]
+    while walk and len(out) < most:
+        obj, path = walk.pop()
+        refs = [r for r in gc.get_referrers(obj) if not isinstance(r, types.FrameType) and r is not walk and id(r) not in seen]
+        if not refs or len(path) >= depth:
+            out.append(" <- ".join(path) or "(none)")
+            continue
+        for r in refs[:4]:
+            seen.add(id(r))
+            if isinstance(r, types.ModuleType) or (isinstance(r, dict) and "__name__" in r and "__builtins__" in r):
+                out.append(" <- ".join(path + [f"module {r.get('__name__') if isinstance(r, dict) else r.__name__}"]))
+                continue
+            walk.append((r, path + [label(r)]))
+    return out
+
+
+def host_rss_gb() -> float:
+    """This process's resident memory (GB), from /proc (0 where there is none)."""
+    try:
+        with open("/proc/self/statm") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1e9
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
+def light_base(light_id: str) -> str:
+    """The light a piece of a large emitter was cut from (its "<id>__e<k>" pieces: one light grid cell each), else itself."""
+    return re.sub(r"__e\d+$", "", light_id)
+
+
 def light_of_key(key: str) -> str:
     """The light's id in a radiance (``<id>.emitter.radiance...``) or point light's (``<id>.intensity...``) parameter key."""
     return key.split(".emitter.radiance")[0].split(".intensity.")[0]
@@ -1556,6 +1702,15 @@ class Look:
     nir_range: tuple = (0.5, 1.0)    # pseudo near-infrared reflectance mapped onto this (rgb2nir low, high): 0.5..1 as is
     flash_offset: tuple = (0.0, 0.0, 0.0)  # the flash moved this far (m): right, up, forward of the level view
     unpolarized: bool = False        # a polarized scene rendered without polarization (path_nocaustics unpolarized)
+    light_scale: tuple = ()          # ((light id, factor), ...): single lights dimmed, brightened or off (0), e.g. clicked
+
+    def light_factor(self, light_id: str) -> float:
+        """A single light's own factor (light_scale), 1 unless set: by the light's own id, a piece of a large one (split_
+        emitters' "<id>__e<k>") by the light it was cut from."""
+        if not self.light_scale:
+            return 1.0
+        own = dict(self.light_scale)
+        return float(own.get(light_id, own.get(light_base(light_id), 1.0)))
 
     def light_level(self, light_class: str) -> float:
         """Indoor emitter radiance factor for a light class in this band (scenes without bandscale lights)."""
@@ -1661,21 +1816,35 @@ def controllable_env(mi, text: str, base: Path, blank: Path) -> tuple[str, np.nd
     return text[:found.start()] + emitter + text[found.end():], original
 
 
-def shape_vertices(mi, text: str, shape_id: str) -> np.ndarray:
+def shape_index(text: str) -> dict:
+    """Shape id -> (type, inner text) of a scene file's top-level shapes, read once (shape_vertices)."""
+    return {m.group(2): (m.group(1), m.group(3))
+            for m in re.finditer(r'\n  <shape type="([a-z_]+)" id="([^"]+)">(.*?)\n  </shape>', text, re.S)}
+
+
+def shape_vertices(mi, text: str, shape_id: str, index: dict | None = None) -> np.ndarray:
     """World-space vertex positions (N x 3) of one top-level shape of a scene file, loaded on its own: the
-    same plugin code the scene load runs, so the values match the loaded scene's bit for bit."""
-    found = re.search(rf'\n  <shape type="([a-z_]+)" id="{re.escape(shape_id)}">(.*?)\n  </shape>', text, re.S)
-    if found is None:
-        raise RuntimeError(f"shape {shape_id!r} not found in the scene file")
+    same plugin code the scene load runs, so the values match the loaded scene's bit for bit. ``index``: shape_index
+    of ``text`` (else it is searched)."""
+    if index is not None:
+        found = index.get(shape_id)
+        if found is None:
+            raise RuntimeError(f"shape {shape_id!r} not found in the scene file")
+        kind, inner = found
+    else:
+        m = re.search(rf'\n  <shape type="([a-z_]+)" id="{re.escape(shape_id)}">(.*?)\n  </shape>', text, re.S)
+        if m is None:
+            raise RuntimeError(f"shape {shape_id!r} not found in the scene file")
+        kind, inner = m.group(1), m.group(2)
     # geometry only: materials, emitters and references to other objects stay out of a shape loaded alone.
     # BSDFs nest (twosided > normalmap > pplastic): remove the innermost ones until none is left
-    body = re.sub(r'<ref\b[^>]*/>|<bsdf\b[^>]*/>|<emitter\b.*?</emitter>', "", found.group(2), flags=re.S)
+    body = re.sub(r'<ref\b[^>]*/>|<bsdf\b[^>]*/>|<emitter\b.*?</emitter>', "", inner, flags=re.S)
     while True:
         stripped = re.sub(r'<bsdf\b(?:(?!<bsdf\b).)*?</bsdf>', "", body, flags=re.S)
         if stripped == body:
             break
         body = stripped
-    shape = mi.load_string(f'<shape version="3.0.0" type="{found.group(1)}">{body}<bsdf type="diffuse"/></shape>')
+    shape = mi.load_string(f'<shape version="3.0.0" type="{kind}">{body}<bsdf type="diffuse"/></shape>')
     return np.array(mi.traverse(shape)["vertex_positions"], dtype=np.float32).reshape(-1, 3)
 
 
@@ -1947,8 +2116,13 @@ class Resident:
             # shapes kept as a transform (rectangles: ceiling panels, softboxes) shrink in place instead
             self.transforms = {s: np.array(params[f"{s}.to_world"].matrix, dtype=np.float64).reshape(4, 4)
                                for s in sorted(hideable) if f"{s}.to_world" in params}
-            self.blocks = locate_blocks(meshes, {s: shape_vertices(mi, source, s) for s in sorted(hideable)
-                                                 if s not in self.transforms})
+            # a shape that is a mesh of its own in the loaded scene (a large lamp cut into pieces: thousands of them)
+            # reads its vertices from there, the same values; only shapes merged into others are loaded alone, from one
+            # index of the file (searched per shape and each loaded alone, PH82's 2669 pieces took over 5 minutes)
+            index = shape_index(source)
+            self.blocks = locate_blocks(meshes, {s: meshes[f"{s}.vertex_positions"] if f"{s}.vertex_positions" in meshes
+                                                 else shape_vertices(mi, source, s, index)
+                                                 for s in sorted(hideable) if s not in self.transforms})
             self.originals = {key: meshes[key] for key, _, _ in self.blocks.values()}
             del meshes, params
             print(f"[resident] {len(self.blocks)} hideable shapes in {len(self.originals)} meshes "
@@ -1967,6 +2141,7 @@ class Resident:
                                                      k.endswith((".intensity.value", ".intensity.nested.value"))))
                          and not k.startswith(ASSIST_PREFIX)}
         self.light_class = {k: self.classes.get(light_of_key(k), "led") for k in self.radiance}
+        self.light_places = self._light_places({light_of_key(k) for k in self.radiance})
         # per-band light levels as shared uniforms (band_lights_text): written once per change, read per ray
         tags = {uniform_tag(u): u for u in BAND_UNIFORMS}
         self.band_keys = {}
@@ -2417,7 +2592,10 @@ class Resident:
             if key not in frozen:
                 frozen[key] = dr.freeze(lambda scene, cx, cy, cz, o, r, t: self._lidar_trace(scene, cx, cy, cz, o, r, t),
                                         backend=dr.JitBackend.CUDA, auto_opaque=False, warn_after=4)
+            n_before = getattr(frozen[key], "n_recordings", 0)
             out = frozen[key](self.scene, cx, cy, cz, o, r, tables)
+            if getattr(frozen[key], "n_recordings", 0) > n_before:
+                print(f"[freeze] lidar trace recorded: {self.name} {key} (now {frozen[key].n_recordings})", flush=True)
         out = list(out)
         dr.schedule(*out)
         return out
@@ -2681,16 +2859,49 @@ class Resident:
         channels = [dr.opaque(mi.Float, float(v) * float(level)) for v in values]
         return kind(*channels) if len(channels) > 1 else kind(channels[0])
 
+    def _light_places(self, ids: set) -> dict:
+        """Light id -> {"kind": area | point | spot, "centre": [x, y, z] (scene frame), "radius": m}, made at load (host
+        data: GET /v1/lights reads it from another thread)."""
+        mi, out = self.mi, {}
+        for shape in self.scene.shapes():
+            if shape.emitter() is not None and shape.id() in ids:
+                b = shape.bbox()
+                lo, hi = np.array(b.min, np.float64).ravel(), np.array(b.max, np.float64).ravel()
+                out[shape.id()] = {"kind": "area", "centre": ((lo + hi) / 2.0).tolist(),
+                                   "radius": 0.5 * float(np.linalg.norm(hi - lo))}
+        for e in self.scene.emitters():
+            if e.id() in ids:
+                place = delta_light_place(mi, e)
+                if place is not None:
+                    out[e.id()] = {"kind": "spot" if place[1] is not None else "point",
+                                   "centre": np.asarray(place[0], np.float64).tolist(), "radius": 0.0}
+        return out
+
+    def lights_near(self, point, radius: float = 1.5, most: int = 8) -> list:
+        """The lights within ``radius`` m of ``point`` (scene frame), nearest first: what a click on a lamp means."""
+        p = np.asarray(point, np.float64)
+        found: dict = {}   # a large light's pieces (split_emitters) as the one light: its nearest piece's distance
+        for lid, place in self.light_places.items():
+            d = max(0.0, float(np.linalg.norm(np.asarray(place["centre"]) - p)) - place["radius"])
+            base = light_base(lid)
+            if d <= radius and (base not in found or d < found[base]["distance_m"]):
+                found[base] = {"id": base, "kind": place["kind"], "distance_m": round(d, 3),
+                               "group": self.groups.get(lid), "class": self.classes.get(lid),
+                               "centre": [round(float(v), 3) for v in place["centre"]], "radius_m": round(place["radius"], 3),
+                               "pieces": sum(1 for x in self.light_places if light_base(x) == base)}
+        return sorted(found.values(), key=lambda x: x["distance_m"])[:most]
+
     def _emitter_level(self, key: str, look: Look) -> float:
         """An indoor emitter's radiance factor: 0 when removed; else 1 with bandscale lights (the shared
         uniforms carry the levels), or its level for this band without them."""
-        if light_of_key(key) in look.hidden and light_of_key(key) in self.delta_lights:
+        light = light_of_key(key)
+        if light in look.hidden and light in self.delta_lights:
             return 0.0   # a point or spot light: no shape to lift away, so dark
-        if self.band_keys:  # levels and lighting modes are in the shared uniforms: the radiance stays as loaded
-            return 1.0
-        if light_of_key(key) in look.hidden:
+        if self.band_keys:  # levels and lighting modes are in the shared uniforms: the radiance as loaded, times its own factor
+            return look.light_factor(light)
+        if light in look.hidden:
             return 0.0
-        return look.light_level(self.light_class[key])
+        return look.light_level(self.light_class[key]) * look.light_factor(light)
 
     @staticmethod
     def _flash_level(look: Look) -> float:
@@ -2791,11 +3002,13 @@ class Resident:
             # recorded again. Made with the first recording at this size, it is there for all of them.
             if self.band_keys and dual is None and not self.rgbn:
                 self.dual_sensor(c2w, width, height, hfov_deg, spp)
-            # A two-pass scene records the light on ("active": passive + flash in one recording) and off
-            # ("passive") together, so switching the light later replays at once instead of stopping to
-            # record. The flash's place and the hidden shapes are scene data, not part of a recording.
-            names = ("active", "passive") if "flash" in self.depth and pass_name != "own" else ()
-            names += (pass_name,) if pass_name not in names else ()  # a pass asked for alone ("flash")
+            # The pass asked for alone. Recording the light on ("active") with the light off ("passive") ahead of time
+            # made a switch of the light replay at once, but a robot's cameras never light it: that recording (~24 s a
+            # camera size) went to waste for every one of them. A switch of the light now records once, when asked
+            # (OPTICALNAV_RECORD_BOTH=1: as before). The flash's place and the hidden shapes are scene data.
+            both = RECORD_BOTH_PASSES and "flash" in self.depth and pass_name != "own"
+            names = ("active", "passive") if both else ()
+            names += (pass_name,) if pass_name not in names else ()
             # one wait to the viewer: each pass's recording, then settling (progress.FREEZE.job: "step k of n")
             progress.FREEZE.job_begin(len(names) + 1)
             try:
@@ -2812,12 +3025,20 @@ class Resident:
         progress.FREEZE.begin(f"{self.name}|{self.mode}|{pass_name}|{spp}|{width}x{height}", calls=1, remember=False,
                               score=self.score)
         try:
+            if dual is None:
+                self._restore_sensor(int(width), int(height), spp, pass_name, sky)
             args = self.frozen_args[key]
+            n_before = getattr(self.frozen[key], "n_recordings", 0)
             img = self.frozen[key](*args, dr.opaque(mi.UInt32, (int(seed) * repeats) & 0xFFFFFFFF))  # replays (the seed wraps in 32 bits: a seed of 4e9 x 64 repeats overflowed), launching the kernels
             for i in range(1, repeats):  # same distribution as one render at spp x repeats
                 img = img + self.frozen[key](*args, dr.opaque(mi.UInt32, (int(seed) * repeats + i) & 0xFFFFFFFF))
         finally:
             progress.FREEZE.end(False)
+        n_after = getattr(self.frozen[key], "n_recordings", 0)
+        if n_after > n_before:   # a replay that recorded: what changed is in Dr.Jit's warning just before
+            print(f"[freeze] replay recorded again: {self.name} {key} (now {n_after} recordings)", flush=True)
+            self._sig_diff(f"replay {key[:4]}")
+        self._sig_note(f"replay {key[:4]}")
         if repeats > 1:
             img = img / float(repeats)
         breakdown["replay_s"] = time.perf_counter() - t2
@@ -2903,6 +3124,36 @@ class Resident:
         after = sum(getattr(f, "n_recordings", 0) for f in self.frozen.values())
         print(f"[freeze] settle after a value change: {after - before} more recording(s)", flush=True)
 
+    def _signature(self) -> dict:
+        """(OPTICALNAV_FREEZE_DEBUG) Each scene and integrator parameter's Dr.Jit state and size: what a recording takes
+        as its inputs, to find what changed when a replay records again."""
+        out = {}
+        for prefix, obj in [("", self.scene), *((f"it:{k}.", v) for k, v in self.integrators.items())]:
+            try:
+                p = self.mi.traverse(obj)
+            except Exception:  # noqa: BLE001
+                continue
+            for k in p.keys():
+                try:
+                    v = p[k]
+                    out[prefix + k] = (str(getattr(v, "state", type(v).__name__)), int(getattr(v, "__len__", lambda: 1)()))
+                except Exception:  # noqa: BLE001
+                    pass
+        return out
+
+    def _sig_note(self, what: str) -> None:
+        if FREEZE_DEBUG:
+            self._last_sig = (what, self._signature())
+
+    def _sig_diff(self, what: str) -> None:
+        last = getattr(self, "_last_sig", None)
+        if not FREEZE_DEBUG or last is None:
+            return
+        now = self._signature()
+        diff = {k: (last[1].get(k), now.get(k)) for k in set(last[1]) | set(now) if last[1].get(k) != now.get(k)}
+        print(f"[freeze-debug] {what}: {len(diff)} inputs differ since {last[0]}: "
+              f"{sorted(diff.items())[:25]}", flush=True)
+
     def _record(self, spp: int, width: int, height: int, pass_name: str, dual=None, sky=None) -> None:
         """Record the frozen render of one pass. The seed is an input rather than a constant, so one
         recording serves every seed (progressive viewers render the same camera again and again with new
@@ -2912,6 +3163,7 @@ class Resident:
         key = self._key(spp, width, height, pass_name, dual, sky)
         if key in self.frozen:
             return
+        print(f"[freeze] new recording: {self.name} {key}", flush=True)
         mi, its = self.mi, self.pass_integrators(pass_name, sky)
         progress.FREEZE.begin(f"{self.name}|{self.mode}|{pass_name}|{spp}|{width}x{height}", calls=2, score=self.score)
         ok = False
@@ -2934,6 +3186,8 @@ class Resident:
                 self.frozen_args[key] = (self.scene, its)
                 self._settle(frozen, self.scene, its)
             self.frozen[key] = frozen  # listed by /v1/status only once both recordings are done
+            if dual is None:  # the scene's sensor as this recording's renders left it (see _restore_sensor)
+                self._sensor_state = (width, height, spp, pass_name)
             ok = True
         progress.FREEZE.end(ok)
 
@@ -2967,6 +3221,24 @@ class Resident:
             self._touch = dr.freeze(lambda scene, sn: dr.zeros(mi.Float, 1), backend=dr.JitBackend.CUDA,
                                     auto_opaque=False)
         dr.eval(self._touch(self.scene, sensor))
+
+    def _restore_sensor(self, width: int, height: int, spp: int, pass_name: str, sky) -> None:
+        """Before replaying a recording through the scene's one sensor, give the sensor's film storage and sampler
+        the size that recording saw. A render leaves both at its own size (film.prepare, sampler.seed with the
+        wavefront w x h x spp) and both are inputs of every frozen render: with cameras of several sizes on one
+        scene (a robot's rig and the editor view), each size's replay found the previous size's storage and recorded
+        again ("opaque variables in the input changed from 53872 to 53812", "elements ... 206528 to 149087"),
+        every switch, ~10 s each. Done only when the size changed since the last render."""
+        state = (width, height, spp, pass_name)
+        if getattr(self, "_sensor_state", None) == state:
+            return
+        integrator = self.pass_integrators(pass_name, sky)[0]
+        self.sensor.film().prepare(integrator.aov_names())
+        sampler = self.sensor.sampler()
+        if sampler.sample_count() != spp:
+            sampler.set_sample_count(spp)
+        sampler.seed(0, width * height * spp)
+        self._sensor_state = state
 
     def _settle(self, frozen, *args) -> None:
         """Record, then replay once. The second call used to record the render again (79 s, then 71 s on
@@ -3031,6 +3303,7 @@ class Resident:
 
             fkey = ("batch",) + key + (int(spp), pass_name)
             if fkey not in self.frozen:
+                print(f"[freeze] new recording: {self.name} {fkey}", flush=True)
                 # the sensor and seed are arguments, not closure values: a frozen replay only sees updated
                 # slot poses on objects it receives as inputs (production keeps its batch sensor inside the scene)
                 self.frozen[fkey] = dr.freeze(
@@ -3040,7 +3313,10 @@ class Resident:
                 self.frozen_args[fkey] = (self.scene, sensor, integrator)   # what _absorb replays it with, as the others
                 self._prepare_inputs(sensor, integrator)
                 self._settle(self.frozen[fkey], self.scene, sensor, integrator)
+            n_before = getattr(self.frozen[fkey], "n_recordings", 0)
             img = self.frozen[fkey](self.scene, sensor, integrator, dr.opaque(mi.UInt32, int(seed)))
+            if getattr(self.frozen[fkey], "n_recordings", 0) > n_before:
+                print(f"[freeze] batch replay recorded again: {self.name} {fkey}", flush=True)
             img = np.array(self.intensity_lanes(img) if self.unpolarized and self.rgbn else img)
         w = int(width)
         return [img[:, i * w:(i + 1) * w] for i in range(k)]
@@ -3294,7 +3570,11 @@ class Renderer:
             sid, blend = sid_or_path, Path(self.blend_files[sid_or_path])
         else:
             sid, blend = blend_scenes.parse_spec(sid_or_path)
-        with ACTIVITY.doing(f"converting {sid} in Blender"):
+        # one conversion of a scene at a time: a second request (a client that gave up waiting and asked again) waits for
+        # the first and takes its result, instead of starting over beside it and moving its files away mid-way
+        with self.__dict__.setdefault("_blend_locks_lock", threading.Lock()):
+            lock = self.__dict__.setdefault("_blend_locks", {}).setdefault(sid, threading.Lock())
+        with lock, ACTIVITY.doing(f"converting {sid} in Blender"):
             blend_scenes.ensure(self.blend_pack, sid, blend, moved=getattr(self, "blend_moves", {}))
         self.register_scene(self.blend_pack, sid)  # also when it was converted again: its scene.json is read anew
         return sid
@@ -3609,11 +3889,18 @@ class Renderer:
             self.cache.move_to_end(rkey)
             return self.cache[rkey]
         scan, xml, flash_xml, mode, *with_bodies = rkey
+        held = last_abort()
+        if held and held.get("scan") == scan:
+            left = int(ABORT_HOLD_S - (time.time() - float(held["time"])))
+            raise RuntimeError(f"메모리 부족으로 로드 실패: {scan} 로드 중 메모리가 {100 * held['used']:.0f}% "
+                               f"({held['total_gb']} GB 중)를 넘어 렌더 서버를 내렸습니다. {left // 60}분 {left % 60}초 뒤 다시 "
+                               f"시도할 수 있습니다 (더 작은 씬이나 다른 씬은 바로 됩니다)")
+        LOADING["scan"] = scan
         if self.cycles is not None and self.cycles_gpu == "exclusive":
             self.free_cycles()
         while len(self.cache) >= self.max_resident:
-            self.cache.popitem(last=False)
-            gc.collect()
+            _, old = self.cache.popitem(last=False)
+            self._evict(old)
             # Dr.Jit keeps freed GPU buffers in its allocation cache; hand them back before the next scene
             # loads, or the old scene's memory and the new one's add up (28 of 32.6 GB on Device 1 while a
             # variant switch loaded, with another process holding 8.8 GB) and freeze recordings fail
@@ -3647,7 +3934,53 @@ class Renderer:
                 objects=self.object_shapes(scan) if with_bodies and OBJECT_INSTANCES else None)   # pushed: instances
         loaded.scene_dir, loaded.scene_xml = base, xml   # the Solid preview's object filters read the scene's parts
         self.cache[rkey] = loaded
+        # the scenes let go before this load: freed by now? (the GPU loop's last job keeps one until the next is done)
+        gc.collect()
+        for name, gone in self.__dict__.pop("_evicted", []):
+            print(f"[evict] {name} after the next load: {'freed' if gone() is None else 'STILL REFERENCED'} "
+                  f"(server {host_rss_gb():.1f} GB)", flush=True)
+        self.dr.flush_malloc_cache()
+        trim_host_memory()
         return loaded
+
+    def _evict(self, old: "Resident") -> None:
+        """Let a scene taken out of the cache go, really. Its frozen renders close over it (the recordings' lambdas
+        call its render_passes) through Dr.Jit's C++ objects, a cycle the collector does not see, and the server's last
+        Solid frame holds its raster scene: an evicted outdoor scene (47 M triangles) stayed in memory while the next
+        one loaded, 19 GB on a 23 GB machine, swapping until nothing answered. Its recordings, sensors and raster
+        scene are dropped here; the log says whether it was freed."""
+        import weakref
+
+        before = host_rss_gb()
+        if getattr(self, "last_solid", None) is not None and self.last_solid is getattr(old, "_raster", None):
+            self.last_solid = None
+        for name in ("frozen", "frozen_args", "dual_sensors", "batch_sensors", "dual_pose", "_lidar_frozen"):
+            with contextlib.suppress(Exception):
+                getattr(old, name).clear()
+        for name in ("_touch", "_raster"):
+            if hasattr(old, name):
+                setattr(old, name, None)
+        # any other frozen function it keeps (their lambdas close over it): dropped too
+        for name, value in list(vars(old).items()):
+            if type(value).__name__ == "FrozenFunction":
+                setattr(old, name, None)
+            elif isinstance(value, dict) and any(type(v).__name__ == "FrozenFunction" for v in list(value.values())[:8]):
+                value.clear()
+        with contextlib.suppress(Exception):
+            EMITTER_PLACES.pop(id(old.scene), None)
+            EMITTER_POWER.pop(id(old.scene), None)
+        gone = weakref.ref(old)
+        name = getattr(old, "name", "?")
+        self.__dict__.setdefault("_evicted", []).append((name, gone))
+        del old
+        gc.collect()
+        self.dr.flush_malloc_cache()
+        trim_host_memory()
+        print(f"[evict] {name}: {'freed' if gone() is None else 'STILL REFERENCED (memory kept)'}, "
+              f"host memory {before:.1f} -> {host_rss_gb():.1f} GB", flush=True)
+        if gone() is not None:   # who holds it: the chains of references up to it, to be let go too
+            for line in _holders(gone()):
+                print(f"[evict]   {line}", flush=True)
 
     def _load_resident(self, *args, **kwargs) -> Resident:
         """Resident(...), but a load that runs the GPU out of memory while the Blender process holds some gives that back
@@ -3810,7 +4143,8 @@ class Renderer:
         if renderer not in ("path", "raster", "solid", "cycles", "depth", "lidar"):
             raise ValueError("renderer must be 'path', 'raster', 'cycles' or 'depth'")
         # the Solid preview's filter (solid_filters.NAMES): one property in colour, the rest grey
-        solid_filter = solid_filters.check(view.get("solid_filter")) if renderer == "solid" else None
+        # ``solid_overlay``: the filter alone (flat colours, alpha: what it marks), to lay over a path or raster picture
+        solid_filter = solid_filters.check(view.get("solid_filter"), bool(view.get("solid_overlay"))) if renderer == "solid" else None
         if renderer in ("raster", "solid"):   # drawn from the RGBN polar variant whatever the mode: its Stokes images, not "radiance"
             mode = "polar"         # (an "rgb" raster request came back empty: the rgb reply keeps "radiance" alone)
         if renderer == "cycles" and self.blend_of(scan) is None:
@@ -3852,9 +4186,14 @@ class Renderer:
         moved = tuple(moved)
         if moved and renderer not in ("path", "depth", "lidar", "raster", "solid"):
             raise ValueError("moved objects are drawn by the path tracer and the raster previews (not by Cycles)")
+        # light_scale: {light id: factor}: single lights dimmed, brightened or off (0), as a click on a lamp sets them
+        light_scale = tuple(sorted((str(k), float(v)) for k, v in dict(view.get("light_scale") or {}).items()
+                                   if float(v) != 1.0))
+        if not all(0.0 <= v <= 100.0 for _, v in light_scale):
+            raise ValueError("light_scale factors must be 0..100")
         look = (lights, env_map, env_scale, env_rot % 360.0, bands, flash_band, tuple(sorted(nir.items())), lighting,
                 mirrors, lamps, flash_scale, flash_pdf, flash_offset, max_depth, caustics, split, nir_range, rr_depth,
-                renderer, raster_aa, placed, moved, solid_filter)
+                renderer, raster_aa, placed, moved, solid_filter, light_scale)
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None):
@@ -3866,7 +4205,7 @@ class Renderer:
                                                                         flash_scale, flash_pdf, flash_offset, max_depth,
                                                                         caustics, split, nir_range, rr_depth,
                                                                         renderer, raster_aa, placed, moved,
-                                                                        solid_filter) = key
+                                                                        solid_filter, light_scale) = key
         if renderer == "cycles":  # a Blender process, not a Mitsuba scene: nothing of the path tracer is loaded for it
             return self._cycles_start(key, cams, started - submitted)
         if self.mi.variant() != self.variant_of[mode]:
@@ -3877,6 +4216,9 @@ class Renderer:
             parked = False
             if placed:  # a scene with these bodies in it is another resident scene (their meshes load with it)
                 rkey = rkey + (tuple((b, name, mkey) for b, name, mkey, _ in placed),)
+                if rkey not in self.cache:
+                    print(f"[bodies] a scene with {len(placed)} bodies: {[(b, name, str(mkey)[:10]) for b, name, mkey, _ in placed]}",
+                          flush=True)
             else:
                 # no bodies asked for (a robot taken away, the raster preview): the scene already loaded with bodies
                 # serves, its bodies parked below the scene, instead of loading the place again without them
@@ -3910,11 +4252,13 @@ class Renderer:
                 # serves all three), else the dual sensor
                 looks = {2: Look(hidden, lights, env, env_scale, env_rot, band=2, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
-                               split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized)}
+                               split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
+                               light_scale=light_scale)}
             else:  # one band per render
                 looks = {b: Look(hidden, lights, env, env_scale, env_rot, band=b, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
-                               split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized)
+                               split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
+                               light_scale=light_scale)
                          for b in {"rgb": (0,), "nir": (1,), "both": (0, 1)}[bands]}
             if renderer in ("raster", "solid"):  # the rasterized preview (raster.py): drawn here, one image a view
                 return self._raster_start(key, resident, cams, next(iter(looks.values())), follow, started - submitted,
@@ -4278,7 +4622,16 @@ def make_handler(renderer: Renderer, token: str | None = None):
                         # freeze recordings made so far by the resident scenes (one per new spp, size and pass);
                         # a change that should replay leaves it unchanged
                         "recordings": sum(getattr(f, "n_recordings", 0) for r in list(renderer.cache.values())
-                                          for f in list(r.frozen.values()))})
+                                          for f in list(r.frozen.values())),
+                        # the memory guard's last exit (start_memory_guard), while that scene is refused
+                        "memory_abort": last_abort(), "memory_used": round(machine_memory()[0], 3)})
+                if parts == ["v1", "lights"]:  # ?scan=&x=&y=&z=&r=: the lights near a point of the scene (Resident.lights_near)
+                    q = dict(urllib.parse.parse_qsl(self.path.partition("?")[2]))
+                    res = next((r for k, r in reversed(list(renderer.cache.items())) if k[0] == q.get("scan")), None)
+                    if res is None:
+                        return self._json(404, {"error": "that scene is not loaded"})
+                    pt = [float(q["x"]), float(q["y"]), float(q["z"])]
+                    return self._json(200, {"lights": res.lights_near(pt, float(q.get("r", 1.5)))})
                 if parts == ["v1", "pick"]:  # ?x=&y=: what the last Solid frame shows at that pixel (raster.RasterScene.pick)
                     q = dict(urllib.parse.parse_qsl(self.path.partition("?")[2]))
                     scene = getattr(renderer, "last_solid", None)
@@ -4626,6 +4979,11 @@ def main() -> int:
                         fill_gain=args.fill_gain, default_depth=args.default_depth, lamp_power=args.lamp_power, alpha_power=args.alpha_power,
                         freeze_spp=args.freeze_spp, cycles_gpu=args.cycles_gpu, cycles_device=args.cycles_device, ser=args.ser == "on")
     renderer.blend_pack = blend_pack
+    start_memory_guard()
+    held = last_abort()
+    if held:
+        print(f"[memory] the last run exited at {100 * held['used']:.0f}% memory loading {held.get('scan')}: refused "
+              f"for {ABORT_HOLD_S:.0f} s from then", flush=True)
     libraries = list(args.blend_library) + [p for p in os.environ.get("OPTICALNAV_BLEND_LIBRARY", "").split(os.pathsep) if p]
     renderer.blend_files = blend_scenes.listed(args.blend_dir, args.blend_tsv, libraries)
     renderer.blend_moves = {}

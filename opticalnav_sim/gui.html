@@ -187,7 +187,24 @@ main.dock-bottom #splitter { top: -10px; left: 0; right: 0; height: 10px; cursor
 .sensor-wrap { flex: 1; min-height: 120px; position: relative; background: #000; border-radius: 6px; overflow: hidden; }
 .sensor-wrap img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .sensor-wrap .wait { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 12.5px; padding: 12px; text-align: center; }
-.sensor-wrap .wait[hidden], .sensor-wrap img[hidden] { display: none; }   /* display: grid above would show a hidden note */
+#selinfo .light-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pane-filter { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; }
+.pane-filter select { font-size: 12px; padding: 2px 6px; max-width: 150px; }
+.pane-filter .i { width: 14px; height: 14px; opacity: .7; }
+#cam-exposure h3 .flash { float: right; font-size: 11.5px; padding: 1px 10px; }
+#sensor-cam-settings .sc-camera-only[hidden], #sensor-cam-settings [hidden] { display: none !important; }
+.sensor-wrap canvas.lidar-ov { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.sensor-wrap .ov-bar { position: absolute; right: 8px; top: 6px; display: flex; gap: 6px; align-items: center; font-size: 11.5px;
+  color: var(--muted); background: rgba(10, 13, 16, .6); padding: 2px 8px; border-radius: 6px; }
+.sensor-wrap .ov-bar select { font-size: 11.5px; padding: 1px 4px; }
+.sensor-wrap .ov-bar[hidden], .sensor-wrap canvas.lidar-ov[hidden] { display: none; }
+.sensor-wrap canvas.cloud { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+.sensor-wrap canvas.cloud:active { cursor: grabbing; }
+.sensor-wrap .cloud-bar { position: absolute; left: 8px; right: 8px; bottom: 6px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  font-size: 11.5px; color: var(--muted); pointer-events: none; }
+.sensor-wrap .cloud-bar label, .sensor-wrap .cloud-bar button { pointer-events: auto; }
+.sensor-wrap .cloud-bar button { font-size: 11.5px; padding: 1px 8px; }
+.sensor-wrap .wait[hidden], .sensor-wrap img[hidden], .sensor-wrap canvas[hidden], .sensor-wrap .cloud-bar[hidden] { display: none; }   /* display: grid above would show a hidden note */
 .sensor-wrap:fullscreen { border-radius: 0; }
 #p-robot { display: flex; flex-direction: column; gap: 10px; }
 #p-robot[hidden] { display: none; }
@@ -370,7 +387,7 @@ dialog#help::backdrop { background: rgba(5, 8, 10, .62); }
       </div>
     </section>
     <section class="card">
-      <h2><svg class="i"><use href="#i-render"/></svg>Render<span class="tabs seg card-act" id="engine" role="group" aria-label="렌더러"><button type="button" data-engine="path" aria-pressed="true" title="Mitsuba 경로 추적(편광, 패스를 쌓을수록 깨끗해짐). 아래 설정은 모두 Mitsuba용입니다.">Mitsuba</button><button type="button" data-engine="cycles" aria-pressed="false" title="Cycles: 장면의 .blend를 Blender Cycles로 렌더합니다(RGB만, 편광 없음). 카메라·해상도·spp는 다른 렌더러와 같고, 멈추면 패스를 쌓는 방식도 같습니다. 조명·하늘·플래시 등 Mitsuba 설정은 적용되지 않고 .blend 안의 것을 씁니다. 디노이저는 쓸 수 있습니다. 장면 폴더에 .blend가 있어야 켤 수 있습니다.">Cycles</button><button type="button" data-engine="raster" aria-pressed="false" title="래스터 미리보기: 같은 장면(숨긴 물체, 거울, 조명 등급, 플래시)을 GPU 래스터라이저(nvdiffrast)로 한 장에 그립니다. 노이즈 없이 빠르게 움직이며 보는 용도로, 광원마다 부드러운 그림자의 직접광과 하늘이 보이는 창의 빛에 GGX 반사(거칠기·금속성·노멀맵), 간접광은 광선 추적으로 구운 조명 프로브(조명·하늘을 바꾸면 2초쯤 다시 굽기), 구석은 AO로 어둡게 합니다. 편광은 한 번 반사까지 Mitsuba와 같은 Mueller 행렬(pplastic, conductor, 유리, 편광 플래시)로 계산하고, 거울은 거울면에 비친 카메라로 한 번 더 그려 반사합니다(거울 속 거울은 한 번까지, 화면에 큰 거울 4개). 처음 켤 때 장면을 옮겨 담느라 몇 초 걸립니다.">래스터</button><button type="button" data-engine="solid" aria-pressed="false" title="솔리드 미리보기: Blender의 Solid 뷰처럼 구조만 봅니다. 면마다 재질 색(텍스처 포함)에 카메라를 따라오는 고정 스튜디오 조명(어깨 너머 키 라이트, 반대편 보조광, 위아래 반구광)만 씁니다. 그림자, 간접광(프로브), 거울, 유리는 그리지 않아 래스터보다 빠르고, 래스터의 장면 데이터를 같이 써서 따로 준비하는 시간(프로브 굽기 등)이 없습니다. 로봇과 밀린 물체도 그립니다.">솔리드</button></span></h2>
+      <h2><svg class="i"><use href="#i-render"/></svg>Render<span class="tabs seg card-act" id="engine" role="group" aria-label="렌더러"><button type="button" data-engine="path" aria-pressed="true" title="Mitsuba 경로 추적(편광, 패스를 쌓을수록 깨끗해짐). 아래 설정은 모두 Mitsuba용입니다.">Mitsuba</button><button type="button" data-engine="cycles" aria-pressed="false" title="Cycles: 장면의 .blend를 Blender Cycles로 렌더합니다(RGB만, 편광 없음). 카메라·해상도·spp는 다른 렌더러와 같고, 멈추면 패스를 쌓는 방식도 같습니다. 조명·하늘·플래시 등 Mitsuba 설정은 적용되지 않고 .blend 안의 것을 씁니다. 디노이저는 쓸 수 있습니다. 장면 폴더에 .blend가 있어야 켤 수 있습니다.">Cycles</button><button type="button" data-engine="raster" aria-pressed="false" title="래스터 미리보기: 같은 장면(숨긴 물체, 거울, 조명 등급, 플래시)을 GPU 래스터라이저(nvdiffrast)로 한 장에 그립니다. 노이즈 없이 빠르게 움직이며 보는 용도로, 광원마다 부드러운 그림자의 직접광과 하늘이 보이는 창의 빛에 GGX 반사(거칠기·금속성·노멀맵), 간접광은 광선 추적으로 구운 조명 프로브(조명·하늘을 바꾸면 2초쯤 다시 굽기), 구석은 AO로 어둡게 합니다. 편광은 한 번 반사까지 Mitsuba와 같은 Mueller 행렬(pplastic, conductor, 유리, 편광 플래시)로 계산하고, 거울은 거울면에 비친 카메라로 한 번 더 그려 반사합니다(거울 속 거울은 한 번까지, 화면에 큰 거울 4개). 처음 켤 때 장면을 옮겨 담느라 몇 초 걸립니다.">래스터</button></span></h2>
       <div class="toggles">
         <label class="tg mitsuba-only" for="caustics" title="끄면 조명 패스도 플래시 패스처럼 caustic(거울·유리·광택면을 거쳐 광원에 닿는 빛)을 뺍니다. 그 경로의 흰 점(firefly)이 사라지지만 그 빛도 빠집니다(유리창을 거쳐 들어오는 하늘빛 등). 진단용, 설정마다 처음 한 번 freeze를 기록합니다."><input type="checkbox" class="sw" id="caustics" checked> caustic</label>
         <label class="tg mitsuba-only" for="split" title="플래시를 켰을 때 조명과 플래시를 한 경로로 렌더합니다(path_nocaustics split). 두 경로로 따로 렌더한 것과 같은 그림이고(1024 spp 평균 0.1% 이내) GPU 시간은 약 3분의 1 줄어듭니다(127 → 84 ms). 끄면 두 경로. 설정마다 처음 한 번 freeze를 기록합니다."><input type="checkbox" class="sw" id="split" checked> split</label>
@@ -379,50 +396,31 @@ dialog#help::backdrop { background: rgba(5, 8, 10, .62); }
         <label class="f mitsuba-only" for="polmode" title="Mitsuba 편광 렌더(모든 카메라에 걸리는 전역 설정). 끔: 모든 카메라를 편광 계산 없는 RGB+NIR로(씬 한 벌, 빠름). 켬 · 카메라별: 에디터와 편광 카메라만 편광, 나머지 로봇 카메라는 비편광(씬 두 벌: GPU 메모리와 freeze 기록이 늘어남). 켬 · 통일: 모든 카메라를 편광으로(씬 한 벌)."><span>편광</span><select id="polmode"><option value="off">끔</option><option value="split">켬 · 카메라별</option><option value="unified">켬 · 편광으로 통일</option></select></label>
         <label class="f mitsuba-only" for="maxdepth" title="빛 경로 길이 상한(Mitsuba max_depth). 1: 직접 보이는 광원만, 2: 직접광, 3: 간접광 한 번 더, …. 노이즈와 흰 점(firefly)이 몇 번째 반사에서 오는지 가르는 진단용입니다. 깊이마다 처음 한 번 freeze를 기록합니다."><span>경로 깊이</span><select id="maxdepth" class="as-slider"><option value="0">씬 기본</option><option>1</option><option>2</option><option>3</option><option>4</option><option>6</option><option>8</option><option>12</option></select></label>
         <label class="f mitsuba-only" for="rrdepth" title="이 깊이부터 Russian roulette로 경로를 확률적으로 끊습니다(Mitsuba rr_depth). 어두운 경로가 일찍 끝나 빨라지고, 살아남은 경로에 가중치를 줘서 평균은 그대로지만 노이즈는 조금 늘어납니다. 깊이마다 처음 한 번 freeze를 기록합니다."><span>RR 시작 깊이</span><select id="rrdepth" class="as-slider"><option value="0">Mitsuba 기본 (5)</option><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
-        <label class="f solid-only" for="solidfilter" title="솔리드 미리보기에서 한 가지 성질만 색으로 강조하고 나머지는 회색으로 봅니다. 움직이는 물체(physics.json의 판별), BSDF 종류(diffuse·코팅·금속·섞임·거울·유리·발광), 거칠기(GGX alpha), 금속도, 앞면/뒷면(단면 재질의 뒷면은 경로 추적에서 검게 나옴), 광원, 오브젝트 ID, 재질 ID. 픽셀 값 탭에서 마우스를 올린 곳의 물체·재질 정보를 볼 수 있습니다. 물체 필터는 처음 쓸 때 장면의 물체를 찾느라 몇 초 걸립니다."><span>필터</span><select id="solidfilter" class="as-slider"><option value="">없음</option></select></label>
         <label class="f raster-only" for="rasteraa" title="래스터 미리보기의 안티에일리어싱. 끔: 픽셀당 한 샘플. 가장자리: 물체 윤곽선을 덮은 비율만큼 섞습니다(nvdiffrast antialias, 거의 공짜). 2×2: 픽셀당 네 샘플을 평균합니다(텍스처 반짝임, 하이라이트, 그림자 경계까지 부드러워지지만 셰이딩이 4배)."><span>안티에일리어싱</span><select id="rasteraa" class="as-slider"><option value="off">끔</option><option value="edge">가장자리</option><option value="ssaa2">2×2</option></select></label>
       </div>
     </section>
     <section class="card">
-      <h2><svg class="i"><use href="#i-bulb"/></svg>Lighting</h2>
+      <h2><svg class="i"><use href="#i-eye"/></svg>View filter</h2>
       <div class="toggles">
-        <label class="tg" for="lamps" title="Infinigen이 빛을 넣지 않은 램프(책상·스탠드 램프)의 갓도 빛나게 합니다. 세기는 이 씬의 다른 램프와 같고, 대역별 세기는 백열등을 따릅니다. 데이터셋은 이 램프들을 꺼진 채로 렌더했습니다."><input type="checkbox" class="sw" id="lamps"> 꺼진 램프</label>
+        <label class="tg" for="showsel" title="에디터 뷰에서 클릭한 물체(또는 로봇)의 윤곽선을 화면 위에 그립니다. 끄면 윤곽만 숨기고 선택 탭의 정보는 그대로 둡니다."><input type="checkbox" class="sw" id="showsel" checked> 선택 윤곽</label>
       </div>
       <div class="fields">
-        <label class="f" for="lighting" title="조명(I로 순환). 실내 조명은 Infinigen 원래 램프·천장등, 전역 조명은 로드 때 방마다 더한 소프트박스. 빠지는 조명은 어두워지거나(램프) 씬에서 빠집니다(freeze 재기록 없음)."><span>조명 방식</span><select id="lighting"><option value="none">없음</option><option value="fixtures">실내 조명</option><option value="all">실내+전역</option></select></label>
+        <label class="f" for="solidfilter" title="장면의 한 가지 성질을 색으로 표시합니다: 움직이는 물체(physics.json의 판별), BSDF 종류(diffuse·코팅·금속·섞임·거울·유리·발광), 거칠기(GGX alpha), 금속도, 앞면/뒷면(단면 재질의 뒷면은 경로 추적에서 검게 나옴), 광원, 오브젝트 ID, 재질 ID. 솔리드 렌더러에서는 그림 자체가 필터 색으로 바뀌고(나머지는 회색), Mitsuba·Cycles·래스터에서는 렌더 위에 필터 색을 겹쳐 그립니다(표시된 것만, 경계선은 진하게). 렌더러와 상관없이 유지됩니다. 물체 필터는 처음 쓸 때 장면의 물체를 찾느라 몇 초 걸립니다."><span>필터</span><select id="solidfilter" class="as-slider"><option value="">없음</option></select></label>
+        <label class="f not-solid" for="filtop" title="Mitsuba·Cycles·래스터 위에 겹치는 필터 색의 진하기(경계선은 항상 진하게). 솔리드 렌더러에서는 쓰지 않습니다."><span>겹침 농도</span><input type="range" id="filtop" min="0" max="100" step="5" value="45"><span class="v" id="filtop-v">45%</span></label>
       </div>
     </section>
     <section class="card">
-      <h2><svg class="i"><use href="#i-cube"/></svg>Mirrors</h2>
+      <h2><svg class="i"><use href="#i-bulb"/></svg>Lighting · Mirrors</h2>
       <div class="toggles">
-        <button type="button" id="mirrors" class="toggle" hidden aria-pressed="false"
+        <label class="tg" for="lamps" title="Infinigen이 빛을 넣지 않은 램프(책상·스탠드 램프)의 갓도 빛나게 합니다. 세기는 이 씬의 다른 램프와 같고, 대역별 세기는 백열등을 따릅니다. 데이터셋은 이 램프들을 꺼진 채로 렌더했습니다."><input type="checkbox" class="sw" id="lamps"> 꺼진 램프</label>
+<button type="button" id="mirrors" class="toggle" hidden aria-pressed="false"
           title="거울과 유리 켜기/끄기 (M): perturbed와 base 전환. 같은 씬을 그대로 쓰므로 씬을 다시 올리지 않습니다."><span class="sw" aria-hidden="true"></span><span class="tl">거울</span><span class="ts">꺼짐</span><kbd>M</kbd></button>
       </div>
       <div class="fields">
-        <label class="f" for="mirrorsrc" title="거울·유리벽: 변형(perturbed)의 데이터셋 배치, 또는 robomituba 배치 로직으로 미리 만든 후보 풀에서 밀도만큼(로드·freeze 재기록 없음)"><span>거울 배치</span><select id="mirrorsrc"><option value="dataset">데이터셋</option><option value="pool">랜덤 풀</option></select></label>
+        <label class="f" for="lighting" title="조명(I로 순환). 실내 조명은 Infinigen 원래 램프·천장등, 전역 조명은 로드 때 방마다 더한 소프트박스. 빠지는 조명은 어두워지거나(램프) 씬에서 빠집니다(freeze 재기록 없음)."><span>조명 방식</span><select id="lighting"><option value="none">없음</option><option value="fixtures">실내 조명</option><option value="all">실내+전역</option></select></label>
+<label class="f" for="mirrorsrc" title="거울·유리벽: 변형(perturbed)의 데이터셋 배치, 또는 robomituba 배치 로직으로 미리 만든 후보 풀에서 밀도만큼(로드·freeze 재기록 없음)"><span>거울 배치</span><select id="mirrorsrc"><option value="dataset">데이터셋</option><option value="pool">랜덤 풀</option></select></label>
         <label class="f" for="mdensity" title="robomituba 단위 밀도(1 = 기본)"><span>밀도</span><input type="range" id="mdensity" min="0" max="4" step="0.25" value="1"><span class="v" id="mdensity-v">1</span></label>
         <label class="f" for="mglass" title="유리벽 수(우회로가 남는 것만)"><span>유리벽</span><select id="mglass" class="as-slider"><option>0</option><option>1</option><option>2</option><option>3</option><option>4</option><option>6</option><option>8</option></select></label>
-      </div>
-    </section>
-    <section class="card">
-      <h2><svg class="i"><use href="#i-eye"/></svg>View · Exposure<button type="button" id="refit" class="flash card-act" title="지금 화면의 밝은 부분에 맞춰 이 카메라의 노출 기준점을 한 번 다시 잡고, 노출 조절을 0으로 돌립니다">지금 맞춤</button></h2>
-      <div class="fields">
-        <label class="f" for="ev-cam" title="노출을 맞출 카메라: 에디터 카메라, 또는 로봇의 카메라 각각 (카메라마다 따로 저장됩니다)"><span>카메라</span><select id="ev-cam"><option value="editor">에디터 카메라</option></select></label>
-        <label class="tg" for="ev-auto" title="켜면 노출이 화면을 따라 바뀝니다(밝은 곳·어두운 곳으로 돌면 몇 프레임에 걸쳐 따라감). 끄면 지금 노출에 고정되고 아래 값으로 직접 정합니다"><input type="checkbox" class="sw" id="ev-auto"> 자동 노출</label>
-      </div>
-      <div class="fields" id="ev-robot" hidden>
-        <label class="f" for="ev-comp" title="자동 노출의 목표 밝기를 옮깁니다 (+1 EV = 두 배 밝게)"><span>노출 보정</span><input type="range" id="ev-comp" min="-4" max="4" step="0.25" value="0"><span class="v" id="ev-comp-v">0 EV</span></label>
-        <label class="f" for="ev-time" title="노출 시간 (자동 노출을 끄면 직접 정합니다). 자동일 때는 지금 값"><span>노출 시간</span><input type="range" id="ev-time" min="-4.7" max="-1.52" step="0.02" value="-2.3"><span class="v" id="ev-time-v">5 ms</span></label>
-        <label class="f" for="ev-gain" title="아날로그 게인 (자동 노출을 끄면 직접 정합니다). 자동일 때는 지금 값"><span>게인</span><input type="range" id="ev-gain" min="0" max="24" step="0.5" value="0"><span class="v" id="ev-gain-v">0 dB</span></label>
-      </div>
-      <div class="fields" id="ev-editor">
-        <label class="f" for="bands" title="근적외선 대역을 같이 렌더합니다(같은 경로에서 의사 NIR 재질로). freeze 기록은 같이 씁니다."><span>대역</span><select id="bands"><option value="rgb">RGB</option><option value="both">RGB+NIR</option><option value="nir">NIR</option></select></label>
-        <label class="f" for="scale" title="DoLP·S1·S2 색 범위"><span>범위</span><input type="range" id="scale" min="0.05" max="1" step="0.05" value="0.2"><span class="v" id="scale-v">0.20</span></label>
-        <label class="f" for="ev-rgb" title="RGB 화면의 노출 기준점을 옮깁니다 (1 = 두 배 밝게). 렌더는 다시 하지 않습니다"><span>RGB 노출</span><input type="range" id="ev-rgb" min="-4" max="4" step="0.25" value="0"><span class="v" id="ev-rgb-v">0 EV</span></label>
-        <label class="f" for="ev-nir" title="NIR 화면의 노출 기준점을 옮깁니다 (1 = 두 배 밝게). 렌더는 다시 하지 않습니다"><span>NIR 노출</span><input type="range" id="ev-nir" min="-4" max="4" step="0.25" value="0"><span class="v" id="ev-nir-v">0 EV</span></label>
-      </div>
-      <div class="fields one">
-        <label class="f" for="nirlow" title="의사 NIR 반사율의 범위. robomituba 식(기본색 c의 dot(max(c, 1−c), 휘도 가중치))은 0.5(중간 회색)~1(검정·흰색)이라 모든 표면이 근적외선을 절반 이상 반사합니다. 그 범위를 [아래, 위]로 옮깁니다. 0.50–1.00이 데이터셋 그대로입니다. 렌더를 다시 기록하지 않습니다."><span>NIR 반사율</span><input type="range" id="nirlow" min="0" max="1" step="0.05" value="0.5" aria-label="NIR 반사율 아래"><input type="range" id="nirhigh" min="0" max="1" step="0.05" value="1" aria-label="NIR 반사율 위"><span class="v" id="nirrange-v">0.50–1.00</span></label>
       </div>
     </section>
   </div>
@@ -431,6 +429,8 @@ dialog#help::backdrop { background: rgba(5, 8, 10, .62); }
   <section class="card pane" id="pane-a">
     <div class="pane-head card-head">
       <span class="pdot" id="dot-a"></span><h2 id="title-a">RGB 영상</h2>
+      <span class="tabs seg" id="editor-view" role="group" aria-label="에디터 카메라 보기" title="에디터 카메라의 보기. 렌더: 위 Render 카드의 엔진(Mitsuba·Cycles·래스터)으로 그립니다. 솔리드: Blender의 Solid 뷰처럼 장면 파일의 형태와 재질 색만, 이 뷰어가 따로 그립니다(렌더 서버를 거치지 않아 Mitsuba가 기록·렌더 중이어도 막히지 않고, 로봇도 그립니다). 보기 필터는 둘 다에 겹쳐 그립니다."><button type="button" data-view="render" aria-pressed="true">렌더</button><button type="button" data-view="solid" aria-pressed="false">솔리드</button></span>
+      <label class="pane-filter" title="보기 필터: 장면의 한 가지 성질(움직이는 물체, BSDF 종류, 거칠기, 금속도, 앞/뒷면, 광원, 오브젝트·재질 ID)을 색으로 겹쳐 그립니다. 렌더 뷰에서는 렌더 위에, 솔리드 뷰에서는 그림 자체에. 위 View filter 카드의 필터와 같습니다."><svg class="i" aria-hidden="true"><use href="#i-eye"/></svg><select id="pane-filter" aria-label="보기 필터"><option value="">필터 없음</option></select></label>
       <button type="button" class="icon-btn" id="editor-render-btn" data-act="render" data-pane="a" aria-pressed="true" title="에디터 뷰 렌더 켜기/끄기: 끄면 이 창은 렌더하지 않고 마지막 화면이 남습니다 (GPU는 센서 뷰어에)"><svg class="i"><use href="#i-eye"/></svg></button>
       <button type="button" class="icon-btn" data-act="shot" data-pane="a" title="이 화면 저장 (JPEG)"><svg class="i"><use href="#i-shot"/></svg></button>
       <button type="button" class="icon-btn" data-act="grid" data-pane="a" aria-pressed="false" title="3분할 격자"><svg class="i"><use href="#i-grid"/></svg></button>
@@ -439,6 +439,7 @@ dialog#help::backdrop { background: rgba(5, 8, 10, .62); }
     <div class="tabsets"><div class="tabs" role="group" aria-label="왼쪽 화면 대역" data-pane="a" data-kind="band"></div><div class="tabs" role="group" aria-label="왼쪽 화면 보기" data-pane="a" data-kind="view"></div><div class="tabs" role="group" aria-label="왼쪽 화면 채널 무관 (AOV)" data-pane="a" data-kind="aov"></div></div>
     <div class="frame-wrap"><div class="frame" id="frame-a">
       <img id="img-a" alt="현재 시점">
+      <img class="overlay" id="filtmask-a" alt="" hidden>
       <img class="overlay" id="selmask-a" alt="" hidden>
       <svg class="overlay" id="place-a" preserveAspectRatio="xMidYMid meet" hidden></svg>
       <div class="place-hint" id="place-hint" hidden></div>
@@ -473,21 +474,45 @@ dialog#help::backdrop { background: rgba(5, 8, 10, .62); }
           <dl id="cam-info"></dl>
         </div>
         <div id="sensor-cam-settings" hidden>
-          <h3 class="sub">이 카메라의 렌더</h3>
-          <div class="toggles">
+          <h3 class="sub" id="sc-title">이 카메라의 렌더</h3>
+          <div class="fields one" id="sc-lidar" hidden>
+            <label class="f" for="sc-lidarmode" title="LiDAR의 동작 모드(Ouster lidar_mode): 한 바퀴의 열 수 × 회전 속도. 열이 많을수록 수평 해상도가 높고(2048: 0.18°), 회전이 빠를수록 스캔이 자주 나옵니다. 2048열은 10 Hz만 됩니다. 열 수에 따라 최대 거리도 달라집니다(512열이 가장 멀리). 빔 수(세로 해상도)는 모델이 정합니다. LiDAR는 빛 없이 한 번에 정확히 재므로 spp·누적·디노이저가 없습니다."><span>모드</span><select id="sc-lidarmode"></select></label>
+          </div>
+          <div class="toggles sc-camera-only">
             <label class="tg" for="sc-auto" title="멈춰 있으면 목표 spp까지 패스를 쌓고(흰 점은 눌러 두고) 디노이저를 겁니다. 끄면 멈춰 있어도 움직일 때처럼 한 패스"><input type="checkbox" class="sw" id="sc-auto" checked> 멈추면 누적</label>
-            <label class="tg" for="sc-denoise" title="이 카메라의 영상에 OptiX 디노이저를 겁니다(한 장이 64 spp 이상일 때만: 그 아래에서는 얼룩이 생겨 걸지 않습니다)"><input type="checkbox" class="sw" id="sc-denoise" checked> 디노이저</label>
+            <label class="tg" for="sc-denoise" title="이 카메라의 렌더에 OptiX 디노이저를 겁니다(16 spp부터: 움직이는 동안의 한 패스도). 렌더의 몬테카를로 노이즈만 지우고, 센서 노이즈는 그 뒤에 센서 모델이 더합니다"><input type="checkbox" class="sw" id="sc-denoise" checked> 디노이저</label>
             <label class="tg" for="sc-isp" title="켜면 렌더가 이 카메라의 센서 모델(자동 노출, 노이즈, 모자이크, 비트 깊이)과 ISP(디모자이크, 화이트 밸런스, 톤)를 거쳐 카메라가 내놓을 영상이 됩니다. 끄면 렌즈 왜곡만 입힌 렌더를 톤만 맞춰 보여 줍니다(빠름)"><input type="checkbox" class="sw" id="sc-isp" checked> 센서·ISP</label>
           </div>
-          <div class="fields one">
+          <div class="fields one sc-camera-only">
             <label class="f" for="sc-pass" title="움직이는 동안 한 프레임의 샘플 수(한 패스. 64 spp 이상이면 디노이저)"><span>패스 spp</span><select id="sc-pass" class="as-slider"></select></label>
             <label class="f" for="sc-target" title="멈춰 있을 때 이 샘플 수까지 패스를 쌓습니다"><span>목표 spp</span><select id="sc-target" class="as-slider"></select></label>
             <label class="f" for="sc-scale" title="센서 해상도에 대한 렌더 해상도의 비율. 화면에는 센서 해상도로 늘려 보여 줍니다. 해상도마다 처음 한 번 freeze를 기록합니다"><span>해상도</span><select id="sc-scale" class="as-slider"><option value="0.25">25%</option><option value="0.5">50%</option><option value="0.75">75%</option><option value="1">100%</option></select></label>
           </div>
           <p class="hint" id="sc-note"></p>
         </div>
+        <div id="cam-exposure">
+          <h3 class="sub">이 카메라의 노출 <button type="button" id="refit" class="flash" title="지금 화면의 밝은 부분에 맞춰 이 카메라의 노출 기준점을 한 번 다시 잡고, 노출 조절을 0으로 돌립니다">지금 맞춤</button></h3>
+          <div class="toggles"><label class="tg" for="ev-auto" title="켜면 노출이 화면을 따라 바뀝니다(밝은 곳·어두운 곳으로 돌면 몇 프레임에 걸쳐 따라감). 끄면 지금 노출에 고정되고 아래 값으로 직접 정합니다"><input type="checkbox" class="sw" id="ev-auto"> 자동 노출</label></div>
+          <div class="fields one" id="ev-robot" hidden>
+        <label class="f" for="ev-comp" title="자동 노출의 목표 밝기를 옮깁니다 (+1 EV = 두 배 밝게)"><span>노출 보정</span><input type="range" id="ev-comp" min="-4" max="4" step="0.25" value="0"><span class="v" id="ev-comp-v">0 EV</span></label>
+        <label class="f" for="ev-time" title="노출 시간 (자동 노출을 끄면 직접 정합니다). 자동일 때는 지금 값"><span>노출 시간</span><input type="range" id="ev-time" min="-4.7" max="-1.52" step="0.02" value="-2.3"><span class="v" id="ev-time-v">5 ms</span></label>
+        <label class="f" for="ev-gain" title="아날로그 게인 (자동 노출을 끄면 직접 정합니다). 자동일 때는 지금 값"><span>게인</span><input type="range" id="ev-gain" min="0" max="24" step="0.5" value="0"><span class="v" id="ev-gain-v">0 dB</span></label>
+      </div>
+          <div class="fields one" id="ev-editor">
+        <label class="f" for="bands" title="근적외선 대역을 같이 렌더합니다(같은 경로에서 의사 NIR 재질로). freeze 기록은 같이 씁니다."><span>대역</span><select id="bands"><option value="rgb">RGB</option><option value="both">RGB+NIR</option><option value="nir">NIR</option></select></label>
+        <label class="f" for="scale" title="DoLP·S1·S2 색 범위"><span>범위</span><input type="range" id="scale" min="0.05" max="1" step="0.05" value="0.2"><span class="v" id="scale-v">0.20</span></label>
+        <label class="f" for="ev-rgb" title="RGB 화면의 노출 기준점을 옮깁니다 (1 = 두 배 밝게). 렌더는 다시 하지 않습니다"><span>RGB 노출</span><input type="range" id="ev-rgb" min="-4" max="4" step="0.25" value="0"><span class="v" id="ev-rgb-v">0 EV</span></label>
+        <label class="f" for="ev-nir" title="NIR 화면의 노출 기준점을 옮깁니다 (1 = 두 배 밝게). 렌더는 다시 하지 않습니다"><span>NIR 노출</span><input type="range" id="ev-nir" min="-4" max="4" step="0.25" value="0"><span class="v" id="ev-nir-v">0 EV</span></label>
+      </div>
+          <div class="fields one" id="ev-nirrange">
+        <label class="f" for="nirlow" title="의사 NIR 반사율의 범위. robomituba 식(기본색 c의 dot(max(c, 1−c), 휘도 가중치))은 0.5(중간 회색)~1(검정·흰색)이라 모든 표면이 근적외선을 절반 이상 반사합니다. 그 범위를 [아래, 위]로 옮깁니다. 0.50–1.00이 데이터셋 그대로입니다. 렌더를 다시 기록하지 않습니다."><span>NIR 반사율</span><input type="range" id="nirlow" min="0" max="1" step="0.05" value="0.5" aria-label="NIR 반사율 아래"><input type="range" id="nirhigh" min="0" max="1" step="0.05" value="1" aria-label="NIR 반사율 위"><span class="v" id="nirrange-v">0.50–1.00</span></label>
+      </div>
+        </div>
         <div id="editor-cam-settings">
         <h3 class="sub">이 카메라의 렌더</h3>
+        <div class="fields one">
+          <label class="f" for="editor-view-sel" title="에디터 카메라의 보기: 렌더(엔진) 또는 솔리드(이 뷰어가 따로 그림, 렌더 서버에 막히지 않음). 에디터 창 머리의 렌더/솔리드 버튼과 같습니다."><span>보기</span><select id="editor-view-sel"><option value="render">렌더 (엔진)</option><option value="solid">솔리드</option></select></label>
+        </div>
         <div class="toggles">
           <label class="tg" for="editor-render" hidden title="에디터 뷰의 렌더 켜기/끄기. 끄면 에디터 카메라는 더 렌더하지 않고 마지막 화면이 남습니다(카메라를 움직이면 그 화면을 새 시점 쪽으로 옮겨 보여 주기만 합니다). GPU를 로봇 센서 뷰어에만 쓰고 싶을 때 끕니다. 에디터 창 머리의 눈 버튼과 같습니다."><input type="checkbox" class="sw" id="editor-render" checked> 에디터 뷰 렌더</label>
           <label class="tg mitsuba-only" for="auto" title="멈춰 있으면 목표 spp까지 패스를 쌓습니다 (Space)"><input type="checkbox" class="sw" id="auto" checked> 멈추면 누적</label>
@@ -1035,6 +1060,28 @@ function progressText(p) {
   const call = p.calls > 1 ? `기록 ${Math.max(1, p.call)}/${p.calls} · ` : "다시 기록 · ";
   return `${call}${stage}${pct}${left}`;
 }
+// what a sensor's viewer waits for before its first frame: the render server's work now (a scene loading, a freeze
+// recording: its stage, percent and time left), the robot's own note, how long this sensor has waited
+function sensorWaitHtml(sn) {
+  const rs = (S && S.renderer) || {}, act = rs.activity || {};
+  const since = (sensorWaitHtml.since ||= {});
+  since[sn.name] ||= Date.now();
+  const lines = [`<b>${esc(sn.label || sn.name)}</b> 첫 프레임을 기다리는 중 · ${Math.round((Date.now() - since[sn.name]) / 1000)} s`];
+  if (!rs.reachable) lines.push("렌더 서버가 응답하지 않습니다 (다시 띄우는 중일 수 있습니다)");
+  else {
+    const now = rendererText(act);
+    lines.push(now ? esc(now) : "렌더 서버: 대기 중 (이 센서 요청을 곧 받습니다)");
+    const p = act.progress || {};
+    if (p.overall != null || p.percent != null) {
+      const pct = Math.max(0, Math.min(100, p.overall ?? p.percent));
+      lines.push(`<span style="display:inline-block;width:220px;height:6px;border-radius:3px;background:var(--line,#333);overflow:hidden;vertical-align:middle"><span style="display:block;height:100%;width:${pct}%;background:var(--accent,#3fc9d4)"></span></span> ${pct}%`);
+    }
+  }
+  if (R && R.message) lines.push(esc(R.message));
+  if (R && R.error) lines.push(`<span style="color:var(--bad,#f66)">${esc(R.error)}</span>`);
+  lines.push(`<small>센서 크기마다 처음 한 번 freeze를 기록합니다 (보통 20–30초, 씬을 처음 열 때는 로드·병합이 먼저)</small>`);
+  return lines.join("<br>");
+}
 function rendererText(r) {
   if (!r) return "";
   if (r.error) return "렌더 서버에 연결할 수 없습니다 (다시 띄우는 중일 수 있습니다)";
@@ -1109,6 +1156,10 @@ function apply(st) {
   if (!st || (S && st.version < S.version && st.started === S.started)) return;  // an older answer than we have
   S = st;
   if (SEL && S.frame_id !== SEL.frame) refreshSelection();
+  refreshFilter();
+  $("selmask-a").style.display = S.show_selection === false ? "none" : "";
+  if (document.activeElement !== $("showsel")) $("showsel").checked = S.show_selection !== false;
+  if (document.activeElement !== $("filtop")) { $("filtop").value = Math.round(100 * (S.filter_opacity ?? 0.45)); $("filtop-v").textContent = `${$("filtop").value}%`; }
   if (expCam() === "editor" && document.activeElement !== $("ev-auto")) $("ev-auto").checked = !!S.auto_exposure;
   if (!S.started) { if (!pending && ws && ws.readyState === WebSocket.OPEN) send("/api/start", { scene: startScene() }, "첫 프레임"); return; }  // GUI server restarted
   showOpening();
@@ -1125,8 +1176,9 @@ function apply(st) {
     loadPhysics();
   }
   if (S.has_frame) {
-    $("badge").textContent = S.preview ? `솔리드 미리보기 · ${({path: "Mitsuba", cycles: "Cycles", raster: "래스터"})[S.render_mode] || S.render_mode} 준비 중${previewWhy()}`
-      : oneImage() ? ENGINE_NAMES[S.render_mode] + (S.render_mode === "solid" && S.solid_filter && SOLID_FILTERS ? ` · ${SOLID_FILTERS[S.solid_filter].label}` : "") : `${S.frame_spp} spp · ${S.passes} 패스${S.done ? " · 완료" : ""}${S.polarization ? "" : " · 비편광"}${S.editor_render === false ? " · 렌더 꺼짐" : ""}`;
+    $("badge").textContent = S.editor_view === "solid" ? "솔리드 뷰" + (S.solid_filter && SOLID_FILTERS ? ` · 필터 ${SOLID_FILTERS[S.solid_filter].label}` : "") : S.preview ? `솔리드 미리보기 · ${({path: "Mitsuba", cycles: "Cycles", raster: "래스터", solid: "솔리드(서버)"})[S.render_mode] || S.render_mode} 준비 중${previewWhy()}`
+      : (oneImage() ? ENGINE_NAMES[S.render_mode] : `${S.frame_spp} spp · ${S.passes} 패스${S.done ? " · 완료" : ""}${S.polarization ? "" : " · 비편광"}${S.editor_render === false ? " · 렌더 꺼짐" : ""}`)
+        + (S.solid_filter && SOLID_FILTERS ? ` · 필터 ${SOLID_FILTERS[S.solid_filter].label}` : "");
     $("progress").style.width = S.preview ? "0%" : oneImage() ? "100%" : `${Math.min(100, 100 * S.frame_spp / S.target_spp)}%`;
   }
   renderStatus(); renderLegends(); renderMonitor(); renderFlash(); renderSky(); renderBands(); renderMirrors(); renderSysinfo();
@@ -1173,8 +1225,11 @@ function renderSky() {
   const raster = oneImage();  // the raster preview or its Solid view (S.renderer: the render server's state)
   if (document.activeElement !== $("rasteraa")) $("rasteraa").value = S.raster_aa || "edge";
   document.body.classList.toggle("raster", raster);
-  document.body.classList.toggle("solid", S.render_mode === "solid");
+  document.body.classList.toggle("solid", S.editor_view === "solid");
+  for (const b of $("editor-view").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.view === (S.editor_view || "render")));
+  if (document.activeElement !== $("editor-view-sel")) $("editor-view-sel").value = S.editor_view || "render";
   if (document.activeElement !== $("solidfilter")) $("solidfilter").value = S.solid_filter || "";
+  if (document.activeElement !== $("pane-filter")) $("pane-filter").value = S.solid_filter || "";
   renderSolidLegend();
   document.body.classList.toggle("cycles", S.render_mode === "cycles");
   const blends = ((S.server_info || {}).cycles || {}).scans || [];  // scenes whose pack carries a .blend
@@ -1436,10 +1491,12 @@ fetch("/api/solid_filters").then((r) => r.json()).then((f) => {
   SOLID_FILTERS = f;
   $("solidfilter").innerHTML = `<option value="">없음</option>` +
     Object.entries(f).map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join("");
-  if (S) { $("solidfilter").value = S.solid_filter || ""; renderSolidLegend(); }
+  $("pane-filter").innerHTML = `<option value="">필터 없음</option>` +
+    Object.entries(f).map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join("");
+  if (S) { $("solidfilter").value = $("pane-filter").value = S.solid_filter || ""; renderSolidLegend(); }
 }).catch(() => {});
 function renderSolidLegend() {
-  const el = $("sflegend"), name = S && S.render_mode === "solid" ? S.solid_filter : null;
+  const el = $("sflegend"), name = S ? S.solid_filter : null;   // over every renderer: the Solid preview draws it, the others lay it over
   const f = name && SOLID_FILTERS && SOLID_FILTERS[name];
   el.hidden = !f;
   if (!f) return;
@@ -1517,6 +1574,24 @@ function clearSelection() {
   SEL = null; $("selmask-a").hidden = true;
   $("selinfo").innerHTML = `<div><dt>선택</dt><dd>에디터 뷰에서 물체를 클릭하세요 (Esc: 해제)</dd></div>`;
 }
+// --- the view filter over the path tracer, Cycles and the raster preview (gui.py filter_png); the Solid preview draws it itself ---
+let FILT = { frame: -1, key: "", loading: false };
+function refreshFilter() {
+  const m = $("filtmask-a");
+  const want = S && S.solid_filter && S.render_mode !== "solid" && S.has_frame;
+  if (!want) { m.hidden = true; FILT.key = ""; return; }
+  const key = `${S.solid_filter}|${S.filter_opacity}`;
+  if (FILT.loading || (FILT.frame === S.frame_id && FILT.key === key)) return;
+  FILT.loading = true;
+  const frame = S.frame_id;
+  fetch(`/api/filter.png?frame=${frame}`, { cache: "no-store" }).then(async (r) => {
+    FILT.frame = frame; FILT.key = key;
+    if (r.status !== 200 || !S.solid_filter || S.render_mode === "solid") { m.hidden = true; return; }
+    const url = URL.createObjectURL(await r.blob());
+    if (m.dataset.url) URL.revokeObjectURL(m.dataset.url);
+    m.dataset.url = url; m.src = url; m.hidden = false;
+  }).catch(() => {}).finally(() => { FILT.loading = false; });
+}
 let selLoading = false;
 function refreshSelection() {
   if (!SEL || selLoading || !S.frame_id) return;
@@ -1554,9 +1629,38 @@ function showSelection(p) {
       ["메시 크기", `${fmt(p.shape_size_m)} m · 삼각형 ${p.shape_triangles.toLocaleString()}`],
     ];
   }
-  $("selinfo").innerHTML = rows.map(([k2, v]) => `<div><dt>${k2}</dt><dd>${v}</dd></div>`).join("") + flagRows(p);
+  $("selinfo").innerHTML = rows.map(([k2, v]) => `<div><dt>${k2}</dt><dd>${v}</dd></div>`).join("") + flagRows(p) + lightRows(p);
   wireFlags(p);
+  wireLights(p);
   if (p.hit && !p.error) { SEL = { frame: -1, pick: p }; refreshSelection(); showTab("select"); }
+}
+// the lights at a clicked place (a lamp's glowing part, its housing, a spot inside it): each switched or dimmed on its own
+// (light_scale: 0 off, 1 as the scene has it, up to 4x), kept per scene for this viewer; the path tracer shows it
+const LIGHT_KINDS = { area: "면광원", point: "점광원", spot: "스포트" };
+function lightRows(p) {
+  if (!p.lights || !p.lights.length) return "";
+  return `<div><dt>조명</dt><dd><small>여기 가까운 조명 ${p.lights.length}개 · Mitsuba 렌더에 반영</small></dd></div>` + p.lights.map((l, i) => {
+    const f = l.factor ?? 1, on = f > 0;
+    return `<div><dt></dt><dd class="light-row"><label class="tg" title="이 조명 켜기/끄기"><input type="checkbox" class="sw" data-light="${i}" data-act="on" ${on ? "checked" : ""}></label>
+      <span title="${esc(l.id)} · ${l.distance_m} m">${esc(l.id.length > 26 ? "…" + l.id.slice(-25) : l.id)} <small>${LIGHT_KINDS[l.kind] || l.kind}</small></span>
+      <input type="range" data-light="${i}" data-act="level" min="0" max="4" step="0.05" value="${on ? f : (l.last || 1)}" ${on ? "" : "disabled"} style="width:90px" title="밝기 (1 = 씬 그대로)">
+      <span class="v" id="lightv-${i}">${on ? Math.round(f * 100) + "%" : "꺼짐"}</span></dd></div>`;
+  }).join("");
+}
+function wireLights(p) {
+  const set = (l, factor) => { l.factor = factor;
+    return configure({ light_scale: { scene: S.scene, id: l.id, factor } }, factor === 0 ? "조명 끔" : "조명 밝기"); };
+  document.querySelectorAll("#selinfo [data-light]").forEach((el) => {
+    const l = p.lights[Number(el.dataset.light)];
+    if (el.dataset.act === "on") el.addEventListener("change", () => {
+      if (!el.checked) l.last = l.factor > 0 ? l.factor : (l.last || 1);
+      set(l, el.checked ? (l.last || 1) : 0).then(() => showSelection(p));
+    });
+    else {
+      el.addEventListener("input", () => { $(`lightv-${el.dataset.light}`).textContent = `${Math.round(Number(el.value) * 100)}%`; });
+      el.addEventListener("change", () => set(l, Number(el.value)));
+    }
+  });
 }
 // an object's flag set by hand (고정 / 밂 / 움직임 / 규칙대로): kept for the scene and logged (physics_labels.jsonl) to
 // tune the rules on; 적용 finds the movable objects and merges the scene again, and reloads it
@@ -1734,22 +1838,20 @@ $("refit").addEventListener("click", () => {
     showImages();
   });
 });
-// --- exposure per camera: the editor camera (its tone: fixed per scene, or following the frames) or a robot camera (its
-// sensor model's auto exposure, or a time and gain set by hand); the camera tab's choice and this card's follow each other
-function expCam() { return $("ev-cam").value || "editor"; }
+// --- exposure per camera, in the camera tab for the camera chosen there: the editor camera (its tone: fixed per scene, or
+// following the frames; its bands, polarization range and NIR reflectance) or a robot camera (its sensor model's auto
+// exposure, or a time and gain set by hand). A LiDAR or a depth camera has none: the section hides.
+function expCam() { return CAM_SEL || "editor"; }
 function robotCameras() { return ((R && R.spawned && R.sensors) || []).filter((x) => x.type === "camera"); }
 function syncExposure() {
-  const box = $("ev-cam"), cams = robotCameras();
-  const want = [["editor", "에디터 카메라"], ...cams.map((x) => [`sensor:${x.name}`, `로봇 · ${x.label || x.name}`])];
-  if (box.options.length !== want.length || want.some(([v], i) => box.options[i].value !== v))
-    box.innerHTML = want.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("");
-  const sel = want.some(([v]) => v === CAM_SEL) ? CAM_SEL : (want.some(([v]) => v === box.value) ? box.value : "editor");
-  if (document.activeElement !== box) box.value = sel;
-  const robot = expCam() !== "editor";
-  $("ev-robot").hidden = !robot; $("ev-editor").hidden = robot;
+  const cams = robotCameras(), robot = expCam() !== "editor";
+  const cam = robot ? cams.find((x) => `sensor:${x.name}` === expCam()) : null;
+  $("cam-exposure").hidden = robot && !cam;
+  $("ev-robot").hidden = !robot; $("ev-editor").hidden = robot; $("ev-nirrange").hidden = robot;
   $("refit").textContent = robot ? "자동으로" : "지금 맞춤";
   if (!robot) { if (document.activeElement !== $("ev-auto")) $("ev-auto").checked = !!(S && S.auto_exposure); return; }
-  const st = ((cams.find((x) => `sensor:${x.name}` === expCam()) || {}).settings) || {};
+  if (!cam) return;
+  const st = cam.settings || {};
   const auto = st.auto_exposure !== false;
   if (document.activeElement !== $("ev-auto")) $("ev-auto").checked = auto;
   if (document.activeElement !== $("ev-comp")) $("ev-comp").value = st.ev || 0;
@@ -1768,7 +1870,6 @@ function robotExposure(changes) {
   const name = expCam().slice(7);
   return api("/api/robot/sensor_settings", { name, ...changes }).then(() => pollRobot()).catch((e) => showError(e.message));
 }
-$("ev-cam").addEventListener("change", () => { selectCam($("ev-cam").value); syncExposure(); });
 $("ev-auto").addEventListener("change", () => {
   if (expCam() === "editor") configure({ auto_exposure: $("ev-auto").checked }, "자동 노출 전환");
   else robotExposure({ auto_exposure: $("ev-auto").checked });
@@ -1866,10 +1967,18 @@ $("caustics").addEventListener("change", () => configure({ caustics: $("caustics
 $("maxdepth").addEventListener("change", () => configure({ max_depth: Number($("maxdepth").value) }, "경로 깊이"));
 $("rrdepth").addEventListener("change", () => configure({ rr_depth: Number($("rrdepth").value) }, "RR 시작 깊이"));
 $("rasteraa").addEventListener("change", () => configure({ raster_aa: $("rasteraa").value }, "안티에일리어싱"));
-$("solidfilter").addEventListener("change", () => configure({ solid_filter: $("solidfilter").value || null }, "솔리드 필터"));
+$("solidfilter").addEventListener("change", () => configure({ solid_filter: $("solidfilter").value || null }, "보기 필터"));
+$("pane-filter").addEventListener("change", () => { $("solidfilter").value = $("pane-filter").value;
+  configure({ solid_filter: $("pane-filter").value || null }, "보기 필터"); });
+$("filtop").addEventListener("input", () => { $("filtop-v").textContent = `${$("filtop").value}%`; });
+$("filtop").addEventListener("change", () => configure({ filter_opacity: Number($("filtop").value) / 100 }, "필터 농도"));
+$("showsel").addEventListener("change", () => configure({ show_selection: $("showsel").checked }, "선택 윤곽"));
 for (const b of $("engine").querySelectorAll("button")) {
-  b.addEventListener("click", () => configure({ renderer: b.dataset.engine }, { raster: "래스터 미리보기", solid: "솔리드 미리보기", cycles: "Cycles 렌더" }[b.dataset.engine] || "Mitsuba 경로 추적"));
+  b.addEventListener("click", () => configure({ renderer: b.dataset.engine }, { raster: "래스터 미리보기", cycles: "Cycles 렌더" }[b.dataset.engine] || "Mitsuba 경로 추적"));
 }
+const setEditorView = (v) => configure({ editor_view: v }, v === "solid" ? "솔리드 뷰" : "렌더 뷰");
+for (const b of $("editor-view").querySelectorAll("button")) b.addEventListener("click", () => setEditorView(b.dataset.view));
+$("editor-view-sel").addEventListener("change", () => setEditorView($("editor-view-sel").value));
 $("res").addEventListener("change", () => configure({ resolution: $("res").value.split("x").map(Number) }, "해상도"));
 $("bands").addEventListener("change", () => configure({ bands: $("bands").value }, "대역 변경"));
 $("mirrorsrc").addEventListener("change", sendMirrors);
@@ -2391,11 +2500,19 @@ function renderRobot() {
       if (!on) {
         sub.seq = 0; img.hidden = true; wait.hidden = false; $(`title-${sub.id}`).innerHTML = "";
         wait.textContent = busy ? "로봇을 준비하는 중…" : "로봇이 없습니다. 오른쪽 로봇 탭에서 스폰하세요.";
+      }
+      const cloud = on && sn.points && (sn.settings || {}).view === "cloud";   // a LiDAR's points: the page's own 3D view
+      syncOverlayBar(sub, on ? sn : null);
+      $(`scloud-${sub.id}`).hidden = $(`scbar-${sub.id}`).hidden = !(cloud && sn.seq);
+      if (!on) {
       } else if (sn.seq && sub.seq !== sn.seq) {
         sub.seq = sn.seq;
-        img.src = `/api/robot/frame/${sn.name}.jpg?seq=${sn.seq}`; img.hidden = false; wait.hidden = true;
+        if (sensorWaitHtml.since) delete sensorWaitHtml.since[sn.name];
+        if (cloud) { cloudView(sub).load(`/api/robot/points/${sn.name}.bin?seq=${sn.seq}`); img.hidden = true; }
+        else { img.src = `/api/robot/frame/${sn.name}.jpg?seq=${sn.seq}`; img.hidden = false; drawOverlay(sub, sn); }
+        wait.hidden = true;
         $(`title-${sub.id}`).innerHTML = `<small>${[...Object.values(sn.info || {}), sn.spp ? `${sn.spp} spp` : ""].filter(Boolean).join(" · ")}</small>`;
-      } else if (!sn.seq) { img.hidden = true; wait.hidden = false; wait.textContent = "첫 프레임을 기다리는 중… (센서마다 처음 한 번 freeze 기록, 20–30초)"; }
+      } else if (!sn.seq) { img.hidden = true; wait.hidden = false; wait.innerHTML = sensorWaitHtml(sn); }
     }
   }
   $("map-legend").hidden = !(on && R.map && $("robot-zoom").checked);
@@ -2483,6 +2600,7 @@ function setSensorSetting(changes) {
   api("/api/robot/sensor_settings", { name: CAM_SEL.slice(7), ...changes }).then(() => pollRobot()).catch((e) => showError(e.message));
 }
 $("sc-pass").addEventListener("change", () => setSensorSetting({ pass_spp: Number($("sc-pass").value) }));
+$("sc-lidarmode").addEventListener("change", () => setSensorSetting({ lidar_mode: $("sc-lidarmode").value }));
 $("sc-target").addEventListener("change", () => setSensorSetting({ target_spp: Number($("sc-target").value) }));
 $("sc-scale").addEventListener("change", () => setSensorSetting({ scale: Number($("sc-scale").value) }));
 $("sc-auto").addEventListener("change", () => setSensorSetting({ accumulate: $("sc-auto").checked }));
@@ -2580,7 +2698,21 @@ function renderCams() {
   if (document.activeElement !== $("sc-denoise")) $("sc-denoise").checked = st.denoise !== false;
   for (const id of ["sc-pass", "sc-target", "sc-auto", "sc-isp", "sc-denoise"]) $(id).disabled = !lit;
   $("sc-scale").disabled = st.scale == null;
-  $("sc-note").textContent = lit ? "" : "깊이·LiDAR는 빛 없이 한 번에 정확히 재므로 spp가 없습니다.";
+  // a LiDAR: its own modes (columns x Hz), no samples to set; a depth camera: nothing of a camera's render either
+  const lidar = !!st.lidar_modes;
+  document.querySelectorAll("#sensor-cam-settings .sc-camera-only").forEach((el) => { el.hidden = !lit; });
+  $("sc-lidar").hidden = !lidar;
+  $("sc-title").textContent = lidar ? "이 LiDAR의 설정" : lit ? "이 카메라의 렌더" : "이 센서";
+  if (lidar) {
+    const want = st.lidar_modes.join(",");
+    if ($("sc-lidarmode").dataset.modes !== want) {
+      $("sc-lidarmode").dataset.modes = want;
+      $("sc-lidarmode").innerHTML = st.lidar_modes.map((m) => { const [c, hz] = m.split("x");
+        return `<option value="${m}">${c} × ${st.beams || ""} · ${hz} Hz</option>`; }).join("");
+    }
+    if (document.activeElement !== $("sc-lidarmode")) $("sc-lidarmode").value = st.lidar_mode;
+  }
+  $("sc-note").textContent = lit ? "" : lidar ? "" : "깊이 카메라는 빛 없이 한 번에 정확히 재므로 spp가 없습니다.";
   syncSliders();
   const path = R.tree ? treePath(R.tree, name) : null;
   $("cam-tree").innerHTML = path ? chainHtml(path, CAM_SEL) : "";
@@ -2697,6 +2829,155 @@ function layout() {
   if (S && S.started) drawMap();
 }
 function subSource(sub) { return sub.kind === "sensor" ? `sensor:${sub.sensor}` : "editor"; }
+// A LiDAR's scan in 3D, drawn here (WebGL) so it can be turned, moved and zoomed: Ouster Studio's point view. Points in the
+// sensor's frame (x forward, y left, z up), coloured by range as the range image (near red to far blue), second returns
+// violet. Orbit around a target point: left drag turns, right or Shift drag moves the target, the wheel zooms.
+const CLOUD_HOME = { yaw: 0, pitch: 0.89, dist: 10.3, target: [2.5, 0, -1.5] };   // the old picture's view: 4 m behind, 6.5 m up
+function cloudView(sub) {
+  if (sub.cloud) return sub.cloud;
+  const canvas = $(`scloud-${sub.id}`), gl = canvas.getContext("webgl", { antialias: false });
+  const v = { ...CLOUD_HOME, target: [...CLOUD_HOME.target] }, view = { n1: 0, n: 0, pending: null, busy: false };
+  if (!gl) { sub.cloud = { load() {} }; return sub.cloud; }
+  const sh = (type, src) => { const o = gl.createShader(type); gl.shaderSource(o, src); gl.compileShader(o); return o; };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, `attribute vec3 p; attribute float second; uniform mat4 m; uniform float size, ceil;
+    varying vec3 c; varying float drop;
+    vec3 ramp(float t) { t = clamp(t, 0.0, 1.0) * 4.0;
+      vec3 s0 = vec3(.45,.02,.03), s1 = vec3(.95,.45,.10), s2 = vec3(.98,.90,.25), s3 = vec3(.15,.80,.55), s4 = vec3(.15,.35,.85);
+      return t < 1.0 ? mix(s0, s1, t) : t < 2.0 ? mix(s1, s2, t - 1.0) : t < 3.0 ? mix(s2, s3, t - 2.0) : mix(s3, s4, t - 3.0); }
+    void main() { float r = length(p); drop = (p.z > ceil) ? 1.0 : 0.0;
+      c = second > 0.5 ? vec3(.78,.35,1.0) : ramp((log(max(r, 1e-3)) - log(0.5)) / (log(12.0) - log(0.5)));
+      gl_Position = m * vec4(p, 1.0); gl_PointSize = size; }`));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, `precision mediump float; varying vec3 c; varying float drop;
+    void main() { if (drop > 0.5) discard; gl_FragColor = vec4(c, 1.0); }`));
+  gl.linkProgram(prog);
+  const buf = gl.createBuffer(), sec = gl.createBuffer(), mark = gl.createBuffer();
+  const loc = { p: gl.getAttribLocation(prog, "p"), second: gl.getAttribLocation(prog, "second"), m: gl.getUniformLocation(prog, "m"),
+                size: gl.getUniformLocation(prog, "size"), ceil: gl.getUniformLocation(prog, "ceil") };
+  // the sensor: a cross on the ground plane of the sensor and its heading (cyan), drawn as lines
+  gl.bindBuffer(gl.ARRAY_BUFFER, mark);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0,0,0, 1,0,0, -0.3,0,0, 0,0,0, 0,-0.3,0, 0,0.3,0]), gl.STATIC_DRAW);
+  const matrix = () => {
+    const w = canvas.width, h = canvas.height, f = 1 / Math.tan((60 * Math.PI / 180) / 2), near = 0.05, far = 500;
+    const cp = Math.cos(v.pitch), dir = [Math.cos(v.yaw) * cp, Math.sin(v.yaw) * cp, -Math.sin(v.pitch)];   // eye -> target
+    const eye = v.target.map((t, i) => t - dir[i] * v.dist);
+    const norm = (a) => { const l = Math.hypot(...a) || 1; return a.map((x) => x / l); };
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const fw = norm(dir), rt = norm(cross(fw, [0, 0, 1])), up = cross(rt, fw);
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const V = [rt[0], up[0], -fw[0], 0, rt[1], up[1], -fw[1], 0, rt[2], up[2], -fw[2], 0, -dot(rt, eye), -dot(up, eye), dot(fw, eye), 1];
+    const P = [f * h / w, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0];
+    const M = new Float32Array(16);   // P x V, column-major
+    for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) { let x = 0; for (let k = 0; k < 4; k++) x += P[k * 4 + r] * V[c * 4 + k]; M[c * 4 + r] = x; }
+    return { M, rt, up };
+  };
+  const draw = () => {
+    const dpr = window.devicePixelRatio || 1, w = Math.round(canvas.clientWidth * dpr), h = Math.round(canvas.clientHeight * dpr);
+    if (!w || !h) return;
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, w, h); gl.clearColor(0.04, 0.05, 0.063, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST); gl.useProgram(prog);
+    gl.uniformMatrix4fv(loc.m, false, matrix().M);
+    gl.uniform1f(loc.size, Number($(`scsize-${sub.id}`).value) * dpr);
+    gl.uniform1f(loc.ceil, $(`scceil-${sub.id}`).checked ? 0.8 : 1e9);
+    if (view.n) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.enableVertexAttribArray(loc.p); gl.vertexAttribPointer(loc.p, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, sec); gl.enableVertexAttribArray(loc.second); gl.vertexAttribPointer(loc.second, 1, gl.FLOAT, false, 0, 0);
+      gl.drawArrays(gl.POINTS, 0, view.n);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, mark); gl.vertexAttribPointer(loc.p, 3, gl.FLOAT, false, 0, 0);
+    gl.disableVertexAttribArray(loc.second); gl.vertexAttrib1f(loc.second, 0.5);   // (0.5: not a second return, grey-free ramp below)
+    gl.disable(gl.DEPTH_TEST); gl.uniform1f(loc.ceil, 1e9);
+    gl.drawArrays(gl.LINES, 0, 6);
+  };
+  let raf = 0;
+  const redraw = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; draw(); }); };
+  const fetchNext = async () => {   // one scan at a time; the newest asked for wins
+    if (view.busy || !view.pending) return;
+    const url = view.pending; view.pending = null; view.busy = true;
+    try {
+      const r = await fetch(url);
+      if (r.ok) {
+        const ab = await r.arrayBuffer(), head = new Uint32Array(ab, 0, 2), n = head[0] + head[1];
+        const pts = new Float32Array(ab, 8, n * 3), second = new Float32Array(n);
+        second.fill(1, head[0]);
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, pts, gl.DYNAMIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, sec); gl.bufferData(gl.ARRAY_BUFFER, second, gl.DYNAMIC_DRAW);
+        view.n1 = head[0]; view.n = n; redraw();
+      }
+    } catch (e) { /* the next scan tries again */ }
+    view.busy = false; fetchNext();
+  };
+  // turning (left drag), moving the target (right or Shift drag), zooming (wheel), back home (double click)
+  let drag = null;
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  canvas.addEventListener("pointerdown", (e) => { canvas.setPointerCapture(e.pointerId); drag = { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey }; });
+  canvas.addEventListener("pointerup", () => { drag = null; });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+    if (drag.pan) {
+      const { rt, up } = matrix(), k = v.dist * 1.15 / Math.max(1, canvas.clientHeight);
+      v.target = v.target.map((t, i) => t - rt[i] * dx * k + up[i] * dy * k);
+    } else {
+      v.yaw -= dx * 0.008; v.pitch = Math.max(-1.5, Math.min(1.5, v.pitch + dy * 0.008));
+    }
+    redraw();
+  });
+  canvas.addEventListener("wheel", (e) => { e.preventDefault(); v.dist = Math.max(0.3, Math.min(300, v.dist * Math.exp(e.deltaY * 0.0015))); redraw(); }, { passive: false });
+  const home = () => { Object.assign(v, { ...CLOUD_HOME, target: [...CLOUD_HOME.target] }); redraw(); };
+  canvas.addEventListener("dblclick", home);
+  $(`screset-${sub.id}`).addEventListener("click", home);
+  $(`scceil-${sub.id}`).addEventListener("change", redraw);
+  $(`scsize-${sub.id}`).addEventListener("input", redraw);
+  new ResizeObserver(redraw).observe(canvas);
+  sub.cloud = { load(url) { view.pending = url; fetchNext(); } };
+  return sub.cloud;
+}
+// A LiDAR's points over a robot camera's picture (GET /api/robot/overlay: projected by the viewer with each sensor's
+// pose and the camera's lens): a check that the two line up, as a calibration tool draws it.
+function lidarNames() { return ((R && R.spawned && R.sensors) || []).filter((x) => x.points || x.type === "ouster" || x.type === "lidar").map((x) => x.name); }
+function syncOverlayBar(sub, sn) {
+  const bar = $(`sovbar-${sub.id}`), lids = lidarNames();
+  const show = !!sn && sn.type === "camera" && lids.length > 0;
+  bar.hidden = !show;
+  if (!show) { $(`sov-${sub.id}`).hidden = true; return; }
+  const sel = $(`sovsrc-${sub.id}`);
+  if (sel.dataset.names !== lids.join(",")) {
+    sel.dataset.names = lids.join(",");
+    sel.innerHTML = lids.map((n) => `<option value="${esc(n)}">${esc(((R.sensors.find((x) => x.name === n) || {}).label) || n)}</option>`).join("");
+  }
+  if (!sub.ovWired) {
+    sub.ovWired = true;
+    const redraw = () => { const s = (R.sensors || []).find((x) => x.name === sub.sensor); if (s) drawOverlay(sub, s); };
+    $(`sovon-${sub.id}`).addEventListener("change", redraw);
+    sel.addEventListener("change", redraw);
+  }
+}
+async function drawOverlay(sub, sn) {
+  const canvas = $(`sov-${sub.id}`), on = $(`sovon-${sub.id}`).checked && !$(`sovbar-${sub.id}`).hidden;
+  canvas.hidden = !on;
+  if (!on || sub.ovBusy) return;
+  sub.ovBusy = true;
+  try {
+    const r = await fetch(`/api/robot/overlay/${sn.name}.bin?lidar=${encodeURIComponent($(`sovsrc-${sub.id}`).value)}&seq=${sn.seq}`, { cache: "no-store" });
+    if (!r.ok) return;
+    const ab = await r.arrayBuffer(), [w, h, n] = new Uint32Array(ab, 0, 3), uvd = new Float32Array(ab, 12, n * 3);
+    const dpr = window.devicePixelRatio || 1, cw = Math.round(canvas.clientWidth * dpr), ch = Math.round(canvas.clientHeight * dpr);
+    if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+    const g = canvas.getContext("2d");
+    g.clearRect(0, 0, cw, ch);
+    const k = Math.min(cw / w, ch / h), ox = (cw - k * w) / 2, oy = (ch - k * h) / 2, rad = Math.max(1, 1.2 * dpr);
+    const stops = [[115, 5, 8], [242, 115, 26], [250, 230, 64], [38, 204, 140], [38, 89, 217]];
+    const lo = Math.log(0.5), hi = Math.log(30);
+    for (let i = 0; i < n; i++) {
+      const t = Math.max(0, Math.min(1, (Math.log(Math.max(uvd[3 * i + 2], 1e-3)) - lo) / (hi - lo))) * 4, j = Math.min(3, Math.floor(t)), f = t - j;
+      const c = stops[j].map((v, q) => Math.round(v + (stops[j + 1][q] - v) * f));
+      g.fillStyle = `rgb(${c[0]},${c[1]},${c[2]})`;
+      g.fillRect(ox + (uvd[3 * i] + 0.5) * k - rad / 2, oy + (uvd[3 * i + 1] + 0.5) * k - rad / 2, rad, rad);
+    }
+  } catch (e) { /* the next frame tries again */ } finally { sub.ovBusy = false; }
+}
 function addSub(spec, quiet) {
   if (SUBS.length >= 8) return null;
   let n = 0;
@@ -2719,7 +3000,13 @@ function addSub(spec, quiet) {
     <div class="tabsets"><div class="tabs" role="group" aria-label="대역" data-pane="${id}" data-kind="band"></div><div class="tabs" role="group" aria-label="보기" data-pane="${id}" data-kind="view"></div><div class="tabs" role="group" aria-label="채널 무관 (AOV)" data-pane="${id}" data-kind="aov"></div></div>
     <div class="frame-wrap"><div class="frame" id="frame-${id}"><img id="img-${id}" alt="에디터 뷰의 다른 채널"></div></div>
     <div class="tabsets stabs" id="stabs-${id}"></div>
-    <div class="sensor-wrap" id="sframe-${id}"><div class="wait" id="swait-${id}">로봇이 없습니다. 오른쪽 로봇 탭에서 스폰하세요.</div><img id="simg-${id}" alt="로봇 센서 영상" hidden></div>
+    <div class="sensor-wrap" id="sframe-${id}"><div class="wait" id="swait-${id}">로봇이 없습니다. 오른쪽 로봇 탭에서 스폰하세요.</div><img id="simg-${id}" alt="로봇 센서 영상" hidden><canvas class="cloud" id="scloud-${id}" hidden aria-label="LiDAR 점군 3D 보기"></canvas>
+      <canvas class="lidar-ov" id="sov-${id}" hidden aria-hidden="true"></canvas>
+      <div class="ov-bar" id="sovbar-${id}" hidden><label title="로봇 LiDAR의 최근 스캔 점을 이 카메라 영상에 투영해 겹쳐 그립니다. 각 센서가 찍힌 순간의 자세와 이 카메라의 렌즈(내부 파라미터·왜곡)로 투영하고, 색은 거리(가까움 빨강 → 멀리 파랑)입니다. 캘리브레이션 확인용."><input type="checkbox" id="sovon-${id}"> LiDAR 점 겹쳐보기</label><select id="sovsrc-${id}" aria-label="겹칠 LiDAR"></select></div>
+      <div class="cloud-bar" id="scbar-${id}" hidden><span>드래그: 회전 · 우클릭/Shift 드래그: 이동 · 휠: 확대·축소 · 더블클릭: 처음 시점</span>
+        <label title="센서보다 0.8 m 넘게 높은 점(천장)을 숨깁니다. 실내에서 천장이 방을 가리지 않게"><input type="checkbox" id="scceil-${id}" checked> 천장 숨김</label>
+        <label title="점 크기"><input type="range" id="scsize-${id}" min="1" max="6" step="0.5" value="2" style="width:70px"> 점</label>
+        <button type="button" id="screset-${id}">처음 시점</button></div></div>
     <div class="legend" id="legend-${id}"></div>`;
   $("subs").appendChild(el);
   SUBS.push(sub);
@@ -2759,7 +3046,7 @@ function removeSub(id) {
 function setSubSource(id, value) {
   const sub = subOf(id), was = sub.kind === "sensor" ? sub.sensor : null;
   sub.kind = value.startsWith("sensor:") ? "sensor" : "editor";
-  if (sub.kind === "sensor") { sub.sensor = value.slice(7); sub.seq = 0; $(`simg-${id}`).hidden = true; $(`swait-${id}`).hidden = false; $(`title-${id}`).textContent = ""; }
+  if (sub.kind === "sensor") { sub.sensor = value.slice(7); sub.seq = 0; $(`simg-${id}`).hidden = true; $(`scloud-${id}`).hidden = $(`scbar-${id}`).hidden = true; $(`swait-${id}`).hidden = false; $(`title-${id}`).textContent = ""; }
   else paneTitle(id);
   $(`pane-${id}`).dataset.kind = sub.kind;
   syncSources(); saveLayout(); subscribe(); renderLegends(); renderRobot();

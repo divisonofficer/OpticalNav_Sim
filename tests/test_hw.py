@@ -1646,3 +1646,46 @@ def test_suspension_bounces_over_a_bump_and_settles():
     g.set_height_map(np.where(X > 3.0, 0.04, 0.0), (xs[0], ys[0]), cell)
     h = [suspension.rim_heights(g, np.array([[x, 0.0]]), 0.0, 0.1, samples=41)[0] for x in (2.85, 2.95, 2.98, 3.05)]
     assert h[0] == 0.0 and 0.0 < h[1] < h[2] < 0.04 and abs(h[3] - 0.04) < 1e-9
+
+
+def test_ouster_wet_road_and_dark_returns():
+    """hw.ouster: below a 10 % target the detection range goes with sqrt(rho); a wet road seen at a grazing angle drops
+    out a few metres away while the dry one is seen far; head-on, water costs little but the darkening."""
+    from opticalnav_sim.hw import ouster
+    spec = ouster.OusterLidar(model="OS1-128")
+    assert abs(spec.r90(np.array(0.1)) - spec.range10) < 1e-9
+    assert abs(spec.r90(np.array(0.025)) - spec.range10 * 0.5) < 1e-9          # a quarter of the light: half the range
+    h = 0.6
+
+    def seen(d):
+        r = math.hypot(d, h)
+        c = h / r
+        return float(spec.detection(np.array(r), np.array(0.1 * c * spec.wet_factor(np.array(c)))))
+    assert seen(10.0) > 0.9                      # dry asphalt (albedo 0.1) 10 m ahead
+    spec.wet = 1.0
+    assert seen(3.0) > 0.9 and seen(10.0) < 0.05  # wet: near points only
+    assert abs(float(spec.wet_factor(np.array(1.0))) - 0.98 ** 2 * ouster.WET_DARKEN) < 0.01
+
+
+def test_ouster_torch_matches_numpy():
+    """hw.ouster's torch measure (the viewer's GPU) against the numpy one: the same returns, statistically."""
+    pytest.importorskip("torch")
+    from opticalnav_sim.hw import ouster
+    spec = ouster.OusterLidar(model="OS1-64", columns=512)
+    g = np.random.default_rng(1)
+    rays = np.zeros((64, 512, 7, 6), np.float32)
+    rays[..., 0] = g.uniform(0.5, 60.0, (64, 512, 7))
+    rays[..., 1], rays[..., 2], rays[..., 5] = g.uniform(0.005, 0.8, (64, 512, 7)), 0.7, 0.8
+    old = ouster.USE_TORCH
+    try:
+        ouster.USE_TORCH = False
+        a = spec.measure(rays, np.random.default_rng(2))
+        ouster.USE_TORCH = True
+        b = spec.measure(rays, np.random.default_rng(2))
+    finally:
+        ouster.USE_TORCH = old
+    for k in ("range", "range2", "reflectivity", "mixed"):
+        assert a[k].shape == b[k].shape
+        assert abs(float(np.mean(a[k] != 0)) - float(np.mean(b[k] != 0))) < 0.01, k
+    both = (a["range"] > 0) & (b["range"] > 0)
+    assert abs(float(np.mean(a["range"][both] - b["range"][both]))) < 0.01

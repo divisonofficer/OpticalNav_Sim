@@ -1,0 +1,410 @@
+diff --git a/include/mitsuba/render/accel_optix.h b/include/mitsuba/render/accel_optix.h
+index 9bb97e0..237da15 100644
+--- a/include/mitsuba/render/accel_optix.h
++++ b/include/mitsuba/render/accel_optix.h
+@@ -44,13 +44,17 @@ struct OptixAccel {
+         Mask active) const;
+ 
+     // --- Declarative traversal (the IAS handle + the rebindable SBT handle) ---
+-    DRJIT_TRAVERSE(OptixAccel, accel_handle, sbt_handle)
++    DRJIT_TRAVERSE(OptixAccel, accel_handle, sbt_handle, inst_owner, inst_slot, inst_flat, inst_rows)
+ 
+     /// Heap-allocated native OptiX state.
+     MiOptixSceneState *state = nullptr;
+     /// Freeze-visible IAS and SBT owner handles.
+     UInt64 accel_handle;
+     UInt64 sbt_handle;
++    /// Per OptiX instance id: the owning shape's registry id and its slot (an instancer's copy), see SceneIR::id_owner.
++    UInt32 inst_owner, inst_slot, inst_flat;
++    /// instancer copies' transforms per instance id (Shape::instance_rows is the same array)
++    Float inst_rows;
+ };
+ 
+ NAMESPACE_END(mitsuba)
+diff --git a/include/mitsuba/render/interaction.h b/include/mitsuba/render/interaction.h
+index 5cbfe11..47e2e64 100644
+--- a/include/mitsuba/render/interaction.h
++++ b/include/mitsuba/render/interaction.h
+@@ -734,6 +734,15 @@ struct PreliminaryIntersection {
+             ScopedPhase sp(ProfilerPhase::CreateSurfaceInteraction);
+ 
+             ShapePtr target = dr::select(instance == nullptr, shape, instance);
++            if constexpr (dr::is_cuda_v<Float>) {
++                // opticalnav: an ``instancer`` copy (shape_index: its instance id): the child mesh in its own frame
++                const auto &rows = Shape_::instance_rows();
++                if (dr::width(rows) > 24) {
++                    Mask flat = active && (shape_index != 0u) && (instance == nullptr);
++                    if (dr::any_or<true>(flat))
++                        return instanced_interaction(ray, ray_flags, active, flat, rows);
++                }
++            }
+             SurfaceInteraction3f si =
+                 target->compute_surface_interaction(ray, *this, ray_flags, 0u, active);
+             si.finalize_surface_interaction(*this, ray, ray_flags, active);
+@@ -742,6 +751,51 @@ struct PreliminaryIntersection {
+         }
+     }
+ 
++    /// opticalnav: compute_surface_interaction where some lanes hit an ``instancer`` copy (``flat``): the ray into the copy's
++    /// frame, the child mesh's interaction, then back to the world (Instance::compute_surface_interaction's steps)
++    template <typename Rows>
++    auto instanced_interaction(const Ray3f &ray, uint32_t ray_flags, Mask active, Mask flat, const Rows &rows) {
++        using SurfaceInteraction3f = SurfaceInteraction<Float, Spectrum>;
++        using ShapePtr = typename SurfaceInteraction3f::ShapePtr;
++        using Matrix4f = dr::Matrix<Float, 4>;
++        using AffineTransform4f = AffineTransform<Point<Float, 4>>;
++        UInt32 base = shape_index * 24u;
++        Matrix4f M = dr::identity<Matrix4f>(), Mi = dr::identity<Matrix4f>();
++        for (uint32_t k = 0; k < 12; ++k) {
++            M(k / 4, k % 4)  = dr::select(flat, dr::gather<Float>(rows, base + k, flat), M(k / 4, k % 4));
++            Mi(k / 4, k % 4) = dr::select(flat, dr::gather<Float>(rows, base + 12u + k, flat), Mi(k / 4, k % 4));
++        }
++        AffineTransform4f to_world(M, dr::transpose(Mi)), to_object(Mi, dr::transpose(M));
++        Ray3f local = ray;
++        local.o = dr::select(flat, to_object * ray.o, ray.o);
++        local.d = dr::select(flat, to_object * ray.d, ray.d);
++        ShapePtr target = dr::select(instance == nullptr, shape, instance);
++        SurfaceInteraction3f si = target->compute_surface_interaction(local, *this, ray_flags, 0u, active);
++        si.p = dr::select(flat, to_world * si.p, si.p);
++        si.n = dr::select(flat, dr::normalize(to_world * si.n), si.n);
++        if (has_flag(ray_flags, RayFlags::ShadingFrame)) {
++            si.sh_frame.n = dr::select(flat, dr::normalize(to_world * si.sh_frame.n), si.sh_frame.n);
++            si.initialize_sh_frame();
++        }
++        if (has_flag(ray_flags, RayFlags::dPdUV)) {
++            si.dp_du = dr::select(flat, to_world * si.dp_du, si.dp_du);
++            si.dp_dv = dr::select(flat, to_world * si.dp_dv, si.dp_dv);
++        }
++        if (has_flag(ray_flags, RayFlags::dNGdUV) || has_flag(ray_flags, RayFlags::dNSdUV)) {
++            Normal3f n = has_flag(ray_flags, RayFlags::dNGdUV) ? si.n : si.sh_frame.n;
++            Normal3f tn = to_world * dr::normalize(to_object * n);
++            Float inv_len = dr::rcp(dr::norm(tn));
++            tn *= inv_len;
++            Vector3f du = Vector3f(to_world * Normal3f(si.dn_du)) * inv_len, dv = Vector3f(to_world * Normal3f(si.dn_dv)) * inv_len;
++            du -= tn * dr::dot(tn, du);
++            dv -= tn * dr::dot(tn, dv);
++            si.dn_du = dr::select(flat, du, si.dn_du);
++            si.dn_dv = dr::select(flat, dv, si.dn_dv);
++        }
++        si.finalize_surface_interaction(*this, ray, ray_flags, active);
++        return si;
++    }
++
+     //! @}
+     // =============================================================
+ 
+diff --git a/include/mitsuba/render/scene_ir.h b/include/mitsuba/render/scene_ir.h
+index 4102df6..65fc5ad 100644
+--- a/include/mitsuba/render/scene_ir.h
++++ b/include/mitsuba/render/scene_ir.h
+@@ -80,6 +80,11 @@ struct ShapeIR {
+     /// BLAS-set cache key (shared by all instances of one ShapeGroup).
+     const void *group_id = nullptr;
+ 
++    /// An ``instancer``: ``instance_count`` transforms (column-major 3x4 each) of one ShapeGroup in one shape.
++    /// The builder makes one instance per transform, numbered by ``InstanceEntry::slot``.
++    const float *to_worlds = nullptr;
++    size_t instance_count = 0;
++
+     /// Resolved per-shape POD byte count (see \ref data_size).
+     size_t data_size_bytes() const {
+         return data_size ? data_size : prim_count * pdata_size;
+@@ -114,6 +119,16 @@ struct InstanceEntry {
+ 
+     /// JIT registry ID of the ShapeGroup, or ``SCENE_IR_NO_OWNER``.
+     uint32_t owner_registry_id = SCENE_IR_NO_OWNER;
++
++    /// Which of an ``instancer``'s instances this is (0 for an ``instance``), read back on a hit as ``pi.shape_index``.
++    uint32_t slot = 0;
++
++    /// The OptiX instance id: a number per (owner, slot), 0 for a top-level BLAS. A hit reads the owner and
++    /// the slot back from \ref SceneIR::id_owner and \ref SceneIR::id_slot (OptiX ids have 28 bits).
++    uint32_t id = 0;
++
++    /// An ``instancer`` copy: hit through its child mesh directly, its transform from SceneIR::id_rows.
++    bool flat = false;
+ };
+ 
+ /// Scene description consumed by acceleration-structure builders.
+@@ -131,6 +146,13 @@ struct SceneIR {
+     /// same order as \c scene->shapegroups(). Backends use entry \c i to
+     /// rebuild the scene's i-th ShapeGroup.
+     std::vector<std::vector<uint32_t>> group_blases;
++
++    /// Per instance id (\ref InstanceEntry::id): the owning shape's registry id and its slot. Entry 0: none.
++    std::vector<uint32_t> id_owner{ 0u }, id_slot{ 0u };
++
++    /// Per instance id: 1 for an ``instancer`` copy, and its transforms (24 floats: to_world, to_object, row-major 3x4).
++    std::vector<uint32_t> id_flat{ 0u };
++    std::vector<float> id_rows = std::vector<float>(24, 0.f);
+ };
+ 
+ /// Lower variant-specific scenes to backend-neutral \ref SceneIR.
+diff --git a/include/mitsuba/render/shape.h b/include/mitsuba/render/shape.h
+index 9f37614..f943bae 100644
+--- a/include/mitsuba/render/shape.h
++++ b/include/mitsuba/render/shape.h
+@@ -220,6 +220,10 @@ public:
+     using ScalarRay3f = Ray<ScalarPoint3f, Spectrum>;
+ 
+     /// Destructor
++    /// opticalnav: per OptiX instance id of an ``instancer`` copy, 24 floats (to_world, then to_object: row-major 3x4).
++    /// Set by the OptiX acceleration structure; PreliminaryIntersection::compute_surface_interaction reads it.
++    static mitsuba::DynamicBuffer<Float> &instance_rows();
++
+     ~Shape();
+ 
+     // =============================================================
+diff --git a/src/render/optix/accel.cpp b/src/render/optix/accel.cpp
+index 7bc2e93..f12cd12 100644
+--- a/src/render/optix/accel.cpp
++++ b/src/render/optix/accel.cpp
+@@ -378,7 +378,7 @@ void prepare_ias(const SceneIR &sd,
+         // top-level shape.
+         uint32_t instance_id = inst.owner_registry_id == SCENE_IR_NO_OWNER
+                                    ? 0u
+-                                   : inst.owner_registry_id;
++                                   : inst.id;   // (SceneIR::id_owner / id_slot give the owner and slot back)
+ 
+         // to_world is column-major 3x4 (to_world[col*3 + row]). OptiX wants
+         // row-major 3x4.
+diff --git a/src/render/scene_ir.cpp b/src/render/scene_ir.cpp
+index 50e7754..2a29d3e 100644
+--- a/src/render/scene_ir.cpp
++++ b/src/render/scene_ir.cpp
+@@ -78,13 +78,60 @@ SceneIR SceneIRBuilder<Float, Spectrum>::build(Scene<Float, Spectrum> *scene) {
+     // ...then, per Instance shape, one instance per BLAS of its ShapeGroup.
+     for (const ShapeIR &inst : inst_shapes) {
+         uint32_t owner = jit_registry_id(inst.ctx);
+-        for (uint32_t bi : sd.group_blases[group_index.at(inst.group_id)]) {
+-            InstanceEntry e;
+-            e.blas_index = bi;
+-            e.owner_registry_id = owner;
+-            for (int k = 0; k < 12; ++k)
+-                e.to_world[k] = inst.to_world[k];
+-            sd.instances.push_back(e);
++        size_t count = inst.to_worlds ? inst.instance_count : 1;
++        for (size_t k = 0; k < count; ++k) {
++            const float *tw = inst.to_worlds ? inst.to_worlds + 12 * k : inst.to_world;
++            uint32_t id = (uint32_t) sd.id_owner.size();   // one number per (owner, slot): OptiX ids have 28 bits
++            if (id >= (1u << 28))
++                Throw("SceneIR: more than 2^28 instances");
++            sd.id_owner.push_back(owner);
++            sd.id_slot.push_back((uint32_t) k);
++            // every instance (an ``instance`` too, not only an instancer's copy): hit through its child mesh, its transform
++            // from the table. An ``instance`` as a call target traced the call into its group once per instance (PH56's 97
++            // pushed objects: +3 GB of host memory at the first recording, more with a robot's links)
++            bool flat = true;
++            sd.id_flat.push_back(flat ? 1u : 0u);
++            {   // row-major 3x4 to_world (tw is column-major: tw[col*3 + row]) and its affine inverse
++                double R[3][3], t[3], Ri[3][3];
++                for (int r = 0; r < 3; ++r) {
++                    for (int c = 0; c < 3; ++c)
++                        R[r][c] = tw[c * 3 + r];
++                    t[r] = tw[9 + r];
++                }
++                double det = R[0][0] * (R[1][1] * R[2][2] - R[1][2] * R[2][1]) - R[0][1] * (R[1][0] * R[2][2] - R[1][2] * R[2][0])
++                           + R[0][2] * (R[1][0] * R[2][1] - R[1][1] * R[2][0]);
++                double id_ = det != 0.0 ? 1.0 / det : 0.0;
++                Ri[0][0] = (R[1][1] * R[2][2] - R[1][2] * R[2][1]) * id_;
++                Ri[0][1] = (R[0][2] * R[2][1] - R[0][1] * R[2][2]) * id_;
++                Ri[0][2] = (R[0][1] * R[1][2] - R[0][2] * R[1][1]) * id_;
++                Ri[1][0] = (R[1][2] * R[2][0] - R[1][0] * R[2][2]) * id_;
++                Ri[1][1] = (R[0][0] * R[2][2] - R[0][2] * R[2][0]) * id_;
++                Ri[1][2] = (R[0][2] * R[1][0] - R[0][0] * R[1][2]) * id_;
++                Ri[2][0] = (R[1][0] * R[2][1] - R[1][1] * R[2][0]) * id_;
++                Ri[2][1] = (R[0][1] * R[2][0] - R[0][0] * R[2][1]) * id_;
++                Ri[2][2] = (R[0][0] * R[1][1] - R[0][1] * R[1][0]) * id_;
++                for (int r = 0; r < 3; ++r) {
++                    for (int c = 0; c < 3; ++c)
++                        sd.id_rows.push_back((float) R[r][c]);
++                    sd.id_rows.push_back((float) t[r]);
++                }
++                for (int r = 0; r < 3; ++r) {
++                    for (int c = 0; c < 3; ++c)
++                        sd.id_rows.push_back((float) Ri[r][c]);
++                    sd.id_rows.push_back((float) -(Ri[r][0] * t[0] + Ri[r][1] * t[1] + Ri[r][2] * t[2]));
++                }
++            }
++            for (uint32_t bi : sd.group_blases[group_index.at(inst.group_id)]) {
++                InstanceEntry e;
++                e.blas_index = bi;
++                e.owner_registry_id = owner;
++                e.id = id;
++                e.slot = (uint32_t) k;
++                e.flat = flat;
++                for (int j = 0; j < 12; ++j)
++                    e.to_world[j] = tw[j];
++                sd.instances.push_back(e);
++            }
+         }
+     }
+ 
+diff --git a/src/render/scene_optix.inl b/src/render/scene_optix.inl
+index 40765d9..3feb2e2 100644
+--- a/src/render/scene_optix.inl
++++ b/src/render/scene_optix.inl
+@@ -367,8 +367,30 @@ static void optix_rebuild_accel(
+         // lives in the scene state (sized once, index-aligned with
+         // scene->shapegroups()); a dirty group is rebuilt and its freeze-visible
+         // handles refreshed.
+-        build_gas(s.context, sd.blases, sd.top_blases, s.accel,
+-                  s.compact_accel);
++        //
++        // After the first build, only a top-level BLAS holding a changed shape
++        // is rebuilt: moving one small shape (a light that follows the camera)
++        // no longer rebuilds every mesh of the scene (~40 ms a move on a large
++        // scene). The BLASes are the same kinds in the same order every time.
++        if (s.accel.gas.size() != sd.top_blases.size()) {
++            build_gas(s.context, sd.blases, sd.top_blases, s.accel,
++                      s.compact_accel);
++        } else {
++            for (size_t k = 0; k < sd.top_blases.size(); ++k) {
++                bool changed = false;
++                for (const ShapeIR &g : sd.blases[sd.top_blases[k]].geoms)
++                    changed |= static_cast<const Shape<Float, Spectrum> *>(g.ctx)->dirty();
++                if (!changed)
++                    continue;
++                MiOptixAccelData one;
++                build_gas(s.context, sd.blases, { sd.top_blases[k] }, one,
++                          s.compact_accel);
++                if (s.accel.gas[k].buffer)
++                    jit_free(s.accel.gas[k].buffer);
++                s.accel.gas[k] = one.gas[0];
++                one.gas.clear();  // now owned by s.accel
++            }
++        }
+         auto &shapegroups = scene->shapegroups();
+         for (size_t i = 0; i < shapegroups.size(); ++i) {
+             auto &sg = shapegroups[i];
+@@ -624,6 +646,11 @@ void OptixAccel<Float, Spectrum>::init(Scene<Float, Spectrum> *scene,
+     // Build the GAS/IAS from the SceneIR already lowered above for the SBT,
+     // so each shape is described only once.
+     optix_rebuild_accel<Float, Spectrum>(scene, state, accel_handle, sd);
++    inst_owner = dr::load<UInt32>(sd.id_owner.data(), sd.id_owner.size());
++    inst_slot  = dr::load<UInt32>(sd.id_slot.data(), sd.id_slot.size());
++    inst_flat  = dr::load<UInt32>(sd.id_flat.data(), sd.id_flat.size());
++    inst_rows  = dr::load<Float>(sd.id_rows.data(), sd.id_rows.size());
++    Shape::instance_rows() = inst_rows;
+ 
+     Log(Info, "OptiX ready. (took %s)", util::time_string((float) timer.value()));
+ }
+@@ -635,6 +662,11 @@ void OptixAccel<Float, Spectrum>::rebuild(
+     SceneIR sd = SceneIRBuilder<Float, Spectrum>::build(scene);
+ 
+     optix_rebuild_accel<Float, Spectrum>(scene, state, accel_handle, sd);
++    inst_owner = dr::load<UInt32>(sd.id_owner.data(), sd.id_owner.size());
++    inst_slot  = dr::load<UInt32>(sd.id_slot.data(), sd.id_slot.size());
++    inst_flat  = dr::load<UInt32>(sd.id_flat.data(), sd.id_flat.size());
++    inst_rows  = dr::load<Float>(sd.id_rows.data(), sd.id_rows.size());
++    Shape::instance_rows() = inst_rows;
+ }
+ 
+ template <typename Float, typename Spectrum>
+@@ -753,10 +785,19 @@ OptixAccel<Float, Spectrum>::ray_intersect_preliminary(
+     pi.prim_uv[1] = dr::reinterpret_array<Single, UInt32>(UInt32::steal(hitobject_out[3]));
+     pi.prim_index = UInt32::steal(hitobject_out[4]);
+     pi.shape      = dr::reinterpret_array<ShapePtr, UInt32>(UInt32::steal(shape_id_idx));
+-    pi.instance   = has_instances ? ShapePtr::steal(hitobject_out[6]) : dr::zeros<ShapePtr>();
+-
+-    // This field is only used by embree, but we still need to initialize it for vcalls
+-    pi.shape_index = dr::zeros<UInt32>();
++    // the instance id names the owning shape and, for an instancer, which of its copies (SceneIR::id_owner / id_slot)
++    if (has_instances) {
++        UInt32 inst_id = UInt32::steal(hitobject_out[6]);
++        // an instancer's copy: its child mesh is the hit shape (one call over shapes, not one per instancer), the instance id
++        // in shape_index names its transform (Shape::instance_rows); an ``instance``: as before, its owner
++        Mask flat      = dr::gather<UInt32>(inst_flat, inst_id, active) != 0u;
++        pi.instance    = dr::select(flat, dr::zeros<ShapePtr>(),
++                                    dr::reinterpret_array<ShapePtr, UInt32>(dr::gather<UInt32>(inst_owner, inst_id, active)));
++        pi.shape_index = dr::select(flat, inst_id, UInt32(0u));   // (only used by embree otherwise)
++    } else {
++        pi.instance    = dr::zeros<ShapePtr>();
++        pi.shape_index = dr::zeros<UInt32>();
++    }
+ 
+     return pi;
+ }
+diff --git a/src/render/shape.cpp b/src/render/shape.cpp
+index d07a4bf..583b00a 100644
+--- a/src/render/shape.cpp
++++ b/src/render/shape.cpp
+@@ -61,6 +61,11 @@ MI_VARIANT Shape<Float, Spectrum>::Shape(const Properties &props)
+ 
+ MI_VARIANT Shape<Float, Spectrum>::~Shape() { }
+ 
++MI_VARIANT mitsuba::DynamicBuffer<Float> &Shape<Float, Spectrum>::instance_rows() {
++    static auto *rows = new mitsuba::DynamicBuffer<Float>();   // (never freed: outlives the JIT at exit)
++    return *rows;
++}
++
+ 
+ MI_VARIANT typename Shape<Float, Spectrum>::PositionSample3f
+ Shape<Float, Spectrum>::sample_position(Float /*time*/, const Point2f & /*sample*/,
+diff --git a/src/shapes/CMakeLists.txt b/src/shapes/CMakeLists.txt
+index e8fe068..5ec43d2 100644
+--- a/src/shapes/CMakeLists.txt
++++ b/src/shapes/CMakeLists.txt
+@@ -16,6 +16,7 @@ add_plugin(linearcurve  linearcurve.cpp)
+ 
+ add_plugin(shapegroup   shapegroup.cpp)
+ add_plugin(instance     instance.cpp)
++add_plugin(instancer    instancer.cpp)
+ add_plugin(merge        merge.cpp)
+ 
+ add_plugin(ellipsoids ellipsoids.cpp)
+diff --git a/src/shapes/instance.cpp b/src/shapes/instance.cpp
+index a2add5e..a93353c 100644
+--- a/src/shapes/instance.cpp
++++ b/src/shapes/instance.cpp
+@@ -153,6 +153,13 @@ public:
+                                                      uint32_t recursion_depth,
+                                                      Mask active) const override {
+         MI_MASK_ARGUMENT(active);
++        if constexpr (dr::is_cuda_v<Float>) {
++            // opticalnav: never called on OptiX (a hit names the child mesh and the instance's id, and
++            // PreliminaryIntersection::compute_surface_interaction applies Shape::instance_rows); kept trivial, since every
++            // call over shapes traces this body, and its call into the group once per instance
++            DRJIT_MARK_USED(ray); DRJIT_MARK_USED(pi); DRJIT_MARK_USED(ray_flags); DRJIT_MARK_USED(recursion_depth);
++            return dr::zeros<SurfaceInteraction3f>();
++        }
+ 
+         const AffineTransform4f& to_world  = m_to_world.value();
+         AffineTransform4f to_object = to_world.inverse();
+@@ -277,7 +284,10 @@ public:
+ private:
+    ref<ShapeGroup_> m_shapegroup;
+ 
+-   MI_TRAVERSE_CB(Base, m_shapegroup)
++   // opticalnav: not the shapegroup (the scene traverses every one, Scene::m_shapegroups): a frozen function's input reached
++   // again by another path is copied, and every instance copied its group's textures once more (PH56's 114 pushed objects
++   // took the server past 20 GB at its first recording; 6 GB without them)
++   MI_TRAVERSE_CB(Base)
+ };
+ 
+ MI_EXPORT_PLUGIN(Instance)
+diff --git a/src/textures/bitmap.cpp b/src/textures/bitmap.cpp
+index 4489423..5d36c0e 100644
+--- a/src/textures/bitmap.cpp
++++ b/src/textures/bitmap.cpp
+@@ -461,7 +461,10 @@ public:
+            ideally keep the data solely as a GPU texture. */
+         rebuild_internals(tensor, true, false);
+ 
+-        m_texture = StoredTexture2f(std::forward<Tensor>(tensor), accel, accel,
++        // opticalnav: not migrated (the tensor kept beside the hardware texture): a migrated texture leaves an undefined
++        // placeholder that a frozen function's traversal allocates anew on every path to it (a 16 MB texture shared by 500
++        // shapes: 8 GB at PH56's first recording); OPTICALNAV keeps the hardware lookup, pays the copy once
++        m_texture = StoredTexture2f(std::forward<Tensor>(tensor), accel, false,
+                                     filter_mode, wrap_mode, srgb);
+     }
+ 
+@@ -513,6 +516,8 @@ public:
+                 return interpolate_1(si, active);
+             else if constexpr (is_spectral_v<Spectrum>)
+                 return interpolate_spectral(si, active);
++            else if constexpr (is_rgbn_v<Spectrum>)  // near-infrared lane: the luminance (see rgb2nir)
++                return rgb_to_color<UnpolarizedSpectrum>(interpolate_3(si, active));
+             else
+                 return interpolate_3(si, active);
+         }

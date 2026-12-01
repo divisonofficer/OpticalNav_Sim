@@ -118,6 +118,11 @@ class Drive(Spec):
         if ground.heights is None:
             state.collided = False
             return pose
+        step = getattr(self, "step_m", None)
+        if step is not None and step > ground.step:   # this robot climbs more than the ground's default (step_m)
+            import copy
+            ground = copy.copy(ground)
+            ground.step = float(step)
         yaw = math.radians(pose.rpy_deg[2])
         c, s = math.cos(yaw), math.sin(yaw)
         points = np.asarray(self.contacts(), dtype=np.float64)
@@ -188,6 +193,7 @@ class WheeledDrive(Drive):
     wheel_width: float = 0.05
     size: tuple = (0.6, 0.5, 0.3)       # length, width, height of the body, m
     clearance: float = 0.05
+    step_m: float | None = None         # the highest rise its wheels take (a kerb, a mat); None: the ground's (Ground.step)
     kerb_mass: float = 20.0             # kg
     payload: float = 0.0                # kg carried (hw.config adds what is mounted)
     max_payload: float | None = None    # kg, the maker's limit

@@ -83,6 +83,7 @@ class RangerMini2(FourWheelSteering):
     wheel_width: float = 0.07           # estimate
     size: tuple = (0.738, 0.500, 0.338)
     clearance: float = 0.107
+    step_m: float | None = 0.05         # the rise its 0.1 m wheels take (estimate: the manual gives none; to be measured)
     kerb_mass: float = 64.5             # kg
     payload: float = 12.0               # kg carried (estimate of a mast with cameras)
     max_payload: float | None = 80.0

@@ -274,6 +274,9 @@ class Session:
         # unpolarized: two scenes on the GPU), "unified" all polarized (one scene); off, every camera unpolarized
         self.polar_cameras = "unified"
         self.render_on = True             # False: the editor's own view is not rendered (configure "editor_render"): its last picture stays
+        # the editor camera's view: "render" (the render engine's: Mitsuba, Cycles or the raster preview) or "solid" (drawn
+        # in this process from the scene's files on a thread of its own: never queued behind the render server's work)
+        self.editor_view = "render"
         self.pages_seen = False           # a page has connected: from then on, a view nobody watches is not rendered again
         self.cam_now = (0.0, 0.0, 1.5, 0.0, 0.0)  # the editor camera: x, y, height, heading, elevation (set by every move)
         self.rec_busy = False             # a recording renders (robot_record): it moves the camera itself
@@ -640,6 +643,11 @@ class Session:
         if "flash_scale" in settings:
             self.sim.setFlashScale(float(settings["flash_scale"]))
             restart = True
+        if "light_scale" in settings:  # {"scene"?, "id", "factor"}: one light dimmed, brightened or off (a click on a lamp)
+            ls = dict(settings["light_scale"])
+            self.sim.setLightScale(str(ls.get("scene") or self.sim._split(self.sim.getState()[0].scanId)[0]), str(ls["id"]),
+                                   None if ls.get("factor") is None else float(ls["factor"]))
+            restart = True
         if "flash_offset" in settings:  # [right, up(, forward)] m from the dataset's flash (MatterSim.setFlashOffset)
             self.sim.setFlashOffset(*(float(v) for v in settings["flash_offset"]))
             restart = True
@@ -649,12 +657,27 @@ class Session:
         if "rr_depth" in settings:  # 0: Mitsuba's 5 (MatterSim.setRussianRouletteDepth)
             self.sim.setRussianRouletteDepth(int(settings["rr_depth"]))
             restart = True
-        if "renderer" in settings:  # "path", "raster" or "cycles" (MatterSim.setRenderer)
-            self.sim.setRenderer(str(settings["renderer"]))
+        if "renderer" in settings:  # "path", "raster" or "cycles" (MatterSim.setRenderer); "solid": the editor's Solid view
+            if str(settings["renderer"]) == "solid":
+                self.editor_view = "solid"
+            else:
+                self.sim.setRenderer(str(settings["renderer"]))
+                self.editor_view = "render" if "editor_view" not in settings else self.editor_view
             restart = True
-        if "solid_filter" in settings:  # the Solid preview's filter (MatterSim.setSolidFilter; None: none)
-            self.sim.setSolidFilter(settings["solid_filter"])
+        if "editor_view" in settings:   # "render" or "solid": what the editor camera shows (not a render engine)
+            if settings["editor_view"] not in ("render", "solid"):
+                raise ValueError("editor_view is 'render' or 'solid'")
+            self.editor_view = str(settings["editor_view"])
+            if self.sim.renderer == "solid":   # an old setting: the engine back to Mitsuba
+                self.sim.setRenderer("path")
             restart = True
+        if "solid_filter" in settings:  # the view filter (MatterSim.setSolidFilter; None: none): laid over the editor's
+            self.sim.setSolidFilter(settings["solid_filter"])   # picture (filter_png), whatever draws it
+            restart = True
+        if "filter_opacity" in settings:   # how strongly the filter is laid over another renderer's picture
+            self.filter_opacity = min(max(float(settings["filter_opacity"]), 0.0), 1.0)
+        if "show_selection" in settings:   # the selection's outline over the view (off: the selection tab still reads)
+            self.show_selection = bool(settings["show_selection"])
         if "raster_aa" in settings:  # MatterSim.setRasterAntialiasing
             self.sim.setRasterAntialiasing(str(settings["raster_aa"]))
             restart = True
@@ -777,7 +800,8 @@ class Session:
                 "bands": sim.bands, "flash_band": sim.flash_band, "nir": dict(sim.nir), "lighting": sim.lighting, "lamps": sim.lamps,
                 "flash_scale": sim.flash_scale, "flash_offset": list(sim.flash_offset), "max_depth": sim.max_depth, "rr_depth": sim.rr_depth,
                 "renderer": sim.renderer, "raster_aa": sim.raster_aa, "caustics": sim.caustics, "nir_range": list(sim.nir_range), "active_split": sim.active_split,
-                "mirrors": dict(sim.mirrors) if sim.mirrors is not None else None}
+                "mirrors": dict(sim.mirrors) if sim.mirrors is not None else None,
+                "light_scale": dict(getattr(sim, "light_scales", {}).get(scene, {}))}
         if sim.renderer == "solid" and getattr(sim, "solid_filter", None):
             view["solid_filter"] = sim.solid_filter
         if self.robot is not None:
@@ -786,6 +810,8 @@ class Session:
                 self.follow = None
             drawn = sim.renderer in ("path", "raster", "solid")   # Cycles draws no robot
             bodies = self.robot.bodies(scene) if drawn else []
+            if drawn and not bodies and hasattr(self.robot, "parked_bodies"):   # not placed here (yet): its bodies parked
+                bodies = self.robot.parked_bodies(scene)   # under the scene, so placing it later finds that scene loaded
             if bodies:
                 view["bodies"] = bodies
             pushed = self.robot.objects(scene) if drawn and hasattr(self.robot, "objects") else {}   # hw.physics
@@ -854,7 +880,7 @@ class Session:
         return int(max(base, min(want, left - left % base))) if left >= base else int(base)
 
     def _wants_pass(self) -> bool:
-        if self.view is None or self.error or self.inflight >= self.depth or not self.render_on:
+        if self.view is None or self.error or self.inflight >= self.depth or not self.render_on or self.editor_view == "solid":
             return False
         if self.issued == 0:
             return True
@@ -993,8 +1019,10 @@ class Session:
     def _preview_due(self) -> float | None:
         """Under ``cv``: 0 when the current camera should be previewed now, else seconds until it may be (None: not)."""
         v = self.view
-        if v is None or not self.render_on or v.get("renderer", "path") == "solid" or self.preview_gen == self.gen:
+        if v is None or not self.render_on or self.preview_gen == self.gen:
             return None
+        if self.editor_view == "solid":   # the Solid view: every camera, drawn here at once
+            return 0.0
         if self.frame_meta.get("frame_gen") == self.gen and not self.frame_meta.get("preview"):
             return None   # the engine showed this camera
         if self.engine_live != (v["scan"], v.get("renderer", "path")):
@@ -1019,11 +1047,12 @@ class Session:
                 gen, view = self.gen, dict(self.view)
                 self.preview_gen = gen
             started = time.perf_counter()
+            solid_view = self.editor_view == "solid"
             try:
                 from . import pack_solid
                 solid = pack_solid.for_scene(self.scene_dir(view["scan"]))
                 film, z = solid.render(np.asarray(view["camera_to_world"], dtype=np.float64), view["width"], view["height"],
-                                       view["hfov_deg"])
+                                       view["hfov_deg"], extra=self._robot_meshes(view))
             except Exception as exc:  # noqa: BLE001 - no preview (no GPU here, a scene file not written yet): the engine's frame comes
                 note = f"{type(exc).__name__}: {exc}"
                 if note != self.preview_note:
@@ -1032,9 +1061,30 @@ class Session:
                 continue
             wall = time.perf_counter() - started
             one = {"s0": np.ascontiguousarray(film[..., :3]), "nir_s0": np.ascontiguousarray(film[..., 3])}
+            # the Solid view's frames are the editor's own (final), the preview's stand in until the engine's
             self._publish({"gen": gen, "view": dict(view, renderer="solid", spp=1), "one": one, "depth": z, "started": started,
                            "wall": wall, "timing": {"render_s": wall, "wait_s": wall}, "server_s": wall, "denoised": True,
-                           "preview": True})
+                           "preview": not solid_view, "solid_view": solid_view})
+
+    def _robot_meshes(self, view: dict) -> list:
+        """The robot's links as placed in ``view`` (its ``bodies``), for the Solid drawing: [] without a robot or for
+        parked bodies (1000 m under the scene)."""
+        bodies = [b for b in (view.get("bodies") or ()) if all(np.asarray(m).reshape(4, 4)[1, 3] > -500.0
+                                                                for m in b["links"].values())]
+        world = getattr(self.robot, "world", None) if self.robot is not None else None
+        if not bodies or world is None:
+            return []
+        try:
+            from . import pack_solid
+            # the model as registered with the render server (client.register_body: origins as lists), so the same files
+            plain = lambda v: {k: (np.asarray(x).tolist() if k == "origin" else list(x) if isinstance(x, tuple) else x)
+                               for k, x in v.items()}
+            descriptors = {name: {"links": {link: [plain(v) for v in vs] for link, vs in links.items()}}
+                           for name, links in getattr(world, "_models", {}).values() if links}
+            return pack_solid.placed_meshes(bodies, descriptors)
+        except Exception as exc:  # noqa: BLE001 - the scene without the robot rather than nothing
+            print(f"[preview] robot meshes: {type(exc).__name__}: {exc}", flush=True)
+            return []
 
     def _publish(self, job: dict) -> None:
         made = time.perf_counter()
@@ -1173,8 +1223,9 @@ class Session:
                    "lights": sim.lights, "env": sim.env, "envmaps": self.envmaps,
                    "bands": sim.bands, "flash_band": sim.flash_band, "nir_available": self.nir_available, "bands_here": self.bands_here(),
                    "lighting": sim.lighting, "lamps": sim.lamps, "flash_scale": sim.flash_scale,
-                   "flash_offset": list(sim.flash_offset), "mirrors": sim.mirrors, "max_depth": sim.max_depth, "rr_depth": sim.rr_depth,
-                   "render_mode": sim.renderer, "raster_aa": sim.raster_aa, "solid_filter": getattr(sim, "solid_filter", None), "caustics": sim.caustics, "nir_range": list(sim.nir_range), "server_info": self.server_info,
+                   "flash_offset": list(sim.flash_offset), "mirrors": sim.mirrors, "light_scales": getattr(sim, "light_scales", {}), "max_depth": sim.max_depth, "rr_depth": sim.rr_depth,
+                   "render_mode": sim.renderer, "raster_aa": sim.raster_aa, "solid_filter": getattr(sim, "solid_filter", None), "filter_opacity": getattr(self, "filter_opacity", 0.45),
+                   "show_selection": getattr(self, "show_selection", True), "editor_view": self.editor_view, "caustics": sim.caustics, "nir_range": list(sim.nir_range), "server_info": self.server_info,
                    "active_split": sim.active_split, "polarization": self.polarization, "polar_cameras": self.polar_cameras, "modes": self.modes,
                    "editor_render": self.render_on, "auto_exposure": self.auto_tone, "physics_applying": getattr(self, "physics_applying", None),
                    "has_frame": bool(self.frame_meta),
@@ -1541,6 +1592,12 @@ class Session:
                "shape_size_m": [round(float(v), 3) for v in np.abs(np.array(self.sim_from_scene(hi - lo)))],
                "shape_triangles": int((solid.tri_shape == tri["shape"]).sum())}
         self.selected = {"kind": "shape", "scene": r["scene"], "shape": tri["shape"]}
+        # the lights there (a lamp's glowing part, its housing, a spot light inside it): each can be switched or dimmed
+        with contextlib.suppress(Exception):
+            own = getattr(self.sim, "light_scales", {}).get(r["scene"], {})
+            lights = self.sim._client.lights(r["scene"], [float(v) for v in r["point"]], 1.5 if sh["emitter"] else 1.0)
+            if lights:
+                out["lights"] = [{**lt, "factor": float(own.get(lt["id"], 1.0))} for lt in lights]
         if part >= 0:
             pr = index["parts"][part]
             out["part"] = {"id": pr["id"], "label": pr["label"], "material": pr["material"]}
@@ -1550,6 +1607,38 @@ class Session:
                 out["flags"] = self.object_flags(r["scene"])
                 self.selected = {"kind": "object", "scene": r["scene"], "object": int(pr["object"]), "shape": tri["shape"]}
         return out
+
+    def filter_png(self, frame_id) -> bytes | None:
+        """The view filter (solid_filters) over a shown frame of another renderer (the path tracer, Cycles, the raster
+        preview): RGBA PNG of its size, the filter's colours where it marks something at ``filter_opacity``, their
+        edges drawn solid. None: no filter, or the Solid preview draws it in its own picture."""
+        name = getattr(self.sim, "solid_filter", None)
+        view = self._view_now()
+        if not name or view is None or self.sim.renderer == "solid":
+            return None
+        from PIL import Image
+        scene, c2w, w, h, hfov = self._shown_camera(frame_id)
+        v = dict(view, renderer="solid", solid_filter=name, solid_overlay=True, camera_to_world=c2w.tolist(), width=w,
+                 height=h, hfov_deg=hfov, spp=1, seed=0, denoise=False, preview=False, mode="polar", raster_aa="off",
+                 bands="rgb")
+        out = self._client().render([v], "float32")[0]
+        lin = np.asarray(out.get("s0", out.get("radiance")), np.float32)[..., :3]
+        on = lin.max(axis=-1) > 0.0
+        srgb = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(np.clip(lin, 0, 1), 1 / 2.4) - 0.055)
+        # edges: where what is marked (or its colour) changes, at full strength; inside, the opacity asked
+        q = np.round(srgb * 31).astype(np.int32) * on[..., None]
+        key = q[..., 0] * 1024 + q[..., 1] * 32 + q[..., 2]
+        edge = np.zeros_like(on)
+        edge[:, 1:] |= key[:, 1:] != key[:, :-1]
+        edge[1:, :] |= key[1:, :] != key[:-1, :]
+        edge &= on | np.roll(on, 1, 0) | np.roll(on, 1, 1)
+        a = np.where(on, float(getattr(self, "filter_opacity", 0.45)), 0.0)
+        a = np.where(edge, 0.95, a)
+        rgba = np.concatenate([np.clip(srgb, 0, 1), a[..., None]], -1)
+        rgba[edge & ~on] = [1.0, 1.0, 1.0, 0.95]
+        buf = io.BytesIO()
+        Image.fromarray(np.rint(rgba * 255).astype(np.uint8), "RGBA").save(buf, "PNG", compress_level=1)
+        return buf.getvalue()
 
     def selection_png(self, frame_id) -> bytes | None:
         """The selection outlined over a shown frame (RGBA PNG of its size): an object's or shape's pixels edged and
@@ -1984,6 +2073,11 @@ def make_handler(session: Session, token: str | None = None, robot=None):
                     return self._send(200, Path(bird["path"]).read_bytes(), "image/png")
                 if parts == ["api", "physics", "flags"]:   # ?scene=: decisions set by hand, and whether they wait
                     return self._json(200, session.object_flags(q["scene"]))
+                if parts == ["api", "filter.png"]:   # ?frame=: the view filter laid over that frame (204: none)
+                    png = session.filter_png(q.get("frame"))
+                    if png is None:
+                        return self._send(204, b"", "image/png")
+                    return self._send(200, png, "image/png", {"Cache-Control": "no-store"})
                 if parts == ["api", "selection.png"]:   # ?frame=: the selected object outlined over that frame (204: none)
                     png = session.selection_png(q.get("frame"))
                     if png is None:
@@ -2180,6 +2274,11 @@ def _ray_box(eye: np.ndarray, ray: np.ndarray, box: dict, to_scene) -> float | N
 
 
 def main() -> int:
+    # The Solid view's drawing is ~50 small GPU steps launched from Python; with the robot's sensor workers busy in this
+    # process (their readings, JPEGs, point clouds) each step waited up to the interpreter's 5 ms switch interval for the
+    # GIL (a 22 ms frame took ~100 ms). A shorter interval hands it over sooner.
+    import sys
+    sys.setswitchinterval(float(os.environ.get("OPTICALNAV_SWITCH_INTERVAL_S", "0.0005")))
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--pack", type=Path, action="append", default=[],
                     help="scene pack (repeatable, as the render server's): graphs are read from the first one's "
@@ -2249,7 +2348,7 @@ def main() -> int:
     session.mode_bands = dict(info.get("mode_bands") or {m: (["rgb", "nir"] if m == "polar" else ["rgb"]) for m in session.modes})
     session.polarization = "rgb" not in session.modes   # off by default: unpolarized RGB+NIR, one scene, fast
     from .robot_view import RobotSession
-    robot = RobotSession(sim._client.url, args.rig_calibration, config=args.robot)  # the robot a page puts into the scene it shows
+    robot = RobotSession(sim._client.url, args.rig_calibration, config=args.robot, remember=True)  # the robot a page puts into the scene it shows
     session.attach_robot(robot)
     httpd = ThreadingHTTPServer((args.host, args.port), make_handler(session, args.token, robot))
     resident = [r[0] for r in info.get("resident", [])]
