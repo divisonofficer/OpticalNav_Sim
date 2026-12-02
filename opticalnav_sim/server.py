@@ -631,6 +631,10 @@ GLASS_NEE = os.environ.get("OPTICALNAV_GLASS_NEE", "0") != "0"
 FAR_ALBEDO = os.environ.get("OPTICALNAV_FAR_ALBEDO", "1") != "0"
 FAR_ALBEDO_M = tuple(float(v) for v in os.environ.get("OPTICALNAV_FAR_ALBEDO_M", "1,10").split(","))
 SECONDARY_LOD = os.environ.get("OPTICALNAV_SECONDARY_LOD", "0") != "0"   # off: its cyclestex side took recordings past 20 GB
+# Denoiser guides: a denoised view also gets its first surfaces' diffuse albedo and normals (one ray a pixel, noiseless;
+# Resident.guide_images) for the OptiX denoiser, which then tells texture and edges from noise the same way in every
+# frame (without them a 16 spp frame's texture came out smeared differently from frame to frame).
+DENOISE_GUIDES = os.environ.get("OPTICALNAV_DENOISE_GUIDES", "1") != "0"
 RIS_CANDIDATES = int(os.environ.get("OPTICALNAV_RIS", "0"))   # off by default: on PH56 (sky-lit, lamps near walls) only 5-10% less noise
 FREEZE_DEBUG = os.environ.get("OPTICALNAV_FREEZE_DEBUG", "0") != "0"   # name what changed when a replay records
 # Settling (Resident._absorb) leaves the sky map alone: its first change after a recording records the render again
@@ -2959,12 +2963,9 @@ class Resident:
         self.fov, self.size, self.pose = float(hfov_deg), (int(width), int(height)), pose
         return {"traverse_s": t1 - t0, "update_s": t2 - t1, "scene_update_s": time.perf_counter() - t2}
 
-    def depth_image(self, c2w: np.ndarray, width: int, height: int, hfov_deg: float):
-        """Queue the depth (m along the view axis; 0 where a ray leaves the scene) through each pixel's centre of
-        the camera ``c2w``, against the scene as the last launch left it (hidden shapes, mirrors). One ray a pixel,
-        no antialiasing. The pixel directions are cached per size; the camera goes in as opaque values, so every
-        frame replays the same kernel. Returns a Dr.Jit array scheduled on the GPU (read it with np.array)."""
-        import drjit as dr
+    def _pixel_dirs(self, width: int, height: int, hfov_deg: float) -> None:
+        """Cache the unit camera-space directions through each pixel's centre (self._depth_dirs) and their depth per
+        metre (self._depth_inv) for this size and field of view."""
         mi = self.mi
         key = (int(width), int(height), round(float(hfov_deg), 6))
         if getattr(self, "_depth_key", None) != key:
@@ -2977,6 +2978,15 @@ class Resident:
                                 for a in (uu * inv, vv * inv, -inv)]
             self._depth_inv = mi.Float(np.ascontiguousarray(inv.ravel(), dtype=np.float32))
             self._depth_key = key
+
+    def depth_image(self, c2w: np.ndarray, width: int, height: int, hfov_deg: float):
+        """Queue the depth (m along the view axis; 0 where a ray leaves the scene) through each pixel's centre of
+        the camera ``c2w``, against the scene as the last launch left it (hidden shapes, mirrors). One ray a pixel,
+        no antialiasing. The pixel directions are cached per size; the camera goes in as opaque values, so every
+        frame replays the same kernel. Returns a Dr.Jit array scheduled on the GPU (read it with np.array)."""
+        import drjit as dr
+        mi = self.mi
+        self._pixel_dirs(width, height, hfov_deg)
         m = np.asarray(c2w, dtype=np.float64)
         r = [[dr.opaque(mi.Float, float(m[i, j])) for j in range(3)] for i in range(3)]
         cx, cy, cz = self._depth_dirs
@@ -2997,6 +3007,49 @@ class Resident:
         z = dr.select(valid, t * self._depth_inv, 0.0)
         dr.schedule(z)
         return z
+
+    def guide_images(self, c2w: np.ndarray, width: int, height: int, hfov_deg: float):
+        """Queue the denoiser's guides for the camera ``c2w``: (albedo, normals), each a flat H*W*3 Dr.Jit array: the
+        diffuse reflectance of the BSDF the ray through each pixel's centre meets first (its procedural textures too)
+        and that surface's shading normal in world space (0 where the ray leaves the scene). A frozen function (the
+        BSDF call is traced once; the camera goes in as opaque values)."""
+        import drjit as dr
+        mi = self.mi
+        self._pixel_dirs(width, height, hfov_deg)
+        key = (int(width), int(height))
+        frozen = self.__dict__.setdefault("_guide_frozen", {})
+        if key not in frozen:
+            def guides(scene, cx, cy, cz, r, o):
+                d = mi.Vector3f(*(r[i][0] * cx + r[i][1] * cy + r[i][2] * cz for i in range(3)))
+                si = scene.ray_intersect(mi.Ray3f(mi.Point3f(*o), d), ray_flags=mi.RayFlags.All, coherent=True)
+                valid = si.is_valid()
+                bsdf = si.bsdf()
+                a = bsdf.eval_diffuse_reflectance(si, valid)
+                a = mi.unpolarized_spectrum(a) if mi.is_polarized else a
+                n = si.sh_frame.n
+                # the default eval_diffuse_reflectance is the BSDF towards the normal times pi: a glossy peak (25 on a
+                # rough conductor) is clipped to white
+                albedo = [dr.select(valid, dr.clip(a[k], 0.0, 1.0), 0.0) for k in range(3)]
+                normal = [dr.select(valid, n[k], 0.0) for k in range(3)]
+                return albedo, normal
+            frozen[key] = static_cache(dr.freeze(guides, backend=dr.JitBackend.CUDA, auto_opaque=False,
+                                                 warn_after=FREEZE_WARN_AFTER))
+        m = np.asarray(c2w, dtype=np.float64)
+        r = [[dr.opaque(mi.Float, float(m[i, j])) for j in range(3)] for i in range(3)]
+        o = [dr.opaque(mi.Float, float(m[i, 3])) for i in range(3)]
+        n_before = getattr(frozen[key], "n_recordings", 0)
+        albedo, normal = frozen[key](self.scene, *self._depth_dirs, r, o)
+        if getattr(frozen[key], "n_recordings", 0) > n_before:
+            trim_jit_tables("denoiser guides")
+        # interleaved H*W*3 as the denoiser's tensors want them
+        a = dr.zeros(mi.Float, 3 * dr.width(albedo[0]))
+        nn = dr.zeros(mi.Float, 3 * dr.width(normal[0]))
+        idx = dr.arange(mi.UInt32, dr.width(albedo[0])) * 3
+        for k in range(3):
+            dr.scatter(a, albedo[k], idx + k)
+            dr.scatter(nn, normal[k], idx + k)
+        dr.schedule(a, nn)
+        return a, nn
 
     LIDAR_BOUNCES = 3        # a LiDAR ray follows mirrors and glass this many surfaces deep (lidar_image)
     LIDAR_GLASS_T = 0.92     # what one glass surface lets through (Fresnel at normal incidence, n = 1.5)
@@ -4687,22 +4740,36 @@ class Renderer:
             self.dr.flush_malloc_cache()
             return Resident(*args, **kwargs)
 
-    def _denoise(self, mode: str, img: np.ndarray) -> np.ndarray:
+    def _denoise(self, mode: str, img: np.ndarray, guide: tuple | None = None) -> np.ndarray:
         """OptiX AI denoiser on one non-negative HxWx3 radiance image (runs on the mode's worker), lone fireflies
-        brought down to their neighbours first (despeckle): the denoiser keeps an isolated bright pixel as a feature."""
+        brought down to their neighbours first (despeckle): the denoiser keeps an isolated bright pixel as a feature.
+        ``guide``: (albedo HxWx3, world normals HxWx3, camera-to-world 4x4) of the view (Resident.guide_images)."""
+        mi = self.mi
         img = despeckle(np.clip(np.nan_to_num(img), 0.0, None))
         h, w = img.shape[:2]
-        key = (mode, w, h)
+        noisy = mi.TensorXf(np.ascontiguousarray(np.clip(np.nan_to_num(img), 0.0, None), dtype=np.float32))
+        if guide is None:
+            key = (mode, w, h)
+            if key not in self.denoisers:
+                self.denoisers[key] = mi.OptixDenoiser(input_size=mi.ScalarVector2u(w, h))
+            return np.array(self.denoisers[key](noisy))[:, :, :3]
+        albedo, normals, c2w = guide
+        key = (mode, w, h, "guides")
         if key not in self.denoisers:
-            self.denoisers[key] = self.mi.OptixDenoiser(input_size=self.mi.ScalarVector2u(w, h))
-        noisy = self.mi.TensorXf(np.ascontiguousarray(np.clip(np.nan_to_num(img), 0.0, None), dtype=np.float32))
-        return np.array(self.denoisers[key](noisy))[:, :, :3]
+            self.denoisers[key] = mi.OptixDenoiser(input_size=mi.ScalarVector2u(w, h), albedo=True, normals=True)
+        m = np.asarray(c2w, np.float64)
+        eye, fwd, up = m[:3, 3], -m[:3, 2], m[:3, 1]
+        # the normals into the frame of a Mitsuba camera at this pose (what the denoiser expects of to_sensor)
+        to_sensor = mi.ScalarTransform4f().look_at(origin=eye.tolist(), target=(eye + fwd).tolist(), up=up.tolist()).inverse()
+        out = self.denoisers[key](noisy, albedo=mi.TensorXf(np.ascontiguousarray(albedo, np.float32)),
+                                  normals=mi.TensorXf(np.ascontiguousarray(normals, np.float32)), to_sensor=to_sensor)
+        return np.array(out)[:, :, :3]
 
-    def _denoise_stokes(self, mode: str, s0, s1, s2) -> tuple:
+    def _denoise_stokes(self, mode: str, s0, s1, s2, guide: tuple | None = None) -> tuple:
         """An intensity denoiser cannot take signed S1/S2: denoise what linear polarizers at 0/90/45/135
         degrees would see, then recombine (S3 stays as given)."""
-        i0, i90 = self._denoise(mode, (s0 + s1) / 2), self._denoise(mode, (s0 - s1) / 2)
-        i45, i135 = self._denoise(mode, (s0 + s2) / 2), self._denoise(mode, (s0 - s2) / 2)
+        i0, i90 = self._denoise(mode, (s0 + s1) / 2, guide), self._denoise(mode, (s0 - s1) / 2, guide)
+        i45, i135 = self._denoise(mode, (s0 + s2) / 2, guide), self._denoise(mode, (s0 - s2) / 2, guide)
         return (i0 + i90 + i45 + i135) / 2, i0 - i90, i45 - i135
 
     def denoise_images(self, arrays: dict) -> dict:
@@ -4987,6 +5054,11 @@ class Renderer:
             else:  # batch sensor: completes here
                 batch = {b: [resident.render_many(cams, width, height, hfovs or hfov, spp, seed, p, follow, look)
                              for p in passes] for b, look in looks.items()}
+            # the denoiser's guides (DENOISE_GUIDES, Resident.guide_images) for a single view, queued behind its passes
+            guides = [resident.guide_images(cams[0], width, height, hfov)] \
+                if denoise and DENOISE_GUIDES and len(cams) == 1 and hasattr(resident, "guide_images") else None
+            if guides is not None:
+                self.dr.eval(*guides[0])
             # each view's depth (Resident.depth_image), queued behind its passes: the scene as they rendered it
             depths = [resident.depth_image(c, width, height, (hfovs or [hfov] * len(cams))[n])
                       for n, c in enumerate(cams)] if depth else None
@@ -5009,6 +5081,10 @@ class Renderer:
                 for b in breakdowns:
                     for k, v in b.items():
                         parts[k] = parts.get(k, 0.0) + v
+                guide_maps = None if guides is None else [
+                    (np.array(a, dtype=np.float32).reshape(int(height), int(width), 3),
+                     np.array(n, dtype=np.float32).reshape(int(height), int(width), 3), np.asarray(cams[0], np.float64))
+                    for a, n in guides]
                 depth_maps = None if depths is None else [
                     z.result() if hasattr(z, "result") else np.array(z, dtype=np.float32).reshape(int(height), int(width))
                     for z in depths]
@@ -5030,7 +5106,7 @@ class Renderer:
                     dual = bands_out.pop(2)
                     bands_out[0] = [[v[:, m:m + int(width)] for v in views] for views in dual]
                     bands_out[1] = [[v[:, wm + m:wm + m + int(width)] for v in views] for views in dual]
-                outs, *rest = self._assemble(key, cams, bands_out, parts, render_s)
+                outs, *rest = self._assemble(key, cams, bands_out, parts, render_s, guide_maps)
                 for out, z in zip(outs, depth_maps or []):
                     out["depth"] = z
                 return (outs, *rest)
@@ -5149,7 +5225,8 @@ class Renderer:
                 breakdown[k] = breakdown.get(k, 0.0) + v
         return (img, breakdown, *handles[0][2:])   # (a crop: every pass of a view renders the same way)
 
-    def _assemble(self, key: tuple, cams: list, per_band: dict, parts: dict, render_s: float) -> tuple:
+    def _assemble(self, key: tuple, cams: list, per_band: dict, parts: dict, render_s: float,
+                  guides: list | None = None) -> tuple:
         scan, variant, mode, width, height, hfov, spp, seed, denoise = key[:9]
         t1 = time.perf_counter()
         kernels = {"kernels": 0, "codegen_s": 0.0, "compile_s": 0.0, "gpu_s": 0.0}
@@ -5164,6 +5241,7 @@ class Renderer:
         outs = []
         for i in range(len(cams)):
             out = {}
+            guide = guides[i] if guides else None
             if 1 in per_band:  # near-infrared: the luminance of the band's (grey-material) render
                 passes = [views[i] for views in per_band[1]]
                 if mode == "rgb":
@@ -5183,7 +5261,7 @@ class Renderer:
                 # one pass: its R, G, B as they are (the reply's dtype conversion makes the one copy); several: summed
                 out["radiance"] = passes[0][:, :, :3] if len(passes) == 1 else sum(p[:, :, :3] for p in passes)
                 if denoise:
-                    out["radiance"] = self._denoise(mode, out["radiance"])
+                    out["radiance"] = self._denoise(mode, out["radiance"], guide)
             else:
                 rgb, s0, s1, s2, s3 = stokes.split_channels(passes[0])
                 for extra in passes[1:]:  # active = passive (path) + flash (path_nocaustics), linear Stokes sum
@@ -5191,7 +5269,7 @@ class Renderer:
                     s0, s1, s2, s3 = s0 + f0, s1 + f1, s2 + f2, s3 + f3
                     rgb = s0
                 if denoise:
-                    s0, s1, s2 = self._denoise_stokes(mode, s0, s1, s2)
+                    s0, s1, s2 = self._denoise_stokes(mode, s0, s1, s2, guide)
                     rgb = s0
                 out.update({"rgb_src": rgb, "s0": s0, "s1": s1, "s2": s2, "s3": s3})
             outs.append(out)

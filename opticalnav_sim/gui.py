@@ -244,7 +244,7 @@ STILL_S = 0.06
 # The denoiser runs on a picture of at least this many samples. With the film's box filter (server.RFILTER) a 16 or 32 spp
 # picture denoised into blotches (the noise left is coarse and the network smooths it into flat patches); from 64 spp
 # on it is clean. Below, the raw mean is shown (fireflies held back).
-DENOISE_MIN_SPP = 64
+DENOISE_MIN_SPP = int(os.environ.get("OPTICALNAV_DENOISE_MIN_SPP", "64"))
 # Temporal reuse (live view, path tracer): a new camera's first pass starts from the last camera's mean reprojected
 # through both depths (pixels whose surface the old camera saw at the same distance), counted as at most this many
 # samples; pixels the old camera did not see start from the pass alone. A moving camera then shows ~16 spp of its own
@@ -260,6 +260,16 @@ DENOISE_MIN_SPP = 64
 # to the new pass alone was worse (0.33 -> 0.39 .. 0.45).
 TEMPORAL_SPP = int(os.environ.get("OPTICALNAV_TEMPORAL_SPP", "48"))
 TEMPORAL_GAMMA = float(os.environ.get("OPTICALNAV_TEMPORAL_GAMMA", "1.0"))
+# A moving camera's denoised picture (one pass each, OPTICALNAV_DENOISE_MIN_SPP at or under the pass spp) mixed with
+# the last picture shown, reprojected through both depths and held within 2 local standard deviations of the new one, at
+# this share: each frame's denoiser leaves its own low-frequency blotches, which crawl ("wobble") as the camera moves.
+# PH56 walk, guided denoise; crawl = how much the error against an exact 2048 spp render changes frame to frame (warped):
+#   16 spp: crawl 0.060 -> 0.047 at 0.3 (error 0.067 -> 0.068); 0.5: 0.050, error 0.083 (detail smeared).
+#   128 spp: crawl 0.024 -> 0.027, error 0.024 -> 0.031: the reprojection's own blur costs more than the little left to
+#   hide, so pictures of DENOISED_TAA_MAX_SPP samples or more are shown as denoised. 0: off.
+DENOISED_TAA = float(os.environ.get("OPTICALNAV_DENOISED_TAA", "0.3"))
+DENOISED_TAA_MAX_SPP = int(os.environ.get("OPTICALNAV_DENOISED_TAA_MAX_SPP", "64"))
+DENOISED_TAA_GAMMA = 2.0
 TEMPORAL_DEPTH_TOL = 0.02   # relative depth difference of a pixel's surface in the two cameras still taken as the same
 CYCLES_MAX_PASS_SPP = 512   # a Cycles call: ~38 ms of its own (session, scene sync, the EXR) + ~1.9 ms a sample at 512 x 384
 PANE_BANDS = ("rgb", "r", "g", "b", "nir")  # rgb: colour image, luminance polarization (the dataset's)
@@ -409,6 +419,7 @@ class Session:
         self.robust = bool(robust)             # fireflies held back (robust_mean), else the plain mean
         self.temporal = TEMPORAL_SPP > 0       # a new camera starts from the last one's picture (reproject)
         self._history: dict | None = None      # the last camera's sums, depth and view (under _acc_lock)
+        self._shown = None                     # the last denoised moving picture (DENOISED_TAA): images, depth, view
         self._depth_now = None                 # the current camera's depth, from its passes (under _acc_lock)
         self.auto = True                  # accumulate while the camera stays put
         self.error = ""
@@ -952,7 +963,7 @@ class Session:
         view = {"scan": scene, "variant": variant, "camera_to_world": c2w, "width": sim.width, "height": sim.height,
                 "hfov_deg": sim._hfov_deg(sim.width, sim.height), "spp": self.pass_spp, "mode": mode,
                 "denoise": False, "preview": False, "s3": False,
-                "depth": self.wants_depth() or (self.temporal and sim.renderer == "path"), "lights": sim.lights, "env": dict(sim.env),
+                "depth": self.wants_depth() or ((self.temporal or DENOISED_TAA > 0) and sim.renderer == "path"), "lights": sim.lights, "env": dict(sim.env),
                 "bands": sim.bands, "flash_band": sim.flash_band, "nir": dict(sim.nir), "lighting": sim.lighting, "lamps": sim.lamps,
                 "flash_scale": sim.flash_scale, "flash_offset": list(sim.flash_offset), "max_depth": sim.max_depth, "rr_depth": sim.rr_depth,
                 "renderer": sim.renderer, "raster_aa": sim.raster_aa, "caustics": sim.caustics, "nir_range": list(sim.nir_range), "active_split": sim.active_split,
@@ -1300,6 +1311,34 @@ class Session:
             print(f"[preview] robot meshes: {type(exc).__name__}: {exc}", flush=True)
             return []
 
+    def _mix_shown(self, mean: dict, nir: list, depth, view: dict) -> None:
+        """DENOISED_TAA: mix this denoised moving picture (``mean`` s0..s2 and ``nir``, in place) with the last one
+        shown, reprojected into this camera; then keep it as the last one."""
+        images = {k: mean[k] for k in ("s0", "s1", "s2") if k in mean}
+        images.update({f"nir{k}": a for k, a in enumerate(nir) if a is not None})
+        depth = np.asarray(depth, np.float32)
+        prev = self._shown
+        same = (prev is not None and prev["scan"] == view["scan"] and prev["depth"].shape == depth.shape
+                and set(prev["images"]) == set(images))
+        if same:
+            try:
+                from . import temporal
+                if temporal.available():
+                    starts, _ = temporal.start(prev["images"], prev["depth"], prev["view"], depth, view, images,
+                                               TEMPORAL_DEPTH_TOL, DENOISED_TAA_GAMMA)
+                    a = DENOISED_TAA
+                    images = {k: (a * starts[k] + (1.0 - a) * images[k]).astype(np.float32) for k in images}
+                    for k in ("s0", "s1", "s2"):
+                        if k in images:
+                            mean[k] = images[k]
+                    for k in range(len(nir)):
+                        if f"nir{k}" in images:
+                            nir[k] = images[f"nir{k}"]
+            except Exception as exc:  # noqa: BLE001 - the picture unmixed rather than none
+                print(f"[taa] {type(exc).__name__}: {exc}", flush=True)
+        self._shown = {"images": images, "depth": depth, "scan": view["scan"],
+                       "view": {"camera_to_world": view["camera_to_world"], "hfov_deg": view["hfov_deg"]}}
+
     def _publish(self, job: dict) -> None:
         made = time.perf_counter()
         gen, view = job["gen"], job["view"]
@@ -1346,6 +1385,12 @@ class Session:
                     nir = [den[f"nir_s{k}"] for k in range(3)]
             except (ConnectionError, OSError, RuntimeError):
                 pass  # show the raw mean rather than nothing
+        if (DENOISED_TAA > 0 and job.get("denoised") and not preview and job.get("depth") is not None
+                and spp_shown < DENOISED_TAA_MAX_SPP
+                and view.get("renderer", "path") == "path"):
+            self._mix_shown(mean, nir, job["depth"], view)
+        elif not preview:
+            self._shown = None
         if "s0" not in mean:  # near-infrared only: show it in the RGB pane too, grey
             mean.update({f"s{k}": np.repeat(nir[k][..., None], 3, axis=2) for k in range(3)})
         s0, s1, s2 = mean["s0"], mean["s1"], mean["s2"]

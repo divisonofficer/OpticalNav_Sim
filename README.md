@@ -482,7 +482,7 @@ Extensions:
 | `setVariant("base" \| "perturbed" \| "active_polar")` | Default optical variant. A scan id `<scene>__<variant>` overrides it per episode. It applies from the next render, mid-episode too. |
 | `setActiveLight(enabled)` | The camera-mounted active polarized light on (`active_polar`) or off (`perturbed`), from the next render. The server reuses the loaded scene, so switching reloads nothing. |
 | `setRenderMode("polar" \| "rgb")` | `polar` renders the dataset's Stokes sensor. `rgb` loads the same scene without the Stokes wrapper on a non-polarized variant, so it is faster and returns `state.radiance` only. |
-| `setDenoiser(True)` | Runs the OptiX AI denoiser on every frame. In polar mode it denoises the images behind linear polarizers at 0°, 45°, 90° and 135°, `(S0±S1)/2` and `(S0±S2)/2`, then recombines S0, S1 and S2; S3 stays as rendered. |
+| `setDenoiser(True)` | Runs the OptiX AI denoiser on every frame, with albedo and normal guides when the server renders the frame (see *Denoiser guides* below). In polar mode it denoises the images behind linear polarizers at 0°, 45°, 90° and 135°, `(S0±S1)/2` and `(S0±S2)/2`, then recombines S0, S1 and S2; S3 stays as rendered. |
 | `setRenderSpp(n)`, `setRenderSeed(s)`, `setStokesDtype("float16" \| "float32")` | Noise and precision. Dataset frames used 1024 spp; the default is 64. |
 | `teleport(scanIds, positions, headings, elevations)` | Start at free camera poses. A position is `[x, y, z]` in the connectivity frame, with z the height above the floor. `location.viewpointId` is the nearest viewpoint, and moving to a candidate snaps back onto the graph. |
 | `renderCamera(scanId, camera_to_world)` | Render one raw dataset camera, such as `index.jsonl` `camera_to_world`. Returns `{rgb (RGB), s0..s3}`. |
@@ -621,7 +621,21 @@ The render server's film uses a box reconstruction filter (`OPTICALNAV_SIM_RFILT
 | 64 | 0.30 → 0.19 | 0.76 → 0.005 |
 | 256 | 0.165 → 0.164 | 0.43 → 0.013 |
 
-The box film's raw noise is larger because nothing blurs it, and its correlation is 0.002. `OPTICALNAV_SIM_RFILTER=gaussian` renders as the dataset's exports did. Below 64 spp the denoiser makes blotches of the coarser noise, so the viewer and the robot cameras denoise a picture only from 64 spp on (`gui.DENOISE_MIN_SPP`): a moving camera's 16 spp frames are shown raw, fireflies held back.
+The box film's raw noise is larger because nothing blurs it, and its correlation is 0.002. `OPTICALNAV_SIM_RFILTER=gaussian` renders as the dataset's exports did. Below 64 spp the denoiser makes blotches of the coarser noise, so the viewer and the robot cameras denoise a picture only from 64 spp on by default (`gui.DENOISE_MIN_SPP`, `OPTICALNAV_DENOISE_MIN_SPP`): a moving camera's 16 spp frames are shown raw, fireflies held back.
+
+**Denoiser guides and consistency between frames (December 2026).** A view the server denoises (`"denoise": true`) also gets the first surface's diffuse albedo and shading normal through each pixel (`Resident.guide_images`: one ray a pixel, no noise, a frozen function like the render's), and the OptiX denoiser takes them as guides (`OPTICALNAV_DENOISE_GUIDES=0` turns them off). `POST /v1/denoise` (finished images, no camera) stays unguided. The guides cost about 17 ms a frame on PH56 at 512 x 384 (16 spp denoised: 16.1 → 12.9 fps); recording the guide kernel the first time at a new size took the server to 6.2 GB for a moment (3.1 GB after the trim). Measured on the PH56 walk (rgb, the viewer's options, against an exact 2048 spp render):
+
+| | flicker between two seeds, same view | view-to-view disagreement, 7 cm / 1.1 m / 40° turn | error |
+|---|---|---|---|
+| 128 spp raw | 0.109 | 0.163 / 0.219 / 0.256 | 0.131 |
+| 16 spp denoised | 0.023 | 0.058 / 0.117 / 0.085 | 0.072 |
+| 16 spp denoised, guides | 0.017 | 0.052 / 0.128 / 0.081 | 0.066 |
+| 64 spp denoised | 0.010 | 0.030 / 0.049 / 0.043 | 0.035 |
+| 64 spp denoised, guides | 0.009 | 0.030 / 0.049 / 0.040 | 0.034 |
+
+Disagreement: the error of one view (image minus the reference) warped into the other through depth and pose, against the other's own error, where both see the same surface. Denoised views agree far better than raw ones, partly because they are wrong the same way (smoothed texture). The disagreement grows with the baseline (a surface seen at another scale is smoothed differently); the guides help with seed flicker and short baselines, not with that. Two other ideas did not help on this walk: the OptiX temporal denoiser (with flow from depth and pose: error 0.072 → 0.085, the same with zero flow) and accumulating reprojected frames before denoising (error 0.072 → 0.14: the reprojected history blurs and its noise is correlated, which the denoiser keeps as texture).
+
+**Mixing the last denoised picture (viewer).** A moving camera's denoised frames each carry their own low-frequency blotches, which crawl as the camera moves. `gui.DENOISED_TAA` (`OPTICALNAV_DENOISED_TAA`, default 0.3, 0 off) mixes that share of the last denoised picture shown, reprojected through both depths and held within 2 local standard deviations of the new frame, into a moving camera's denoised frame below `OPTICALNAV_DENOISED_TAA_MAX_SPP` (64) samples. How much the error changes from frame to frame (the PH56 walk; error against the exact render): 16 spp 0.060 → 0.047 at 0.3 (error 0.067 → 0.068), 0.050 at 0.5 (error 0.083); at 128 spp the mix makes it worse (0.024 → 0.027, error 0.024 → 0.031), so pictures of 64 samples and more are shown as denoised. More samples help most: 128 spp denoised crawls 0.024, 16 spp 0.060. For a moving camera with per-frame denoising, the viewer runs with `OPTICALNAV_TEMPORAL_SPP=0 OPTICALNAV_DENOISE_MIN_SPP=16`.
 
 To measure a build, run `tools/benchmark_modes.py`. It sweeps mode, spp and denoiser over the scene's dataset reference views. For each setting it reports steady-state fps with a render / denoise / post-processing breakdown, and S0 error against the 1024-spp dataset frame.
 
