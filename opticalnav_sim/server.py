@@ -130,6 +130,133 @@ class SwitchNeed:
 
 SWITCH_NEED = SwitchNeed()
 ABORT_FILE = Path(os.environ.get("OPTICALNAV_SIM_CACHE", Path.home() / ".cache" / "opticalnav_sim")) / "server_abort.json"
+
+
+def mesh_self_rays(mi, scene, per_mesh: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
+    """``per_mesh`` rays for each top-level mesh: from area-weighted points on it, 5 cm off along the face normal, back
+    along the normal (each hits its own mesh unless something lies within those 5 cm)."""
+    rng = np.random.default_rng(seed + 1)
+    p = mi.traverse(scene)
+    os_, ds_ = [], []
+    for k in p.keys():
+        if not k.endswith(".vertex_positions"):
+            continue
+        fk = k[: -len("vertex_positions")] + "faces"
+        if fk not in p.keys():
+            continue
+        v = np.array(p[k], np.float32).reshape(-1, 3)
+        f = np.array(p[fk], np.int64).reshape(-1, 3)
+        if not len(f):
+            continue
+        t = v[f]
+        e1, e2 = t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]
+        nrm = np.cross(e1, e2)
+        area = 0.5 * np.linalg.norm(nrm, axis=1)
+        if area.sum() <= 0:
+            continue
+        pick = rng.choice(len(t), size=per_mesh, p=area / area.sum())
+        u, w = rng.random(per_mesh), rng.random(per_mesh)
+        flip = u + w > 1
+        u[flip], w[flip] = 1 - u[flip], 1 - w[flip]
+        pts = t[pick, 0] + u[:, None] * e1[pick] + w[:, None] * e2[pick]
+        nn = nrm[pick] / np.maximum(2 * area[pick], 1e-12)[:, None]
+        side = np.where(rng.random(per_mesh) < 0.5, 1.0, -1.0)[:, None]
+        os_.append(pts + nn * side * 0.05)
+        ds_.append(-nn * side)
+    if not os_:
+        return np.zeros((0, 3), np.float32), np.zeros((0, 3), np.float32)
+    return np.concatenate(os_).astype(np.float32), np.concatenate(ds_).astype(np.float32)
+
+
+def albedo_table(mi, scene, rays: int = 400_000, seed: int = 11) -> np.ndarray:
+    """(registry ids x 4) float32: each shape's reflectance (R, G, B, N) as its BSDF samples it at the surfaces random
+    rays from the scene's surfaces meet (instanced shapes included), unpolarized, at most 1; 0.5 where too few rays
+    met a shape. For path_nocaustics far_albedo."""
+    import drjit as dr
+
+    t = time.monotonic()
+    rng = np.random.default_rng(seed)
+    o = surface_points(mi, scene, rays, seed)
+    d = rng.normal(size=(len(o), 3)).astype(np.float32)
+    d /= np.linalg.norm(d, axis=1, keepdims=True)
+    # and every mesh met by rays of its own: points on it, 5 cm off along the normal, cast back at it (a random ray from
+    # area-weighted points met 69 of PH56's ~740 shapes: the small ones, a stair, a sign, took the 0.5 grey)
+    own_o, own_d = mesh_self_rays(mi, scene, per_mesh=24, seed=seed)
+    o, d = np.concatenate([o, own_o]), np.concatenate([d, own_d])
+    ray = mi.Ray3f(mi.Point3f(*[mi.Float(o[:, k]) for k in range(3)]), mi.Vector3f(*[mi.Float(d[:, k]) for k in range(3)]))
+    si = scene.ray_intersect(ray)
+    valid = si.is_valid()
+    bsdf = si.bsdf(mi.RayDifferential3f(ray))
+    s1 = mi.Float(rng.random(len(o)).astype(np.float32))
+    s2 = mi.Point2f(mi.Float(rng.random(len(o)).astype(np.float32)), mi.Float(rng.random(len(o)).astype(np.float32)))
+    bs, w = bsdf.sample(mi.BSDFContext(), si, s1, s2, valid)
+    w = mi.unpolarized_spectrum(w) if mi.is_polarized else w
+    lanes = np.array(w, np.float32).reshape(-1, len(o)).T          # (rays, channels)
+    ids = np.array(dr.reinterpret_array(mi.UInt32, si.shape), np.int64)
+    ok = np.array(valid, bool) & np.isfinite(lanes).all(1) & (ids > 0)
+    lanes = np.clip(lanes[ok], 0.0, 1.0)
+    ids = ids[ok]
+    top = int(ids.max()) + 1 if len(ids) else 1
+    count = np.bincount(ids, minlength=top).astype(np.float64)
+    table = np.full((top, 4), 0.5, np.float32)
+    have = count >= 4
+    for c in range(4):
+        col = lanes[:, min(c, lanes.shape[1] - 1)]
+        sums = np.bincount(ids, weights=col, minlength=top)
+        table[have, c] = (sums[have] / count[have]).astype(np.float32)
+        if have.any():   # a shape too few rays met: the scene's mean reflectance, not a fixed grey
+            table[~have, c] = float(col.mean())
+    print(f"[resident] albedo table: {int((count >= 4).sum())} shapes met by {int(ok.sum())} of {len(o)} rays in "
+          f"{time.monotonic() - t:.1f} s (mean {float(table[count >= 4].mean()) if (count >= 4).any() else 0:.2f})",
+          flush=True)
+    return table
+
+
+def merge_stamp(scene_dir: Path) -> list | None:
+    """What the movable-object and merge tools read of a scene (base.xml, physics.json, scene.json): sizes and change
+    times, or None (no base.xml)."""
+    out = []
+    for name in ("base.xml", "physics.json", "scene.json"):
+        try:
+            st = (scene_dir / name).stat()
+        except OSError:
+            if name == "base.xml":
+                return None
+            out.append([name, None, None])
+            continue
+        out.append([name, st.st_size, st.st_mtime_ns])
+    return out
+
+
+class _MergeStamps:
+    """Scenes whose merge check found nothing to do, by their merge_stamp, kept across server runs (merge_if_needed)."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.lock = threading.Lock()
+
+    def _read(self) -> dict:
+        try:
+            return json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def get(self, scan: str):
+        with self.lock:
+            return self._read().get(scan)
+
+    def put(self, scan: str, stamp: list) -> None:
+        with self.lock:
+            data = self._read()
+            data[scan] = stamp
+            with contextlib.suppress(OSError):
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data))
+                tmp.replace(self.path)
+
+
+MERGE_STAMPS = _MergeStamps(ABORT_FILE.parent / "merge_checked.json")
 LOADING: dict = {"scan": None}   # the scene being loaded or last asked for (_resident)
 
 
@@ -254,6 +381,21 @@ FREEZE_INPUT = os.environ.get("OPTICALNAV_SIM_FREEZE_INPUT", "scene")
 # changed since the last call instead of laying out all of them (PH56: ~120k variables, ~70 of a frame's ~90 ms of CPU).
 # It needs the function's written inputs (the film) on a small argument: the sensor is passed explicitly then.
 STATIC_CACHE = os.environ.get("OPTICALNAV_STATIC_CACHE", "1") != "0"
+
+
+def trim_jit_tables(what: str) -> None:
+    """Dr.Jit's variable tables back to their live size after a trace (build b10: dr.detail.trim_tables): a PH56 recording
+    left its LVN map at 6 GiB and its variable table at 2.3 GB resident, about 8 GB of host memory per recording."""
+    import drjit as dr
+
+    trim = getattr(dr.detail, "trim_tables", None)
+    if trim is None:
+        return
+    before = host_rss_gb()
+    freed = trim()
+    trim_host_memory()
+    print(f"[memory] Dr.Jit tables trimmed after {what}: {freed / 2**30:.2f} GB returned, server "
+          f"{before:.2f} -> {host_rss_gb():.2f} GB", flush=True)
 
 
 def static_cache(frozen):
@@ -467,6 +609,29 @@ RUNTIME_SETTINGS = os.environ.get("OPTICALNAV_RUNTIME_SETTINGS", "0") != "0"
 # widened so the pixels keep their pitch, and its centre cut out: no recording of its own (about 8 GB of host memory and
 # 80 s on PH56). Only when both margins are even, so the pixel centres fall on the recorded ones.
 CROP_TO_RECORDED = os.environ.get("OPTICALNAV_CROP_TO_RECORDED", "1") != "0"
+# light samples by resampled importance (path_nocaustics ris, with RUNTIME_SETTINGS): this many candidates from the light
+# grid, one kept by the light it would bring, one shadow ray. Unbiased; PH56's 16 spp noise is nine tenths direct light.
+# A view's "ris" overrides it (1: the plain grid sample, the same statistics as before). 0: the code left out.
+# light samples through thin glass (path_nocaustics glass_nee, with RUNTIME_SETTINGS): a window no longer blocks the light
+# of the room behind it; the refraction paths that light came by alone are left out (no double count). Test room seen
+# through a 1 cm pane, 16 spp: relative MSE 8.88 -> 0.175, the same mean (1.0005 both against 32768 spp of the exact
+# paths) and the same polarization (S1/S0 0.1247). Thin-pane approximation (the pane's shift ignored). Off by default:
+# on PH56 it brings in the shops' light through their windows (the 1024 spp mean 6% higher: light the refraction paths
+# almost never find) but the 16 spp noise goes up 4-8x, the light grid picking rooms' lights that walls hide from most
+# of the street (a visibility-aware grid would be the cure). OPTICALNAV_GLASS_NEE=1 compiles it in; a view's
+# "glass_nee" then switches it per view (default on once compiled in).
+GLASS_NEE = os.environ.get("OPTICALNAV_GLASS_NEE", "0") != "0"
+# Fewer noise octaves after a path's first vertex (path_nocaustics secondary_lod + cyclestex): the vertices after the first
+# were three quarters of PH56's GPU time (16 spp at 640 x 480: depth 2 37 ms, full 143 ms) for a sixth of its light. Biased
+# (the indirect light's procedural detail): a view's "secondary_lod": false renders it exact (dataset renders).
+# Far surfaces' indirect light by albedo (path_nocaustics far_albedo, with RUNTIME_SETTINGS): a pixel whose first surface
+# is past FAR_ALBEDO_M[0] metres from the camera has its later vertices' BSDFs (and their procedural textures) replaced
+# by a diffuse bounce with the hit shape's albedo (albedo_table), all of them past FAR_ALBEDO_M[1], at random in between.
+# A view's "far_albedo": false renders it exact (dataset renders); "far_albedo_m": [near, far] moves the band.
+FAR_ALBEDO = os.environ.get("OPTICALNAV_FAR_ALBEDO", "1") != "0"
+FAR_ALBEDO_M = tuple(float(v) for v in os.environ.get("OPTICALNAV_FAR_ALBEDO_M", "1,10").split(","))
+SECONDARY_LOD = os.environ.get("OPTICALNAV_SECONDARY_LOD", "0") != "0"   # off: its cyclestex side took recordings past 20 GB
+RIS_CANDIDATES = int(os.environ.get("OPTICALNAV_RIS", "0"))   # off by default: on PH56 (sky-lit, lamps near walls) only 5-10% less noise
 FREEZE_DEBUG = os.environ.get("OPTICALNAV_FREEZE_DEBUG", "0") != "0"   # name what changed when a replay records
 # Settling (Resident._absorb) leaves the sky map alone: its first change after a recording records the render again
 # (Dr.Jit: 12 more opaque inputs, inside the envmap; 64 s on PH56, every load) while a robot or a dataset never changes
@@ -475,6 +640,7 @@ SETTLE_SKYMAP = os.environ.get("OPTICALNAV_SETTLE_SKYMAP", "0") != "0"
 FREEZE_WARN_AFTER = 1 if FREEZE_DEBUG else 2   # past this many recordings Dr.Jit names the input that changed (Info)
 RECORD_BOTH_PASSES = os.environ.get("OPTICALNAV_RECORD_BOTH", "0") != "0"   # light on and off recorded together
 LOAD_PARALLEL = os.environ.get("OPTICALNAV_LOAD_PARALLEL", "0") != "0"   # see Resident: a cached render kernel
+SCENEPACK = os.environ.get("OPTICALNAV_SCENEPACK", "0") != "0"   # see Resident: a scene's files read ahead from one pack
 _CYCLESTEX = re.compile(r'<texture name="([a-z_]+)" type="cyclestex">(.*?)</texture>', re.S)
 
 
@@ -1520,6 +1686,94 @@ GRID_WIDE_M = 25.0
 GRID_POINT_R = 0.05   # a point or spot light's size in the grid's weights
 GRID_MIX = 0.1           # each cell's pmf mixed with this share of the scene's own (no light starves behind a wall)
 GRID_SKY_M = 3.0         # the environment weighed as a light this far away
+# Visibility in the light grid: each cell's weight of a light times the share of GRID_VIS_RAYS shadow rays, from random
+# points of the cell to the light's centre, that reach it (at least GRID_VIS_FLOOR of it): a room's lights stop being
+# picked for the street outside but for what its windows let through. 0: distance and power alone (as before).
+# Unbiased either way (the pmf sampled is the one weighed; GRID_MIX keeps every light possible everywhere). PH56, 16 spp,
+# relative MSE (16 renders, views 0 / 3 / 5): 1.03 / 1.37 / 0.82 without, 0.76 / 1.12 / 0.87 with 8 rays (3 s at load).
+GRID_VIS_RAYS = int(os.environ.get("OPTICALNAV_GRID_VIS_RAYS", "8"))
+GRID_VIS_FLOOR = 0.05
+
+
+def surface_points(mi, scene, n: int, seed: int = 7) -> np.ndarray:
+    """``n`` points on the scene's meshes (area-weighted, instanced copies left out), each 2 cm off its face along the
+    face normal on a random side: where shading points are, so where shadow rays start."""
+    rng = np.random.default_rng(seed)
+    p = mi.traverse(scene)
+    tris = []
+    for k in p.keys():
+        if not k.endswith(".vertex_positions"):
+            continue
+        fk = k[: -len("vertex_positions")] + "faces"
+        if fk not in p.keys():
+            continue
+        v = np.array(p[k], np.float32).reshape(-1, 3)
+        f = np.array(p[fk], np.int64).reshape(-1, 3)
+        if len(f):
+            tris.append(v[f])
+    if not tris:
+        return np.zeros((0, 3), np.float32)
+    t = np.concatenate(tris)
+    e1, e2 = t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]
+    nrm = np.cross(e1, e2)
+    area = 0.5 * np.linalg.norm(nrm, axis=1)
+    pick = rng.choice(len(t), size=n, p=area / area.sum())
+    u, v = rng.random(n), rng.random(n)
+    flip = u + v > 1
+    u[flip], v[flip] = 1 - u[flip], 1 - v[flip]
+    pts = t[pick, 0] + u[:, None] * e1[pick] + v[:, None] * e2[pick]
+    nn = nrm[pick] / np.maximum(2 * area[pick], 1e-12)[:, None]
+    return (pts + nn * np.where(rng.random(n) < 0.5, 0.02, -0.02)[:, None]).astype(np.float32)
+
+
+def grid_visibility(mi, scene, cells: np.ndarray, cell: float, centre: np.ndarray, radius: np.ndarray, rays: int,
+                    chunk: int = 4_000_000) -> np.ndarray:
+    """(cells x lights) share of up to ``rays`` shadow rays per pair, from points on the scene's surfaces in the cell
+    (surface_points) to the light's centre, that nothing blocks, at least GRID_VIS_FLOOR; a cell without surfaces, and
+    lights everywhere (radius < 0: the environment, a body's lamp), count as seen. The ray stops short of the light's
+    bounding sphere (its housing, its glass) so the light itself never blocks. (From random points of the cell's
+    volume nearly every ray started inside a building or the ground: 0.00 seen on PH56.)"""
+    t = time.monotonic()
+    n_c, n_l = len(cells), len(centre)
+    vis = np.ones((n_c, n_l), np.float32)
+    lights = np.flatnonzero(radius >= 0)
+    if not len(lights):
+        return vis
+    rng = np.random.default_rng(7)
+    pts = surface_points(mi, scene, max(64 * n_c, 200_000))
+    lo = cells.min(0) - cell / 2
+    dims = np.round((cells.max(0) - cells.min(0)) / cell).astype(np.int64) + 1
+    q = np.clip(np.floor((pts - lo) / cell).astype(np.int64), 0, dims - 1)
+    owner = (q[:, 2] * dims[1] + q[:, 1]) * dims[0] + q[:, 0]          # x fastest, as the grid's cells
+    order = np.argsort(owner, kind="stable")
+    owner, pts = owner[order], pts[order]
+    starts = np.searchsorted(owner, np.arange(n_c))
+    counts = np.searchsorted(owner, np.arange(n_c), side="right") - starts
+    have = np.flatnonzero(counts > 0)
+    # per cell with surfaces: ``rays`` of its points (with repeats when it has fewer)
+    pick = starts[have, None] + (rng.random((len(have), rays)) * counts[have, None]).astype(np.int64)
+    origins = pts[pick]                                                  # (cells with surfaces, rays, 3)
+    pairs = len(have) * len(lights)
+    per = max(1, chunk // rays)
+    seen = np.zeros(pairs, np.float32)
+    for start in range(0, pairs, per):
+        idx = np.arange(start, min(pairs, start + per))
+        ci, li = idx // len(lights), lights[idx % len(lights)]
+        o = origins[ci].reshape(-1, 3)
+        target = np.repeat(centre[li], rays, 0)
+        d = target - o
+        dist = np.linalg.norm(d, axis=1)
+        reach = np.maximum(dist - np.repeat(radius[li], rays) - 0.05, 0.0)
+        d = d / np.maximum(dist, 1e-6)[:, None]
+        ray = mi.Ray3f(mi.Point3f(*[mi.Float(o[:, k].astype(np.float32)) for k in range(3)]),
+                       mi.Vector3f(*[mi.Float(d[:, k].astype(np.float32)) for k in range(3)]))
+        ray.maxt = mi.Float(reach.astype(np.float32))
+        blocked = np.array(scene.ray_test(ray, mi.Bool(reach > 0)), bool)
+        seen[idx] = (~blocked).reshape(-1, rays).mean(1)
+    vis[np.ix_(have, lights)] = np.maximum(seen.reshape(len(have), len(lights)), GRID_VIS_FLOOR)
+    print(f"[resident] light grid visibility: {len(have)} of {n_c} cells with surfaces x {len(lights)} lights x {rays} "
+          f"rays in {time.monotonic() - t:.1f} s (mean seen {float(seen.mean()):.2f})", flush=True)
+    return vis
 
 
 def build_light_grid(mi, scene) -> dict | None:
@@ -1578,6 +1832,8 @@ def build_light_grid(mi, scene) -> dict | None:
         ang = np.arccos(np.clip(v @ axis / dist, -1.0, 1.0))
         reach = cut + np.arcsin(np.minimum(1.0, 0.87 * cell / dist))
         w[:, i] *= np.where(ang <= reach, 1.0, 0.02)
+    if GRID_VIS_RAYS > 0:
+        w *= grid_visibility(mi, scene, cells, cell, centre, radius, GRID_VIS_RAYS)
     w = w / np.maximum(w.sum(1, keepdims=True), 1e-30)
     w = (1.0 - GRID_MIX) * w + GRID_MIX * (base / max(base.sum(), 1e-30))[None]
     pdf = w.astype(np.float64)
@@ -1766,6 +2022,11 @@ class Look:
     nir_range: tuple = (0.5, 1.0)    # pseudo near-infrared reflectance mapped onto this (rgb2nir low, high): 0.5..1 as is
     flash_offset: tuple = (0.0, 0.0, 0.0)  # the flash moved this far (m): right, up, forward of the level view
     unpolarized: bool = False        # a polarized scene rendered without polarization (path_nocaustics unpolarized)
+    ris: int = 0                     # light candidates per light sample (path_nocaustics ris); 0: RIS_CANDIDATES
+    glass_nee: bool = True           # light samples through thin glass (GLASS_NEE): off for this view when False
+    secondary_lod: bool = True       # fewer noise octaves after the first vertex (SECONDARY_LOD): exact when False
+    far_albedo: bool = True          # far surfaces' indirect light by albedo (FAR_ALBEDO): exact when False
+    far_albedo_m: tuple = ()         # its band (near, far) in metres; () the server's FAR_ALBEDO_M
     light_scale: tuple = ()          # ((light id, factor), ...): single lights dimmed, brightened or off (0), e.g. clicked
 
     def light_factor(self, light_id: str) -> float:
@@ -2180,7 +2441,17 @@ class Resident:
         with progress.watch_load(mi, text, self.name):
             # one thread (LOAD_PARALLEL=0): objects get their registry ids in file order, the same every load, and so
             # does the render kernel (its dispatch tables follow those ids): its compiled form comes from the cache
-            self.scene = mi.load_string(text, parallel=LOAD_PARALLEL)
+            # OPTICALNAV_SCENEPACK=1: a scene with a scene.pack (tools/scene_pack.py) has its meshes and images read ahead by
+            # a few threads while the objects are still built here, in order (scenepack.py); the files otherwise
+            load_text, pack_reader = text, None
+            if SCENEPACK:
+                from . import scenepack
+                load_text, pack_reader = scenepack.attach(mi, xml.parent, text)
+            try:
+                self.scene = mi.load_string(load_text, parallel=LOAD_PARALLEL)
+            finally:
+                if pack_reader is not None:
+                    scenepack.detach(pack_reader)
         # OPTICALNAV_UNIFORM_EMITTERS=1: Mitsuba's default, every emitter picked as often (for comparisons)
         self.emitter_weights = {} if os.environ.get("OPTICALNAV_UNIFORM_EMITTERS") else \
             emitter_power_weights(mi, self.scene, radiance)
@@ -2400,10 +2671,29 @@ class Resident:
                   "rt_rr_depth": int(self.rr_depth or 5),
                   "rt_caustics": int(bool(caustics)),
                   "rt_sky_nir": float(sky)}
+        if RIS_CANDIDATES:
+            values["rt_ris"] = max(int(getattr(self, "ris", 0) or RIS_CANDIDATES), 1)
+        if GLASS_NEE:
+            values["rt_glass"] = int(bool(getattr(self, "glass_nee", True)))
+        if SECONDARY_LOD:
+            values["rt_lod"] = int(bool(getattr(self, "secondary_lod", True)))
+        if FAR_ALBEDO:
+            near, far = (tuple(getattr(self, "far_albedo_m", ())) or FAR_ALBEDO_M)[:2]
+            values["rt_far_on"] = int(bool(getattr(self, "far_albedo", True)))
+            values["rt_far_near"] = float(near)
+            values["rt_far_far"] = float(max(far, near + 1e-3))
         it = self.integrators.get(key)
         if it is None:
             inner = {"type": "path_nocaustics", "runtime_settings": True, "max_depth": spec["max_depth"],
                      "sky_nir": float(sky), "caustics": bool(caustics), "unpolarized": bool(self.unpolarized)}
+            if RIS_CANDIDATES:
+                inner["ris"] = RIS_CANDIDATES
+            if GLASS_NEE:
+                inner["glass_nee"] = True
+            if SECONDARY_LOD:
+                inner["secondary_lod"] = True
+            if FAR_ALBEDO:
+                inner["far_albedo"] = True
             if name != "own":
                 inner["assist"] = ASSIST_PREFIX
                 inner["assist_mode"] = "split" if name == "split" else "exclude" if name == "passive" else "only"
@@ -2419,6 +2709,13 @@ class Resident:
                     inner["reference_axis"] = mi.ScalarVector3f(*spec["reference_axis"])
             it = self.integrators[key] = mi.load_dict(inner)
             self._give_light_grid(it)
+            if FAR_ALBEDO:   # the shapes' albedo, once per scene (its kernels traced and compiled here, not in a recording)
+                if getattr(self, "_albedo", None) is None:
+                    self._albedo = mi.Float(self._albedo_cached().ravel())
+                pa = mi.traverse(it)
+                ka = next(k for k in pa.keys() if k.endswith("albedo_tab"))
+                pa[ka] = self._albedo
+                pa.update()
             if self.hidden:
                 self._give_hidden_tab(it, self.hidden,
                                       HIDDEN_SPEC_PREFIX if self.hidden == HIDDEN_LIGHT_PREFIX and Resident.hidden_specular else "")
@@ -2428,10 +2725,37 @@ class Resident:
             for k in p.keys():
                 short = k.rsplit(".", 1)[-1]
                 if short in values:   # opaque: a new value, the same recording
-                    p[k] = dr.opaque(mi.Float if short == "rt_sky_nir" else mi.UInt32, values[short])
+                    p[k] = dr.opaque(mi.Float if short in ("rt_sky_nir", "rt_far_near", "rt_far_far") else mi.UInt32, values[short])
             p.update()
             self._runtime_written[key] = dict(values)
         return it
+
+    def _albedo_cached(self) -> np.ndarray:
+        """albedo_table, kept on disk per scene: keyed by the scene's files (merge_stamp) and its shapes' ids in registry
+        order (a robot's bodies or another load order: computed again). 57 s on PH56 otherwise, every load."""
+        import hashlib
+        import drjit as dr
+
+        mi = self.mi
+        ids = np.array(dr.reinterpret_array(mi.UInt32, self.scene.shapes_dr()), np.int64)
+        names = [sh.id() for sh in self.scene.shapes()]
+        # the shapes' registry ids by name, sorted: scene.shapes() lists them in another order from run to run (the ids
+        # per name stay), and unnamed shapes only by their count
+        pairs = sorted((n, i) for n, i in zip(names, ids.tolist()) if n)
+        key = hashlib.sha1(json.dumps(["albedo v2 (mesh self rays)", merge_stamp(Path(getattr(self, "scene_dir", "") or ".")),
+                                       str(getattr(self, "name", "")), pairs,
+                                       sum(1 for n in names if not n)]).encode()).hexdigest()
+        path = ABORT_FILE.parent / "albedo" / f"{key}.npy"
+        with contextlib.suppress(OSError, ValueError):
+            table = np.load(path)
+            print(f"[resident] albedo table from the cache ({path.name})", flush=True)
+            return table
+        table = albedo_table(mi, self.scene)
+        trim_jit_tables("albedo table")
+        with contextlib.suppress(OSError):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            np.save(path, table)
+        return table
 
     def _give_hidden_tab(self, integrator, hidden: str, spec: str) -> bool:
         """path_nocaustics's hidden shapes as a table (shape registry id -> 1 hidden, 3 hidden_specular too) instead of
@@ -2784,6 +3108,7 @@ class Resident:
             out = frozen[key](self.scene, cx, cy, cz, o, r, tables)
             if getattr(frozen[key], "n_recordings", 0) > n_before:
                 print(f"[freeze] lidar trace recorded: {self.name} {key} (now {frozen[key].n_recordings})", flush=True)
+                trim_jit_tables("lidar trace")
         out = list(out)
         dr.schedule(*out)
         return out
@@ -3164,6 +3489,11 @@ class Resident:
         self.rr_depth = int(look.rr_depth)  # likewise
         self.caustics = bool(look.caustics)  # likewise
         self.split = bool(look.split)  # likewise
+        self.ris = int(look.ris or RIS_CANDIDATES)  # light candidates (an input of the runtime integrators)
+        self.glass_nee = bool(look.glass_nee)  # light samples through glass (likewise)
+        self.secondary_lod = bool(look.secondary_lod)  # fewer noise octaves after the first vertex (likewise)
+        self.far_albedo = bool(look.far_albedo)  # far surfaces' indirect light by albedo (likewise)
+        self.far_albedo_m = tuple(look.far_albedo_m) or FAR_ALBEDO_M
         # both bands at once: the near-infrared lane of an RGBN variant, else the dual sensor; the sky in the
         # near-infrared at daylight's share either way
         fs = self.freeze_spp
@@ -3221,6 +3551,8 @@ class Resident:
         try:
             if dual is None:
                 self._restore_sensor(int(width), int(height), spp, pass_name, sky)
+            if RUNTIME_SETTINGS:   # this frame's max_depth, rr_depth, caustics and sky share into the integrators replayed
+                self.pass_integrators(pass_name, sky)
             args = self.frozen_args[key]
             n_before = getattr(self.frozen[key], "n_recordings", 0)
             img = self.frozen[key](*args, dr.opaque(mi.UInt32, (int(seed) * repeats) & 0xFFFFFFFF))  # replays (the seed wraps in 32 bits: a seed of 4e9 x 64 repeats overflowed), launching the kernels
@@ -3231,6 +3563,7 @@ class Resident:
         n_after = getattr(self.frozen[key], "n_recordings", 0)
         if n_after > n_before:   # a replay that recorded: what changed is in Dr.Jit's warning just before
             print(f"[freeze] replay recorded again: {self.name} {key} (now {n_after} recordings)", flush=True)
+            trim_jit_tables(f"recording again {key[:4]}")   # a recording's trace grew the tables as the first did
             self._sig_diff(f"replay {key[:4]}")
         self._sig_note(f"replay {key[:4]}")
         if repeats > 1:
@@ -3350,6 +3683,8 @@ class Resident:
         if os.environ.get("OPTICALNAV_TRAVERSAL_CENSUS"):   # on this (the render) thread: a walk from another one hung it
             print(f"[freeze] traversal census: {json.dumps(traversal_census(self))}", flush=True)
         after = sum(getattr(f, "n_recordings", 0) for f in self.frozen.values())
+        if after > before:   # settling recorded again: its trace grew the tables too
+            trim_jit_tables("settling")
         if getattr(self, "switch_scan", None):   # the memory this scene took, its first recordings included
             SWITCH_NEED.done("mitsuba", self.switch_scan)
         print(f"[freeze] settle after a value change: {after - before} more recording(s) "
@@ -3395,6 +3730,7 @@ class Resident:
         if key in self.frozen:
             return
         print(f"[freeze] new recording: {self.name} {key}", flush=True)
+        rss_before = host_rss_gb()
         mi, its = self.mi, self.pass_integrators(pass_name, sky)
         progress.FREEZE.begin(f"{self.name}|{self.mode}|{pass_name}|{spp}|{width}x{height}", calls=2, score=self.score)
         ok = False
@@ -3429,6 +3765,65 @@ class Resident:
                 self._sensor_state = (width, height, spp, pass_name)
             ok = True
         progress.FREEZE.end(ok)
+        trim_jit_tables(f"recording {key[:4]}")
+        if os.environ.get("OPTICALNAV_RECORD_MEMDIAG") and not getattr(Resident, "_memdiag_done", False):
+            Resident._memdiag_done = True   # once a server run: the dropped recording is made again by the next frame
+            self._memdiag(key, rss_before)
+
+    def _memdiag(self, key, rss_before: float) -> None:
+        """(OPTICALNAV_RECORD_MEMDIAG) What a recording keeps in host memory: the server's RSS after it, after the
+        collector and malloc trim, after Dr.Jit's in-memory kernel cache is flushed (compiled kernels, OptiX pipelines),
+        and after the recording itself is dropped (recorded again on the next frame)."""
+        import gc
+        import drjit as dr
+
+        steps = [("before", rss_before), ("recorded", host_rss_gb())]
+        gc.collect()
+        trim_host_memory()
+        steps.append(("gc+trim", host_rss_gb()))
+        with contextlib.suppress(Exception):
+            dr.sync_thread()
+            dr.flush_kernel_cache()
+            trim_host_memory()
+            steps.append(("kernel cache flushed", host_rss_gb()))
+        f = self.frozen.pop(key)
+        self.frozen_args.pop(key, None)
+        with contextlib.suppress(Exception):
+            f.frozen.clear()
+        del f
+        gc.collect()
+        dr.flush_malloc_cache()
+        trim_host_memory()
+        steps.append(("recording dropped", host_rss_gb()))
+        print("[memdiag] " + ", ".join(f"{k} {v:.2f} GB" for k, v in steps), flush=True)
+        by: dict[str, float] = {}
+        name = "?"
+        with open("/proc/self/smaps") as fh:   # resident memory per mapping (heap, anonymous, driver libraries)
+            for line in fh:
+                head = line.split()
+                if head and "-" in head[0] and len(head) >= 5 and not head[0].endswith(":"):
+                    name = head[5] if len(head) > 5 else "[anon]"
+                    name = name.rsplit("/", 1)[-1]
+                elif head and head[0] == "Rss:":
+                    by[name] = by.get(name, 0.0) + int(head[1]) / 1048576.0
+        top = sorted(by.items(), key=lambda kv: -kv[1])[:8]
+        with contextlib.suppress(Exception):   # glibc's own view: memory its arenas hold (in use or free) vs mapped directly
+            import ctypes
+            import re as _re
+            libc = ctypes.CDLL("libc.so.6")
+            libc.fopen.restype = ctypes.c_void_p
+            path = f"/tmp/opticalnav_malloc_info_{os.getpid()}.xml"
+            fp = libc.fopen(path.encode(), b"w")
+            libc.malloc_info(0, ctypes.c_void_p(fp))
+            libc.fclose(ctypes.c_void_p(fp))
+            xml = open(path).read()
+            os.unlink(path)
+            tail = xml[xml.rfind("</heap>"):]
+            vals = {m.group(1) + ("_" + m.group(2) if m.group(2) else ""): int(m.group(3))
+                    for m in _re.finditer(r'<(\w+) type="(\w+)" count="\d+" size="(\d+)"', tail)}
+            sys_ = {m.group(1): int(m.group(2)) for m in _re.finditer(r'<system type="(\w+)" size="(\d+)"', tail)}
+            print(f"[memdiag] malloc arenas: heaps {xml.count('<heap ')}, system {sys_}, totals {vals}", flush=True)
+        print("[memdiag] resident by mapping: " + ", ".join(f"{k} {v:.2f} GB" for k, v in top), flush=True)
 
     def finish(self, handle: tuple) -> tuple[np.ndarray, dict]:
         crop = handle[2] if len(handle) > 2 else None   # (x, y, w, h) of a view rendered at a recorded size
@@ -3587,10 +3982,12 @@ class Resident:
                 self.frozen_args[fkey] = (self.scene, sensor, integrator)   # what _absorb replays it with, as the others
                 self._prepare_inputs(sensor, integrator)
                 self._settle(self.frozen[fkey], self.scene, sensor, integrator)
+                trim_jit_tables(f"batch recording {fkey[:5]}")
             n_before = getattr(self.frozen[fkey], "n_recordings", 0)
             img = self.frozen[fkey](self.scene, sensor, integrator, dr.opaque(mi.UInt32, int(seed)))
             if getattr(self.frozen[fkey], "n_recordings", 0) > n_before:
                 print(f"[freeze] batch replay recorded again: {self.name} {fkey}", flush=True)
+                trim_jit_tables("batch recording again")
             img = np.array(self.intensity_lanes(img) if self.unpolarized and self.rgbn else img)
         w = int(width)
         return [img[:, i * w:(i + 1) * w] for i in range(k)]
@@ -3976,6 +4373,11 @@ class Renderer:
             tools = Path(__file__).resolve().parents[1] / "tools"
             if not (tools / "merge_meshes.py").is_file() or scan not in self.pack_of:
                 return False
+            # a scene checked before (by any run of the server) whose files have not changed since: no check (the two
+            # tools' interpreters and Mitsuba start took 8-10 s per scene and server start, "merging meshes" on the page)
+            stamp = merge_stamp(Path(self.pack_of[scan]) / "scenes" / scan)
+            if stamp is not None and MERGE_STAMPS.get(scan) == stamp:
+                return False
             started = time.monotonic()
             changed = False
             # first which objects a robot could push (tools/physics_tag.py: physics.json), then the merge, which keeps
@@ -4001,6 +4403,9 @@ class Renderer:
             if changed:
                 self.reload_meta(scan)
                 print(f"[merge] {scan} ready in {time.monotonic() - started:.0f} s", flush=True)
+            stamp = merge_stamp(Path(self.pack_of[scan]) / "scenes" / scan)   # after the tools: what they left
+            if stamp is not None:
+                MERGE_STAMPS.put(scan, stamp)
             return changed
 
     def object_shapes(self, scan: str) -> dict:
@@ -4399,6 +4804,13 @@ class Renderer:
         if not max_depth and self.default_depth and self.own_scene(scan, variant):
             max_depth = self.default_depth
         rr_depth = int(view.get("rr_depth") or 0)  # Russian roulette from this depth; 0 or absent: Mitsuba's 5
+        ris = int(view.get("ris") or 0)   # light candidates per light sample (RIS); 0 or absent: the server's default
+        glass_nee = bool(view.get("glass_nee", True))   # light samples through thin glass (GLASS_NEE)
+        secondary_lod = bool(view.get("secondary_lod", True))   # fewer noise octaves after the first vertex
+        far_albedo = bool(view.get("far_albedo", True))   # far surfaces' indirect light by albedo (FAR_ALBEDO)
+        far_albedo_m = tuple(float(v) for v in (view.get("far_albedo_m") or ()))[:2]
+        if not 0 <= ris <= 64:
+            raise ValueError("ris must be 0 (the server's default) .. 64")
         if not 0 <= rr_depth <= 64:
             raise ValueError("rr_depth must be 0 (Mitsuba's 5) .. 64")
         caustics = bool(view.get("caustics", True))  # False: the lights' passes drop caustics as the flash pass does
@@ -4479,7 +4891,8 @@ class Renderer:
             raise ValueError("light_scale factors must be 0..100")
         look = (lights, env_map, env_scale, env_rot % 360.0, bands, flash_band, tuple(sorted(nir.items())), lighting,
                 mirrors, lamps, flash_scale, flash_pdf, flash_offset, max_depth, caustics, split, nir_range, rr_depth,
-                renderer, raster_aa, placed, moved, solid_filter, light_scale)
+                renderer, raster_aa, placed, moved, solid_filter, light_scale, ris, glass_nee, secondary_lod,
+                far_albedo, far_albedo_m)
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None):
@@ -4491,7 +4904,8 @@ class Renderer:
                                                                         flash_scale, flash_pdf, flash_offset, max_depth,
                                                                         caustics, split, nir_range, rr_depth,
                                                                         renderer, raster_aa, placed, moved,
-                                                                        solid_filter, light_scale) = key
+                                                                        solid_filter, light_scale, ris, glass_nee,
+                                                                        secondary_lod, far_albedo, far_albedo_m) = key
         if renderer == "cycles":  # a Blender process, not a Mitsuba scene: nothing of the path tracer is loaded for it
             return self._cycles_start(key, cams, started - submitted)
         if self.mi.variant() != self.variant_of[mode]:
@@ -4539,12 +4953,14 @@ class Renderer:
                 looks = {2: Look(hidden, lights, env, env_scale, env_rot, band=2, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
-                               light_scale=light_scale)}
+                               light_scale=light_scale, ris=ris, glass_nee=glass_nee, secondary_lod=secondary_lod,
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m)}
             else:  # one band per render
                 looks = {b: Look(hidden, lights, env, env_scale, env_rot, band=b, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
-                               light_scale=light_scale)
+                               light_scale=light_scale, ris=ris, glass_nee=glass_nee, secondary_lod=secondary_lod,
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m)
                          for b in {"rgb": (0,), "nir": (1,), "both": (0, 1)}[bands]}
             if renderer in ("raster", "solid"):  # the rasterized preview (raster.py): drawn here, one image a view
                 return self._raster_start(key, resident, cams, next(iter(looks.values())), follow, started - submitted,

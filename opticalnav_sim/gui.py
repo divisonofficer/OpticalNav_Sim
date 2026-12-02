@@ -48,6 +48,142 @@ FIREFLY_K = 4.0       # a bucket brighter than this many times the median bucket
 FIREFLY_FLOOR = 1e-3  # radiance a dark pixel's buckets may reach before they count as one
 
 
+def depth_edges(depth: np.ndarray, rel: float = 0.05, grow: int = 1) -> np.ndarray:
+    """Pixels within ``grow`` pixels of a depth step of more than ``rel`` (or of a pixel with no surface): their colour
+    mixes two surfaces while their depth is one of them, so a reprojection puts it in the wrong place."""
+    z = np.asarray(depth, np.float64)
+    H, W = z.shape
+    e = np.zeros((H, W), bool)
+    for dz, a, b in ((np.abs(np.diff(z, axis=0)), (slice(0, -1), slice(None)), (slice(1, None), slice(None))),
+                     (np.abs(np.diff(z, axis=1)), (slice(None), slice(0, -1)), (slice(None), slice(1, None)))):
+        ref = np.minimum(z[a], z[b])
+        step = (dz > rel * np.maximum(ref, 1e-6)) | (z[a] <= 0) != (z[b] <= 0)
+        e[a] |= step
+        e[b] |= step
+    for _ in range(grow):
+        g = e.copy()
+        g[1:] |= e[:-1]; g[:-1] |= e[1:]; g[:, 1:] |= e[:, :-1]; g[:, :-1] |= e[:, 1:]
+        e = g
+    return e
+
+
+def reproject(prev_mean: dict, prev_depth: np.ndarray, prev_view: dict, depth: np.ndarray, view: dict,
+              tol: float | None = None, bilinear: bool = True, edges: int = -1,
+              cubic: bool = True) -> tuple[np.ndarray, dict]:
+    """The previous camera's picture seen from the current one: (valid mask H x W, {key: H x W x C}). A pixel takes the
+    previous picture's value where its surface (the current depth, m along the view axis) lands inside the previous
+    camera and at the depth the previous camera saw there (within ``tol``); elsewhere it is invalid. Nearest pixel.
+    Cameras as the render server's (frames.camera_at_position: columns right, up, -forward; pixel centres at
+    u = (2 (x + .5) / W - 1) tan(hfov / 2), v = (1 - 2 (y + .5) / H) tan(hfov / 2) H / W)."""
+    tol = TEMPORAL_DEPTH_TOL if tol is None else tol
+    H, W = depth.shape[:2]
+    M = np.asarray(view["camera_to_world"], np.float64).reshape(4, 4)
+    t = math.tan(math.radians(float(view["hfov_deg"])) / 2.0)
+    u = (2.0 * (np.arange(W) + 0.5) / W - 1.0) * t
+    v = (1.0 - 2.0 * (np.arange(H) + 0.5) / H) * t * H / W
+    uu, vv = np.meshgrid(u, v)
+    z = np.asarray(depth, np.float64).reshape(H, W)
+    right, up, fwd, eye = M[:3, 0], M[:3, 1], -M[:3, 2], M[:3, 3]
+    P = eye + z[..., None] * (fwd + uu[..., None] * right + vv[..., None] * up)
+    Mp = np.asarray(prev_view["camera_to_world"], np.float64).reshape(4, 4)
+    Hp, Wp = prev_depth.shape[:2]
+    tp = math.tan(math.radians(float(prev_view["hfov_deg"])) / 2.0)
+    d = P - Mp[:3, 3]
+    zp = d @ (-Mp[:3, 2])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        up_ = (d @ Mp[:3, 0]) / (zp * tp)
+        vp_ = (d @ Mp[:3, 1]) / (zp * tp * Hp / Wp)
+        xp = np.floor((up_ + 1.0) * Wp / 2.0).astype(np.int64, copy=False)
+        yp = np.floor((1.0 - vp_) * Hp / 2.0).astype(np.int64, copy=False)
+    inside = (z > 0) & (zp > 0) & (xp >= 0) & (xp < Wp) & (yp >= 0) & (yp < Hp) & np.isfinite(up_) & np.isfinite(vp_)
+    xs, ys = np.clip(xp, 0, Wp - 1), np.clip(yp, 0, Hp - 1)
+    pd = np.asarray(prev_depth, np.float64).reshape(Hp, Wp)
+    seen = pd[ys, xs]
+    valid = inside & (seen > 0) & (np.abs(seen - zp) <= tol * zp + 1e-3)
+    if edges >= 0:   # pixels at a depth edge, in either camera, start from the new pass alone
+        valid &= ~depth_edges(z, grow=edges) & ~depth_edges(pd, grow=edges)[ys, xs]
+    if not bilinear:
+        return valid, {k: a[ys, xs] for k, a in prev_mean.items()}
+    # bilinear among the four nearest previous pixels whose depth agrees (nearest-pixel picking left about 0.1 relative
+    # MSE of its own per step on PH56 at 1 degree a frame, and a moving camera reprojects every frame)
+    with np.errstate(invalid="ignore"):
+        fx = (up_ + 1.0) * Wp / 2.0 - 0.5
+        fy = (1.0 - vp_) * Hp / 2.0 - 0.5
+    x0, y0 = np.floor(np.nan_to_num(fx)).astype(np.int64), np.floor(np.nan_to_num(fy)).astype(np.int64)
+    ax, ay = np.nan_to_num(fx) - x0, np.nan_to_num(fy) - y0
+    wsum = np.zeros(z.shape)
+    out = {k: np.zeros(a.shape[:2] and (H, W) + a.shape[2:], np.float64) for k, a in prev_mean.items()}
+    for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
+        xi, yi = np.clip(x0 + dx, 0, Wp - 1), np.clip(y0 + dy, 0, Hp - 1)
+        w = (ax if dx else 1 - ax) * (ay if dy else 1 - ay)
+        dn = pd[yi, xi]
+        ok = valid & (x0 + dx >= 0) & (x0 + dx < Wp) & (y0 + dy >= 0) & (y0 + dy < Hp) & (dn > 0) \
+            & (np.abs(dn - zp) <= tol * zp + 1e-3)
+        w = np.where(ok, w, 0.0)
+        wsum += w
+        for k, a in prev_mean.items():
+            out[k] += (w[..., None] if a.ndim == 3 else w) * a[yi, xi]
+    good = wsum > 1e-6
+    for k, a in prev_mean.items():
+        nearest = a[ys, xs]
+        out[k] = np.where(good[..., None] if a.ndim == 3 else good,
+                          out[k] / np.maximum(wsum, 1e-6)[..., None] if a.ndim == 3 else out[k] / np.maximum(wsum, 1e-6),
+                          nearest).astype(np.float32)
+    if not cubic:
+        return valid, out
+    # Catmull-Rom over the 4 x 4 previous pixels where all sixteen are this surface (bilinear elsewhere), held within the
+    # inner 2 x 2's range (no ringing): resampled every frame, bilinear blurs the history a little more each time
+    def cr(t):
+        t2, t3 = t * t, t * t * t
+        return ((-t3 + 2 * t2 - t) / 2, (3 * t3 - 5 * t2 + 2) / 2, (-3 * t3 + 4 * t2 + t) / 2, (t3 - t2) / 2)
+    wx, wy = cr(ax), cr(ay)
+    all_ok = valid.copy()
+    taps = []
+    for j in range(4):
+        for i in range(4):
+            xi, yi = x0 + i - 1, y0 + j - 1
+            inside = (xi >= 0) & (xi < Wp) & (yi >= 0) & (yi < Hp)
+            xc, yc = np.clip(xi, 0, Wp - 1), np.clip(yi, 0, Hp - 1)
+            dn = pd[yc, xc]
+            all_ok &= inside & (dn > 0) & (np.abs(dn - zp) <= tol * zp + 1e-3)
+            taps.append((wx[i] * wy[j], xc, yc))
+    for k, a in prev_mean.items():
+        c = np.zeros((H, W) + a.shape[2:], np.float64)
+        lo = np.full((H, W) + a.shape[2:], np.inf)
+        hi = np.full((H, W) + a.shape[2:], -np.inf)
+        for n, (w, xc, yc) in enumerate(taps):
+            v = a[yc, xc]
+            c += (w[..., None] if a.ndim == 3 else w) * v
+            if n in (5, 6, 9, 10):   # the inner 2 x 2
+                lo, hi = np.minimum(lo, v), np.maximum(hi, v)
+        c = np.clip(c, lo, hi)
+        keep = all_ok[..., None] if a.ndim == 3 else all_ok
+        out[k] = np.where(keep, c, out[k]).astype(np.float32)
+    return valid, out
+
+
+def box_mean(a: np.ndarray, r: int) -> np.ndarray:
+    """The mean over each pixel's (2r+1) x (2r+1) window (edges: the window inside the picture), by summed-area tables."""
+    a = np.asarray(a, np.float64)
+    H, W = a.shape[:2]
+    c = np.zeros((H + 1, W + 1) + a.shape[2:])
+    c[1:, 1:] = a.cumsum(0).cumsum(1)
+    y0, y1 = np.clip(np.arange(H) - r, 0, H), np.clip(np.arange(H) + r + 1, 0, H)
+    x0, x1 = np.clip(np.arange(W) - r, 0, W), np.clip(np.arange(W) + r + 1, 0, W)
+    s = c[y1][:, x1] - c[y0][:, x1] - c[y1][:, x0] + c[y0][:, x0]
+    n = ((y1 - y0)[:, None] * (x1 - x0)[None, :]).astype(np.float64)
+    return s / (n[..., None] if a.ndim == 3 else n)
+
+
+def clip_history(history: np.ndarray, current: np.ndarray, gamma: float, r: int = 2) -> np.ndarray:
+    """``history`` held within the current pass's local mean +- ``gamma`` local standard deviations, per channel
+    (variance clipping, as temporal antialiasing does): light that changed with the view (wet road, car paint) and a
+    firefly the old picture kept are cut to what this pass's neighbourhood allows."""
+    mu = box_mean(current, r)
+    sd = np.sqrt(np.maximum(box_mean(np.asarray(current, np.float64) ** 2, r) - mu ** 2, 0.0))
+    return np.clip(history, mu - gamma * sd, mu + gamma * sd).astype(np.float32)
+
+
 def robust_mean(acc: dict[str, np.ndarray], counts) -> dict[str, np.ndarray]:
     """The mean of the accumulated passes, fireflies held back. ``acc[k]`` holds FIREFLY_BUCKETS sums of
     passes (dealt round-robin) and ``counts`` how many passes each holds. Per pixel and band, a bucket whose
@@ -109,6 +245,22 @@ STILL_S = 0.06
 # picture denoised into blotches (the noise left is coarse and the network smooths it into flat patches); from 64 spp
 # on it is clean. Below, the raw mean is shown (fireflies held back).
 DENOISE_MIN_SPP = 64
+# Temporal reuse (live view, path tracer): a new camera's first pass starts from the last camera's mean reprojected
+# through both depths (pixels whose surface the old camera saw at the same distance), counted as at most this many
+# samples; pixels the old camera did not see start from the pass alone. A moving camera then shows ~16 spp of its own
+# over up to TEMPORAL_SPP of the frames before (biased: light that changed with the view, a moving robot, lags a few
+# frames). 0: off (each camera from nothing, as before). The history is held within TEMPORAL_GAMMA local standard
+# deviations of the new pass (clip_history). PH56, a camera turning 1 degree a frame, 16 spp passes, relative MSE against
+# 1024 spp (frames 3-11): the pass alone 0.91; with history capped at 16 / 32 / 48 / 64 / 112 / 240 spp 0.40 / 0.34 /
+# 0.33 / 0.34 / 0.36 / 0.37 (gamma 1; unclipped at 112: 0.42). Longer histories carry each frame's reprojection error
+# (about 0.06 to 0.09 a step: light that changes with the view, resampling) further. Resampling: Catmull-Rom where the
+# 4 x 4 previous pixels are one surface (one step's error 0.105 nearest, 0.087 bilinear, 0.078 Catmull-Rom); in one run
+# at 48 spp, bilinear 0.184, Catmull-Rom 0.165 (the pass alone 0.641). Two thirds of a step's error is in 1% of the
+# pixels (wires, poles, rails, small lamps: a pixel's colour mixes two surfaces, its depth is one); leaving depth edges
+# to the new pass alone was worse (0.33 -> 0.39 .. 0.45).
+TEMPORAL_SPP = int(os.environ.get("OPTICALNAV_TEMPORAL_SPP", "48"))
+TEMPORAL_GAMMA = float(os.environ.get("OPTICALNAV_TEMPORAL_GAMMA", "1.0"))
+TEMPORAL_DEPTH_TOL = 0.02   # relative depth difference of a pixel's surface in the two cameras still taken as the same
 CYCLES_MAX_PASS_SPP = 512   # a Cycles call: ~38 ms of its own (session, scene sync, the EXR) + ~1.9 ms a sample at 512 x 384
 PANE_BANDS = ("rgb", "r", "g", "b", "nir")  # rgb: colour image, luminance polarization (the dataset's)
 PANE_VIEWS = ("img", "dolp", "aolp", "s1", "s2", "depth")  # depth: the same for every band
@@ -255,6 +407,9 @@ class Session:
         self.acc: dict[str, np.ndarray] = {}  # per key, FIREFLY_BUCKETS sums of passes (see robust_mean)
         self.acc_n = [0] * FIREFLY_BUCKETS     # passes in each of them
         self.robust = bool(robust)             # fireflies held back (robust_mean), else the plain mean
+        self.temporal = TEMPORAL_SPP > 0       # a new camera starts from the last one's picture (reproject)
+        self._history: dict | None = None      # the last camera's sums, depth and view (under _acc_lock)
+        self._depth_now = None                 # the current camera's depth, from its passes (under _acc_lock)
         self.auto = True                  # accumulate while the camera stays put
         self.error = ""
         self.started = False
@@ -796,7 +951,8 @@ class Session:
         mode = self.render_mode_now()
         view = {"scan": scene, "variant": variant, "camera_to_world": c2w, "width": sim.width, "height": sim.height,
                 "hfov_deg": sim._hfov_deg(sim.width, sim.height), "spp": self.pass_spp, "mode": mode,
-                "denoise": False, "preview": False, "s3": False, "depth": self.wants_depth(), "lights": sim.lights, "env": dict(sim.env),
+                "denoise": False, "preview": False, "s3": False,
+                "depth": self.wants_depth() or (self.temporal and sim.renderer == "path"), "lights": sim.lights, "env": dict(sim.env),
                 "bands": sim.bands, "flash_band": sim.flash_band, "nir": dict(sim.nir), "lighting": sim.lighting, "lamps": sim.lamps,
                 "flash_scale": sim.flash_scale, "flash_offset": list(sim.flash_offset), "max_depth": sim.max_depth, "rr_depth": sim.rr_depth,
                 "renderer": sim.renderer, "raster_aa": sim.raster_aa, "caustics": sim.caustics, "nir_range": list(sim.nir_range), "active_split": sim.active_split,
@@ -839,10 +995,14 @@ class Session:
         }
         with self.cv:
             self.gen += 1
+            left = self.view   # the camera being left: its sums and depth become the next camera's history
             self.view, self.gen_started = view, time.monotonic()
             self.issued = self.published = 0
             self.spp_issued = 0
             with self._acc_lock:
+                if self.acc and self._depth_now is not None and left is not None:   # the camera left: its picture
+                    self._history = {"acc": self.acc, "spp": self.spp_done, "depth": self._depth_now, "view": left}
+                self._depth_now = None
                 self.passes = self.spp_done = 0
                 self.acc, self.acc_n = {}, [0] * FIREFLY_BUCKETS
             self.error = ""
@@ -906,6 +1066,8 @@ class Session:
                 # Cycles: its own OptiX denoiser at any spp (16 spp denoised measured as clean as 256 raw on PH33: 0.29 s)
                 engine = view.get("renderer", "path")
                 display = seed == 0 and self.sim.denoise and ((engine == "path" and spp >= DENOISE_MIN_SPP) or engine == "cycles")
+                if display and engine == "path" and self._history_for(view) is not None:
+                    display = False   # accumulated over the reprojected history and denoised with it (_publish)
                 if display:
                     view["denoise"] = True
                 self.sent += 1
@@ -974,6 +1136,10 @@ class Session:
         if current:
             spp = int(view["spp"])
             with self._acc_lock:   # the sums: the publisher reads them under it, a move empties them under it
+                if gen == self.gen and self.passes == 0 and out.get("depth") is not None:
+                    self._seed_history(view, out, spp)
+                if gen == self.gen and out.get("depth") is not None:
+                    self._depth_now = np.asarray(out["depth"], np.float32)
                 if gen == self.gen:
                     b = int(np.argmin(self.acc_n))  # the lightest bucket: passes differ in size, so not round-robin
                     for k in ACCUMULATED:
@@ -994,6 +1160,54 @@ class Session:
             if self._job is None or self._job["gen"] <= gen:
                 self._job = job   # the newest state to show: one not yet taken is replaced (several passes, one picture)
             self.cv.notify_all()
+
+    def _history_for(self, view: dict) -> dict | None:
+        """The last camera's picture when it can start ``view``'s (TEMPORAL_SPP): the path tracer, the same scene and look
+        (everything of the view but the camera, the samples and the robot's place), the same size."""
+        h = self._history
+        if not self.temporal or h is None or view.get("renderer", "path") != "path":
+            return None
+        skip = ("camera_to_world", "spp", "seed", "denoise", "bodies", "objects", "depth")
+        same = all(h["view"].get(k) == view.get(k) for k in set(h["view"]) | set(view) if k not in skip)
+        return h if same else None
+
+    def _seed_history(self, view: dict, out: dict, spp: int) -> None:
+        """Under _acc_lock, before a new camera's first pass is added: its sums start as the last camera's mean
+        reprojected (reproject), weighted as up to TEMPORAL_SPP samples, the pixels it did not see filled with this pass
+        itself (their mean is then the pass alone)."""
+        h = self._history_for(view)
+        if h is None or not h["acc"]:
+            return
+        weight = int(min(h["spp"], TEMPORAL_SPP)) // FIREFLY_BUCKETS * FIREFLY_BUCKETS
+        if weight <= 0:
+            return
+        keys = [k for k in ACCUMULATED if k in out and k in h["acc"]]
+        prev_mean = {k: h["acc"][k].sum(axis=0) / max(h["spp"], 1) for k in keys}
+        current = {k: np.asarray(out[k], np.float32) for k in keys}
+        if any(prev_mean[k].shape != current[k].shape for k in keys):
+            return
+        try:
+            from . import temporal
+            if temporal.available():   # on the GPU: a few ms (the CPU path: ~230 ms at 640 x 480 for S0, S1, S2)
+                starts, frac = temporal.start(prev_mean, h["depth"], h["view"], np.asarray(out["depth"]), view, current,
+                                              TEMPORAL_DEPTH_TOL, TEMPORAL_GAMMA)
+            else:
+                valid, warped = reproject(prev_mean, h["depth"], h["view"], np.asarray(out["depth"]), view)
+                starts = {}
+                for k in keys:
+                    a = current[k]
+                    held = clip_history(warped[k], a, TEMPORAL_GAMMA) if TEMPORAL_GAMMA > 0 else warped[k]
+                    starts[k] = np.where(valid[..., None] if a.ndim == 3 else valid, held, a).astype(np.float32)
+                frac = float(valid.mean())
+        except Exception as exc:  # noqa: BLE001 - this camera from nothing rather than no picture
+            print(f"[temporal] {type(exc).__name__}: {exc}", flush=True)
+            return
+        share = weight / FIREFLY_BUCKETS
+        for k in keys:
+            self.acc[k] = np.repeat((starts[k] * share)[None], FIREFLY_BUCKETS, axis=0)
+        self.acc_n = [share] * FIREFLY_BUCKETS
+        self.spp_done = weight
+        self.temporal_valid = frac
 
     def _publisher(self) -> None:
         """Make the picture of the newest state and publish it: the mean of the passes so far (fireflies held back),

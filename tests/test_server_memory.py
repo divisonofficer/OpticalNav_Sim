@@ -37,3 +37,18 @@ def test_switch_frees_the_other_by_need(monkeypatch):
     mem["used"] = 0.4
     assert not need.must_free_other("cycles", "small")
     assert need.must_free_other("mitsuba", "small")   # per backend
+
+
+def test_merge_stamp_changes_with_the_scene_files(tmp_path):
+    scene = tmp_path / "s"
+    scene.mkdir()
+    assert server.merge_stamp(scene) is None   # no base.xml: nothing to merge
+    (scene / "base.xml").write_text("<scene/>")
+    a = server.merge_stamp(scene)
+    assert a == server.merge_stamp(scene)
+    (scene / "base.xml").write_text("<scene version='2'/>")
+    assert server.merge_stamp(scene) != a
+    stamps = server._MergeStamps(tmp_path / "cache" / "merge_checked.json")
+    assert stamps.get("s") is None
+    stamps.put("s", server.merge_stamp(scene))
+    assert stamps.get("s") == server.merge_stamp(scene)

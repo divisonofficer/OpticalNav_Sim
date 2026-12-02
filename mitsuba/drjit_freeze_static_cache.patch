@@ -1,3 +1,22 @@
+diff --git a/ext/drjit-core b/ext/drjit-core
+--- a/ext/drjit-core
++++ b/ext/drjit-core
+@@ -1 +1 @@
+-Subproject commit 3b96411288b9938889045308654ba37d4ef24b71
++Subproject commit 3b96411288b9938889045308654ba37d4ef24b71-dirty
+diff --git a/src/python/detail.cpp b/src/python/detail.cpp
+index 0070502..6e0ccd2 100644
+--- a/src/python/detail.cpp
++++ b/src/python/detail.cpp
+@@ -516,6 +516,8 @@ void export_detail(nb::module_ &m) {
+     d.def("malloc_watermark", &jit_malloc_watermark,
+           "backend"_a,
+           "Return the peak memory usage (watermark) for a given backend");
++    d.def("trim_tables", &jit_trim_tables,
++          "Give the host memory of Dr.Jit's variable tables back after a large trace (OpticalNav); returns bytes freed.");
+     d.def("malloc_clear_statistics", &jit_malloc_clear_statistics,
+           "Clear memory allocation statistics");
+     d.def("launch_stats", []() {
 diff --git a/src/python/freeze.cpp b/src/python/freeze.cpp
 index 77387b2..7cd0032 100644
 --- a/src/python/freeze.cpp
@@ -1132,3 +1151,138 @@ index d96ba37..2f31ad3 100644
  
      FrozenFunction(const FrozenFunction &)            = delete;
      FrozenFunction &operator=(const FrozenFunction &) = delete;
+diff --git a/ext/drjit-core/include/drjit-core/jit.h b/ext/drjit-core/include/drjit-core/jit.h
+index dc57758..94b9f53 100644
+--- a/ext/drjit-core/include/drjit-core/jit.h
++++ b/ext/drjit-core/include/drjit-core/jit.h
+@@ -466,6 +466,18 @@ extern JIT_EXPORT void jit_flush_malloc_cache();
+ /// Clear the peak memory usage statistics
+ extern JIT_EXPORT void jit_malloc_clear_statistics();
+ 
++/**
++ * \brief Give the host memory of the variable tables back (OpticalNav)
++ *
++ * Tracing a large kernel (or a frozen recording of one) grows the variable
++ * table and the local value numbering map to tens of millions of entries;
++ * neither shrinks afterwards (8 GB on a 1800-object scene). This rehashes the
++ * LVN map to its current size and returns the pages of the variable table
++ * whose 64 entries are all unused to the OS (madvise). Returns the bytes freed
++ * (an estimate).
++ */
++extern JIT_EXPORT size_t jit_trim_tables();
++
+ /// Flush internal kernel cache
+ extern JIT_EXPORT void jit_flush_kernel_cache();
+ 
+diff --git a/ext/drjit-core/src/api.cpp b/ext/drjit-core/src/api.cpp
+index 84b9f47..27941a7 100644
+--- a/ext/drjit-core/src/api.cpp
++++ b/ext/drjit-core/src/api.cpp
+@@ -657,6 +657,11 @@ void jit_malloc_clear_statistics() {
+     jitc_malloc_clear_statistics();
+ }
+ 
++size_t jit_trim_tables() {
++    lock_guard guard(state.lock);
++    return jitc_trim_tables();
++}
++
+ int jit_malloc_device(void *ptr) {
+     lock_guard guard(state.lock);
+     return jitc_malloc_device(ptr);
+diff --git a/ext/drjit-core/src/internal.h b/ext/drjit-core/src/internal.h
+index f561021..44f3a3e 100644
+--- a/ext/drjit-core/src/internal.h
++++ b/ext/drjit-core/src/internal.h
+@@ -1113,6 +1113,10 @@ struct State {
+     uint32_t scope_ctr = SCOPE_DYNAMIC;
+     size_t variable_counter = 0;
+ 
++    /// Weak-reference counter given to a variable slot whose page jitc_trim_tables() returned to the OS (it reads back
++    /// as zero): never a counter a weak reference taken before the trim holds
++    uint32_t trimmed_counter = 0;
++
+     /// Must be held to execute jitc_eval()
+     Lock eval_lock;
+ 
+diff --git a/ext/drjit-core/src/var.cpp b/ext/drjit-core/src/var.cpp
+index c75a354..632ee00 100644
+--- a/ext/drjit-core/src/var.cpp
++++ b/ext/drjit-core/src/var.cpp
+@@ -796,7 +796,7 @@ uint32_t jitc_var_new(Variable &v, bool disable_lvn) {
+     // overlaps the slot write below.
+     VariableKey key(v);
+     size_t key_hash = lvn ? VariableKeyHasher()(key) : 0;
+-    v.counter = vo->counter;
++    v.counter = (vo->counter == 0 && from_unused && st.trimmed_counter) ? st.trimmed_counter : vo->counter;
+     *vo = v;
+ 
+     bool cse_hit = false;
+@@ -3350,3 +3350,56 @@ JIT_EXPORT void jitc_sanitation_checkpoint() {
+     state.variables = std::move(variables_copy);
+ }
+ #endif
++
++
++// OpticalNav: see jit_trim_tables() in jit.h
++#if !defined(_WIN32)
++#  include <sys/mman.h>
++#  include <unistd.h>
++#endif
++
++size_t jitc_trim_tables() {
++    State &st = state;
++    size_t freed = 0;
++
++    // The LVN map: its bucket array, sized for the largest trace, down to its current entries
++    size_t buckets_before = st.lvn_map.bucket_count();
++    st.lvn_map.rehash(0);
++    size_t buckets_after = st.lvn_map.bucket_count();
++    if (buckets_before > buckets_after)
++        freed += (buckets_before - buckets_after) * (sizeof(VariableKey) + 2 * sizeof(uint32_t) + 4);
++
++#if !defined(_WIN32)
++    // The variable table: one bit-set word of the free list covers 64 slots of 64 bytes (a page); runs of whole free words
++    // whose pages lie inside the table are returned. A returned slot reads back as zero: its next variable takes
++    // 'trimmed_counter' as weak-reference counter (a value no earlier counter of that slot can hold).
++    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
++    const std::vector<uint64_t> &words = st.unused_variables.words;
++    uint8_t *base = (uint8_t *) st.variables.data();
++    size_t n = st.variables.size(), run_start = 0;
++    bool in_run = false;
++    auto flush_run = [&](size_t w_begin, size_t w_end) {
++        uintptr_t lo = (uintptr_t) (base + w_begin * 64 * sizeof(Variable)),
++                  hi = (uintptr_t) (base + std::min(w_end * 64, n) * sizeof(Variable));
++        lo = (lo + page - 1) & ~(uintptr_t) (page - 1);
++        hi = hi & ~(uintptr_t) (page - 1);
++        if (hi > lo && madvise((void *) lo, hi - lo, MADV_DONTNEED) == 0)
++            freed += hi - lo;
++    };
++    for (size_t w = 1; w < words.size(); ++w) {   // word 0 holds the null variable
++        bool free_word = words[w] == ~(uint64_t) 0 && (w + 1) * 64 <= n;
++        if (free_word && !in_run) {
++            run_start = w;
++            in_run = true;
++        } else if (!free_word && in_run) {
++            flush_run(run_start, w);
++            in_run = false;
++        }
++    }
++    if (in_run)
++        flush_run(run_start, words.size());
++    if (freed)
++        st.trimmed_counter = 0x80000000u | (uint32_t) ((st.trimmed_counter + 1) & 0x7fffffffu);
++#endif
++    return freed;
++}
+diff --git a/ext/drjit-core/src/var.h b/ext/drjit-core/src/var.h
+index e68d12f..16f74e3 100644
+--- a/ext/drjit-core/src/var.h
++++ b/ext/drjit-core/src/var.h
+@@ -418,3 +418,6 @@ template <typename T> uint32_t jitc_var_new_take_ownership(Variable &v, drjit::u
+ 
+     return result;
+ }
++
++/// See jit_trim_tables() in jit.h (OpticalNav)
++extern size_t jitc_trim_tables();

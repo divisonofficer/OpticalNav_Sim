@@ -6,7 +6,10 @@
 #include <mitsuba/render/integrator.h>
 #include <mitsuba/render/mueller.h>
 #include <mitsuba/render/records.h>
+#include <mitsuba/render/fresnel.h>
+#include <mitsuba/core/warp.h>
 #include <drjit/if_stmt.h>
+#include <drjit/while_loop.h>
 
 NAMESPACE_BEGIN(mitsuba)
 
@@ -100,12 +103,41 @@ public:
         // runtime_polarization: also polarization on or off as an input (both paths traced: a frozen recording of PH56
         // took 19.5 GB of host memory instead of ~12, past the machine). Off: 'unpolarized' stays a constant
         m_runtime_polarization = m_runtime && props.get<bool>("runtime_polarization", false);
+        // ris: light samples on the grid drawn as that many candidates, one kept by resampled importance (below); 0 off.
+        // With runtime_settings the count is an input (rt_ris), the candidate loop traced once either way
+        m_ris = props.get<uint32_t>("ris", 0);
+        /* glass_nee: light samples go on through thin glass (a smooth dielectric: delta transmission and nothing else) as
+           a straight line, times each interface's Fresnel transmission (a Mueller matrix in polarized variants, IOR
+           glass_eta), instead of being blocked; and a BSDF-sampled path that reaches a light through such glass alone
+           after its last rough bounce is no longer counted (the light sample has it). Window panes: a street lit by
+           the rooms behind them came only through refraction paths a BSDF sample rarely finds (PH56's lit windows).
+           Thin-pane approximation: the pane's sideways shift and total internal reflection are ignored. With
+           runtime_settings, rt_glass (0: off, as before) switches it per frame. */
+        m_glass_nee = props.get<bool>("glass_nee", false);
+        /* secondary_lod: the vertices after a path's first are handed to their BSDFs marked (time + 1e4, on a copy of the
+           interaction): cyclestex runs its program with fewer noise octaves there (three quarters of PH56's GPU time,
+           for about a sixth of its light). rt_lod switches it per frame. */
+        m_secondary_lod = props.get<bool>("secondary_lod", false);
+        /* far_albedo: a path's vertices after its first, on surfaces whose first vertex (what the pixel shows) is far
+           from the camera, skip their BSDF (and its procedural textures): a diffuse bounce with the hit shape's albedo
+           from albedo_tab (shape registry id -> 4 floats, the server's estimate of the BSDF's reflectance). Exact up to
+           rt_far_near metres from the camera, approximate past rt_far_far, in between chosen at random with the
+           exact share falling linearly (no seam). On PH56 the vertices after the first were three quarters of the GPU
+           time for about a sixth of the light. Biased: far surfaces' indirect light loses gloss and pattern. */
+        m_far_albedo = props.get<bool>("far_albedo", false);
+        m_glass_eta = props.get<ScalarFloat>("glass_eta", 1.5f);
         if constexpr (dr::is_jit_v<Float>) {
             m_rt_max_depth = dr::opaque<UInt32>(m_max_depth);
             m_rt_rr_depth = dr::opaque<UInt32>(m_rr_depth);
             m_rt_caustics = dr::opaque<UInt32>(m_caustics ? 1u : 0u);
             m_rt_unpolarized = dr::opaque<UInt32>(m_unpolarized ? 1u : 0u);
             m_rt_sky_nir = dr::opaque<Float>(m_sky_nir);
+            m_rt_ris = dr::opaque<UInt32>(std::max(m_ris, 1u));
+            m_rt_glass = dr::opaque<UInt32>(m_glass_nee ? 1u : 0u);
+            m_rt_lod = dr::opaque<UInt32>(m_secondary_lod ? 1u : 0u);
+            m_rt_far_on = dr::opaque<UInt32>(m_far_albedo ? 1u : 0u);
+            m_rt_far_near = dr::opaque<Float>(1.f);
+            m_rt_far_far = dr::opaque<Float>(10.f);
         }
         m_assist = std::string(props.get<std::string_view>("assist", ""));
         m_hidden = std::string(props.get<std::string_view>("hidden", ""));
@@ -151,11 +183,12 @@ public:
         }
     }
 
-    std::pair<DirectionSample3f, Spectrum> grid_sample_emitter(const Scene *scene, const SurfaceInteraction3f &si,
-                                                               const Point2f &sample_, bool test_visibility,
-                                                               Mask active) const {
-        if constexpr (!dr::is_jit_v<Float>) {   // scalar variants: the scene's own sampling (m_grid_on stays false)
-            return scene->sample_emitter_direction(si, sample_, test_visibility, active);
+    /// One light sample from the grid cell's pmf, no visibility test: (direction sample with the pdf of picking that
+    /// light times its own, the emitted radiance over that pdf)
+    std::pair<DirectionSample3f, Spectrum> grid_candidate(const Scene *scene, const SurfaceInteraction3f &si,
+                                                          const Point2f &sample_, Mask active) const {
+        if constexpr (!dr::is_jit_v<Float>) {   // scalar variants: the scene's own sampling (no grid)
+            return scene->sample_emitter_direction(si, sample_, false, active);
         } else {
         Point2f sample(sample_);
         UInt32 cell = grid_cell(si.p);
@@ -174,6 +207,17 @@ public:
         auto [ds, spec] = emitter->sample_direction(si, sample, active);
         ds.pdf *= pmf;
         spec *= dr::select(pmf > 0.f, dr::rcp(pmf), 0.f);
+        return { ds, spec };
+        }
+    }
+
+    std::pair<DirectionSample3f, Spectrum> grid_sample_emitter(const Scene *scene, const SurfaceInteraction3f &si,
+                                                               const Point2f &sample_, bool test_visibility,
+                                                               Mask active) const {
+        if constexpr (!dr::is_jit_v<Float>) {   // scalar variants: the scene's own sampling (m_grid_on stays false)
+            return scene->sample_emitter_direction(si, sample_, test_visibility, active);
+        } else {
+        auto [ds, spec] = grid_candidate(scene, si, sample_, active);
         active &= (ds.pdf != 0.f);
         if (test_visibility && dr::any_or<true>(active)) {
             Mask occluded = scene->ray_test(si.spawn_ray_to(ds.p), active);
@@ -184,6 +228,56 @@ public:
         }
     }
 
+    /* Resampled importance sampling of the grid's light samples (one frame of ReSTIR's direct light, no state across
+       pixels or frames): M candidates drawn as grid_sample_emitter draws one, each weighed by the light it would bring
+       before shadowing (target: mean emitted radiance times |cos| at the shading point; no BSDF, as Cycles' light tree
+       does not need one), one kept in proportion and the only one shadow-tested. The kept sample's weight is its radiance
+       over its target times the candidates' mean weight: unbiased (the target is positive wherever the light gives
+       anything). ds.pdf stays the picked light's own pdf, so MIS against BSDF samples keeps weights that sum to one.
+       On PH56 (572 lights) nine tenths of a 16 spp frame's noise is direct light: the light picked. */
+    std::pair<DirectionSample3f, Spectrum> grid_sample_emitter_ris(const Scene *scene, const SurfaceInteraction3f &si,
+                                                                   Sampler *sampler, bool test_visibility,
+                                                                   Mask active) const {
+        if constexpr (!dr::is_jit_v<Float>) {
+            return scene->sample_emitter_direction(si, sampler->next_2d(active), test_visibility, active);
+        } else {
+            UInt32 count = m_runtime ? UInt32(m_rt_ris) : UInt32(std::max(m_ris, 1u));
+            UInt32 i = dr::zeros<UInt32>(dr::width(si.p));
+            Float wsum = dr::zeros<Float>(dr::width(si.p)), target = dr::zeros<Float>(dr::width(si.p));
+            DirectionSample3f ds = dr::zeros<DirectionSample3f>(dr::width(si.p));
+            Spectrum spec = dr::zeros<Spectrum>(dr::width(si.p));
+            ref<Sampler> s(sampler);
+            std::tie(i, wsum, target, ds, spec, s) = dr::while_loop(
+                std::make_tuple(i, wsum, target, ds, spec, s),
+                [&](const UInt32 &i, const Float &, const Float &, const DirectionSample3f &, const Spectrum &,
+                    const ref<Sampler> &) { return active && (i < count); },
+                [&](UInt32 &i, Float &wsum, Float &target, DirectionSample3f &ds, Spectrum &spec, ref<Sampler> &s) {
+                    auto [ds_c, spec_c] = grid_candidate(scene, si, s->next_2d(), true);
+                    Float cos_c = dr::abs(dr::dot(si.n, ds_c.d));
+                    Float level = dr::mean(unpolarized_spectrum(spec_c));   // radiance over pdf, averaged over lanes
+                    Float w = dr::select(ds_c.pdf > 0.f, dr::maximum(level, 0.f) * cos_c, 0.f);   // target over pdf
+                    wsum += w;
+                    Mask take = (w > 0.f) && (s->next_1d() * wsum < w);
+                    dr::masked(ds, take) = ds_c;
+                    dr::masked(spec, take) = spec_c;
+                    dr::masked(target, take) = w * ds_c.pdf;
+                    i += 1u;
+                },
+                "path_nocaustics_ris");
+            Mask kept = active && (wsum > 0.f) && (target > 0.f);
+            // the kept sample's radiance over its target, times the mean candidate weight
+            spec = dr::select(kept, spec * (ds.pdf * wsum / (Float(count) * target)), dr::zeros<Spectrum>());
+            dr::masked(ds.pdf, !kept) = 0.f;
+            Mask shoot = kept;
+            if (test_visibility && dr::any_or<true>(shoot)) {
+                Mask occluded = scene->ray_test(si.spawn_ray_to(ds.p), shoot);
+                dr::masked(spec, occluded) = 0.f;
+                dr::masked(ds.pdf, occluded) = 0.f;
+            }
+            return { ds, spec };
+        }
+    }
+
     void traverse(TraversalCallback *cb) override {
         cb->put("grid_meta", m_grid_meta, ParamFlags::NonDifferentiable);
         cb->put("grid_pdf", m_grid_pdf, ParamFlags::NonDifferentiable);
@@ -191,12 +285,19 @@ public:
         cb->put("grid_alias", m_grid_alias, ParamFlags::NonDifferentiable);
         cb->put("grid_lut", m_grid_lut, ParamFlags::NonDifferentiable);
         cb->put("hidden_tab", m_hidden_tab, ParamFlags::NonDifferentiable);
+        cb->put("albedo_tab", m_albedo_tab, ParamFlags::NonDifferentiable);
         if (m_runtime) {
             cb->put("rt_max_depth", m_rt_max_depth, ParamFlags::NonDifferentiable);
             cb->put("rt_rr_depth", m_rt_rr_depth, ParamFlags::NonDifferentiable);
             cb->put("rt_caustics", m_rt_caustics, ParamFlags::NonDifferentiable);
             cb->put("rt_unpolarized", m_rt_unpolarized, ParamFlags::NonDifferentiable);
             cb->put("rt_sky_nir", m_rt_sky_nir, ParamFlags::NonDifferentiable);
+            cb->put("rt_ris", m_rt_ris, ParamFlags::NonDifferentiable);
+            cb->put("rt_glass", m_rt_glass, ParamFlags::NonDifferentiable);
+            cb->put("rt_lod", m_rt_lod, ParamFlags::NonDifferentiable);
+            cb->put("rt_far_on", m_rt_far_on, ParamFlags::NonDifferentiable);
+            cb->put("rt_far_near", m_rt_far_near, ParamFlags::NonDifferentiable);
+            cb->put("rt_far_far", m_rt_far_far, ParamFlags::NonDifferentiable);
         }
     }
 
@@ -255,6 +356,55 @@ public:
             }
         }
     };
+
+    /// glass_nee: one interface of thin glass crossed straight along ``d`` (world, from the shading point towards the light):
+    /// light arrives along d's reverse. Fresnel transmission as the dielectric BSDF has it (Mueller matrix in the world's
+    /// Stokes bases, polarized; the unpolarized share otherwise), times the radiance scale of the crossing.
+    template <typename S> S glass_transmission(const SurfaceInteraction3f &hsi, const Vector3f &d) const {
+        /* A pane's two faces are parallel: light leaves it at the angle it entered, and by reciprocity the glass-to-air
+           face transmits as the air-to-glass one at the air-side angle. Both faces are taken at that angle (the straight
+           line's angle inside the glass is the air-side one; used as is, past 41.8 degrees it read as total internal
+           reflection and a lit room behind a window came out 1.8% dark). The pair's radiance scales cancel. */
+        Vector3f wo_hat = hsi.to_local(d), wi_hat = hsi.wi;   // light arrives along -wo_hat, leaves along wi_hat
+        Float cos_air = dr::abs(Frame3f::cos_theta(wo_hat));
+        if constexpr (std::is_same_v<S, Spectrum> && is_polarized_v<Spectrum>) {
+            Spectrum T = mueller::specular_transmission(UnpolarizedSpectrum(cos_air), UnpolarizedSpectrum(m_glass_eta));
+            Vector3f n(0, 0, 1);
+            Vector3f s_in = dr::cross(n, -wo_hat), s_out = dr::cross(n, wi_hat);
+            Mask collinear = dr::all(s_in == Vector3f(0));
+            s_in = dr::select(collinear, Vector3f(1, 0, 0), dr::normalize(s_in));
+            s_out = dr::select(collinear, Vector3f(1, 0, 0), dr::normalize(s_out));
+            T = mueller::rotate_mueller_basis(T, -wo_hat, s_in, mueller::stokes_basis(-wo_hat),
+                                              wi_hat, s_out, mueller::stokes_basis(wi_hat));
+            return hsi.to_world_mueller(T, -wo_hat, wi_hat);
+        } else {
+            auto [r_i, cos_theta_t, eta_it, eta_ti] = fresnel(cos_air, Float(m_glass_eta));
+            return S(1.f - r_i);
+        }
+    }
+
+    /// far_albedo: an unpolarized value as a path of type ``S`` carries it (a depolarizer in polarized variants)
+    template <typename S> S unpolarized_as(const UnpolarizedSpectrum &v) const {
+        if constexpr (is_polarized_v<Spectrum> && std::is_same_v<S, Spectrum>)
+            return mueller::depolarizer(v);
+        else
+            return S(v);
+    }
+
+    /// far_albedo: the hit shape's albedo from albedo_tab (0.5 grey where the table has none)
+    UnpolarizedSpectrum shape_albedo(const ShapePtr &shape, Mask active) const {
+        if constexpr (!dr::is_jit_v<Float>) {
+            (void) shape; (void) active;
+            return UnpolarizedSpectrum(.5f);
+        } else {
+            UInt32 id = dr::reinterpret_array<UInt32>(shape);
+            Mask ok = active && (id != 0u) && (id * 4u + 3u < (uint32_t) dr::width(m_albedo_tab));
+            UnpolarizedSpectrum a;
+            for (size_t c = 0; c < dr::size_v<UnpolarizedSpectrum>; ++c)
+                a[c] = dr::gather<Float>(m_albedo_tab, id * 4u + (uint32_t) std::min<size_t>(c, 3), ok);
+            return dr::select(ok, a, UnpolarizedSpectrum(.5f));
+        }
+    }
 
     /// The value of a BSDF or an emitter as a path of type ``S`` carries it (the whole Mueller matrix, or its (0, 0) entry)
     template <typename S> S lift(const Spectrum &x) const {
@@ -443,6 +593,39 @@ public:
             }
             return blocked;
         };
+        /* glass_nee: a light sample's shadow ray stepped through thin glass and hidden shapes (six surfaces at most):
+           (blocked, transmission from the light to the shading point, went through glass). A symbolic loop: traced once. */
+        auto glass_shadow = [&](const SurfaceInteraction3f &si, const DirectionSample3f &ds, Mask active) {
+            Mask glass_on = m_runtime ? Mask(m_rt_glass != 0u) : Mask(true);
+            Ray3f sray = si.spawn_ray_to(ds.p);
+            S T(1.f);
+            Mask blocked = false, through = false, done = !active;
+            UInt32 k = dr::zeros<UInt32>(dr::width(si.p));
+            std::tie(sray, T, blocked, through, done, k) = dr::while_loop(
+                std::make_tuple(sray, T, blocked, through, done, k),
+                [](const Ray3f &, const S &, const Mask &, const Mask &, const Mask &done, const UInt32 &k) {
+                    return !done && (k < 6u);
+                },
+                [&](Ray3f &sray, S &T, Mask &blocked, Mask &through, Mask &done, UInt32 &k) {
+                    PreliminaryIntersection3f pi = scene->ray_intersect_preliminary(sray, false, false, 0, 0, true);
+                    Mask hit = pi.is_valid();
+                    SurfaceInteraction3f hsi = pi.compute_surface_interaction(sray, +RayFlags::All, hit);
+                    Mask hid = hit && is_hidden(pi.shape);
+                    UInt32 fl = hsi.bsdf(RayDifferential3f(sray))->flags(hit && !hid);
+                    Mask glass = hit && !hid && glass_on && has_flag(fl, BSDFFlags::DeltaTransmission) &&
+                                 !has_flag(fl, BSDFFlags::Smooth);
+                    Mask stop = hit && !hid && !glass;
+                    dr::masked(T, glass) = T * glass_transmission<S>(hsi, sray.d);
+                    through |= glass;
+                    blocked |= stop;
+                    done |= !hit || stop;
+                    dr::masked(sray, hit && !stop) = hsi.spawn_ray_to(ds.p);
+                    k += 1u;
+                },
+                "path_nocaustics_glass_shadow");
+            blocked |= !done;   // still surfaces in the way after six: blocked
+            return std::make_tuple(blocked, T, through);
+        };
 
         // If m_hide_emitters == false, the environment emitter will be visible
         // ('only' ignores every emitter but the assist one, the environment included)
@@ -475,12 +658,14 @@ public:
             Bool prev_nondiffuse;
             Bool rough_seen;
             Bool prev_caustic;
+            Bool glass_chain;   // glass_nee: glass transmissions only since the last rough bounce
+            Float primary_dist; // far_albedo: the path's length to its first rough vertex
             Bool active;
             Sampler* sampler;
 
             DRJIT_STRUCT(LoopState, ray, pi, throughput, result, eta, depth, \
                 valid_ray, prev_si, prev_bsdf_pdf, prev_bsdf_delta,
-                prev_nondiffuse, rough_seen, prev_caustic, active, sampler)
+                prev_nondiffuse, rough_seen, prev_caustic, glass_chain, primary_dist, active, sampler)
         } ls = {
             ray,
             pi,
@@ -495,6 +680,8 @@ public:
             /* prev_nondiffuse = */ Bool(false),
             /* rough_seen   = */ Bool(false),
             /* prev_caustic = */ Bool(false),
+            /* glass_chain  = */ Bool(false),
+            /* primary_dist = */ Float(0.f),
             active,
             sampler
         };
@@ -541,7 +728,7 @@ public:
         dr::tie(ls) = dr::while_loop(dr::make_tuple(ls),
             [](const LoopState& ls) { return ls.active; },
             [this, scene, bsdf_ctx, &skip_assist, &assist_hits, assist_emitter, &hidden_shapes,
-             &skip_hidden, &shadow_blocked](LoopState& ls) {
+             &skip_hidden, &shadow_blocked, &glass_shadow](LoopState& ls) {
 
             /* dr::while_loop implicitly masks all code in the loop using the
                'active' flag, so there is no need to pass it to every function */
@@ -583,6 +770,9 @@ public:
                     hit_active &= (m_rt_caustics != 0u) || !ls.prev_caustic;
                 else if (!m_caustics)
                     hit_active &= !ls.prev_caustic;
+                // glass_nee: light reached through glass alone after a rough bounce is the light samples' now
+                if (m_glass_nee)
+                    hit_active &= !(ls.glass_chain && (m_runtime ? Mask(m_rt_glass != 0u) : Mask(true)));
                 // the environment: daylight's near-infrared share in the near-infrared lane (RGBN) or slot
                 ls.result = spec_fma(
                     ls.throughput,
@@ -602,14 +792,37 @@ public:
 
             BSDFPtr bsdf = si.bsdf(ls.ray);
 
+            // far_albedo: this vertex's BSDF left out (a diffuse bounce with the shape's albedo) for a far pixel's later
+            // vertices; its lanes call no BSDF (a null pointer)
+            Mask approx = false;
+            UnpolarizedSpectrum albedo(0.f);
+            if (m_far_albedo) {
+                // the path's first rough vertex is what the pixel shows (through glass or a mirror too): its distance
+                // along the path (summed over the glass and mirror segments before it) chooses, and it is exact
+                dr::masked(ls.primary_dist, !ls.rough_seen) = ls.primary_dist + si.t;
+                Float u_far = ls.sampler->next_1d();
+                Mask on = ls.rough_seen && si.is_valid() && (m_runtime ? Mask(m_rt_far_on != 0u) : Mask(true));
+                Float near = m_runtime ? m_rt_far_near : Float(1.f), far = m_runtime ? m_rt_far_far : Float(10.f);
+                Float p_exact = dr::clip((far - ls.primary_dist) / dr::maximum(far - near, 1e-4f), 0.f, 1.f);
+                approx = on && (u_far >= p_exact);
+                // only materials with a diffuse part and no transmission or delta lobe: glass stays glass (a shop
+                // window turned into a grey wall), metal stays metal (flags only: no texture evaluated)
+                UInt32 fl = bsdf->flags(approx);
+                approx &= has_flag(fl, BSDFFlags::DiffuseReflection) && !has_flag(fl, BSDFFlags::Transmission) &&
+                          !has_flag(fl, BSDFFlags::Delta) && !has_flag(fl, BSDFFlags::Null);   // Null: a cut-out (grating)
+                albedo = shape_albedo(si.shape, approx);
+                bsdf = dr::select(approx, BSDFPtr(nullptr), bsdf);
+            }
+
             // ---------------------- Emitter sampling ----------------------
 
             // Perform emitter sampling?
-            Mask active_em = active_next && has_flag(bsdf->flags(), BSDFFlags::Smooth);
+            Mask active_em = active_next && (approx || has_flag(bsdf->flags(), BSDFFlags::Smooth));
 
             DirectionSample3f ds = dr::zeros<DirectionSample3f>();
             S em_weight = dr::zeros<S>();
             Vector3f wo = dr::zeros<Vector3f>();
+            Mask glass_through = false;   // glass_nee: this light sample went through glass (no BSDF sample competes)
 
             if (dr::any_or<true>(active_em)) {
                 // Sample the emitter
@@ -626,14 +839,25 @@ public:
                     }
                 } else {
                     // with hidden shapes in the scene the visibility test is ours (shadow_blocked)
-                    auto [ds_s, w_s] = m_grid_on
-                        ? grid_sample_emitter(scene, si, ls.sampler->next_2d(), hidden_shapes.empty(), active_em)
-                        : scene->sample_emitter_direction(si, ls.sampler->next_2d(), hidden_shapes.empty(), active_em);
+                    bool own_test = hidden_shapes.empty() && !m_glass_nee;   // else the visibility test is below
+                    auto [ds_s, w_s] = !m_grid_on
+                        ? scene->sample_emitter_direction(si, ls.sampler->next_2d(), own_test, active_em)
+                        : m_ris ? grid_sample_emitter_ris(scene, si, ls.sampler, own_test, active_em)
+                                : grid_sample_emitter(scene, si, ls.sampler->next_2d(), own_test, active_em);
                     ds = ds_s;
                     em_weight = lift<S>(w_s);
                     if (m_assist_mode == AssistMode::Exclude || m_assist_mode == AssistMode::Split)
                         active_em &= ds.emitter != EmitterPtr(assist_emitter);
-                    if (!hidden_shapes.empty()) {
+                    if (m_glass_nee) {
+                        Mask sampled = active_em && (ds.pdf != 0.f);
+                        if (dr::any_or<true>(sampled)) {
+                            auto [occluded, T, through] = glass_shadow(si, ds, sampled);
+                            dr::masked(em_weight, sampled) = T * em_weight;
+                            dr::masked(em_weight, occluded) = 0.f;
+                            dr::masked(ds.pdf, occluded) = 0.f;
+                            glass_through = sampled && through && !occluded;
+                        }
+                    } else if (!hidden_shapes.empty()) {
                         Mask sampled = active_em && (ds.pdf != 0.f);
                         if (dr::any_or<true>(sampled)) {
                             Mask occluded = shadow_blocked(si, ds, sampled);
@@ -662,8 +886,27 @@ public:
             Float sample_1 = ls.sampler->next_1d();
             Point2f sample_2 = ls.sampler->next_2d();
 
+            // secondary_lod: after the path's first vertex the BSDF sees a marked copy (cyclestex: fewer noise octaves)
+            SurfaceInteraction3f si_b = si;
+            if (m_secondary_lod) {
+                Mask lod = (ls.depth > 0u) && (m_runtime ? Mask(m_rt_lod != 0u) : Mask(true));
+                dr::masked(si_b.time, lod) = si.time + 1e4f;
+            }
             auto [bsdf_val_m, bsdf_pdf, bsdf_sample, bsdf_weight_m]
-                = bsdf->eval_pdf_sample(bsdf_ctx, si, wo, sample_1, sample_2);
+                = bsdf->eval_pdf_sample(bsdf_ctx, si_b, wo, sample_1, sample_2);
+            Float cos_far = 0.f;   // far_albedo: the light sample's cosine on the shading side
+            if (m_far_albedo) {
+                Float side = dr::mulsign(Float(1.f), Frame3f::cos_theta(si.wi));
+                Vector3f wo_d = warp::square_to_cosine_hemisphere(sample_2);
+                wo_d.z() *= side;
+                dr::masked(bsdf_sample.wo, approx) = wo_d;
+                dr::masked(bsdf_sample.pdf, approx) = dr::abs(wo_d.z()) * dr::InvPi<Float>;
+                dr::masked(bsdf_sample.eta, approx) = 1.f;
+                dr::masked(bsdf_sample.sampled_type, approx) = UInt32(+BSDFFlags::DiffuseReflection);
+                dr::masked(bsdf_sample.sampled_component, approx) = UInt32(0);
+                cos_far = dr::maximum(Frame3f::cos_theta(wo) * side, 0.f);
+                dr::masked(bsdf_pdf, approx) = cos_far * dr::InvPi<Float>;
+            }
 
             // --------------- Emitter sampling contribution ----------------
 
@@ -675,10 +918,12 @@ public:
 
             if (dr::any_or<true>(active_em)) {
                 S bsdf_val = world_bsdf<S>(si, bsdf_val_m, -wo);
+                if (m_far_albedo)
+                    dr::masked(bsdf_val, approx) = unpolarized_as<S>(albedo * (cos_far * dr::InvPi<Float>));
 
                 // Compute the MIS weight
                 Float mis_em =
-                    dr::select(ds.delta, 1.f, mis_weight(ds.pdf, bsdf_pdf));
+                    dr::select(ds.delta || glass_through, 1.f, mis_weight(ds.pdf, bsdf_pdf));
 
                 // Accumulate, being careful with polarization (see spec_fma)
                 ls.result[active_em] = spec_fma(
@@ -698,7 +943,7 @@ public:
                     Mask occluded = scene->ray_test(si.spawn_ray_to(ds_f.p), active_f);
                     active_f &= !occluded;
                     Vector3f wo_f = si.to_local(ds_f.d);
-                    auto [val_f_m, pdf_f] = bsdf->eval_pdf(bsdf_ctx, si, wo_f, active_f);
+                    auto [val_f_m, pdf_f] = bsdf->eval_pdf(bsdf_ctx, si_b, wo_f, active_f);
                     active_f &= !(ls.rough_seen && (pdf_f > m_specular_pdf_threshold));
                     S val_f = world_bsdf<S>(si, val_f_m, -wo_f);
                     Float mis_f = dr::select(ds_f.delta, 1.f, mis_weight(ds_f.pdf, pdf_f));
@@ -709,6 +954,8 @@ public:
             // ---------------------- BSDF sampling ----------------------
 
             S bsdf_weight = world_bsdf<S>(si, bsdf_weight_m, -bsdf_sample.wo);
+            if (m_far_albedo)
+                dr::masked(bsdf_weight, approx) = unpolarized_as<S>(albedo);
 
             ls.ray = si.spawn_ray(si.to_world(bsdf_sample.wo));
 
@@ -732,6 +979,13 @@ public:
             ls.eta *= bsdf_sample.eta;
             ls.valid_ray |= ls.active && si.is_valid() &&
                          !has_flag(bsdf_sample.sampled_type, BSDFFlags::Null);
+
+            if (m_glass_nee) {   // before prev_bsdf_delta moves on: was the vertex before this one rough?
+                UInt32 fl = bsdf->flags();
+                Mask glass_t = has_flag(bsdf_sample.sampled_type, BSDFFlags::DeltaTransmission) &&
+                               has_flag(fl, BSDFFlags::DeltaTransmission) && !has_flag(fl, BSDFFlags::Smooth);
+                ls.glass_chain = glass_t && (ls.glass_chain || !ls.prev_bsdf_delta);
+            }
 
             // Information about the current vertex needed by the next iteration
             ls.prev_si = Interaction3f(si);
@@ -855,6 +1109,17 @@ public:
     bool m_unpolarized;
     bool m_runtime = false;
     bool m_runtime_polarization = false;
+    uint32_t m_ris = 0;
+    UInt32 m_rt_ris;
+    bool m_glass_nee = false;
+    ScalarFloat m_glass_eta = 1.5f;
+    UInt32 m_rt_glass;
+    bool m_secondary_lod = false;
+    UInt32 m_rt_lod;
+    bool m_far_albedo = false;
+    UInt32 m_rt_far_on;
+    Float m_rt_far_near, m_rt_far_far;
+    Float m_albedo_tab;   // far_albedo: shape registry id -> 4 floats (R, G, B, N), the server's
     UInt32 m_rt_max_depth, m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized;   // runtime_settings: the inputs
     Float m_rt_sky_nir;
     std::string m_assist;
@@ -873,7 +1138,8 @@ public:
 
     MI_DECLARE_CLASS(PathNoCausticsIntegrator)
     MI_TRAVERSE_CB(Base, m_grid_meta, m_grid_pdf, m_grid_prob, m_grid_alias, m_grid_lut, m_hidden_tab, m_rt_max_depth,
-                   m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized, m_rt_sky_nir)
+                   m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized, m_rt_sky_nir, m_rt_ris, m_rt_glass, m_rt_lod,
+                   m_rt_far_on, m_rt_far_near, m_rt_far_far, m_albedo_tab)
 };
 
 MI_EXPORT_PLUGIN(PathNoCausticsIntegrator)
