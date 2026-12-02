@@ -477,9 +477,6 @@ RFILTER = os.environ.get("OPTICALNAV_SIM_RFILTER", "box")
 FILM_OPEN = re.compile(r'(<film type="hdrfilm"[^>]*>)(.*?)(</film>)', re.S)
 
 
-SAMPLER = os.environ.get("OPTICALNAV_SIM_SAMPLER", "independent")   # ldsampler, multijitter, stratified, orthogonal
-
-
 def film_filter(text: str) -> str:
     """The scene text with RFILTER as every hdrfilm's reconstruction filter (a film naming its own keeps it)."""
     if RFILTER == "gaussian":
@@ -2438,8 +2435,6 @@ class Resident:
         self.name = f"{xml.parent.name}/{xml.name}" + (f"+{flash_xml.name}" if flash_xml is not None else "")
         self.score = progress.scene_score(text)  # sizes the recording-time estimate before any history
         text = film_filter(text)
-        if SAMPLER != "independent":   # an experiment's switch: the scene files name the independent sampler
-            text = text.replace('<sampler type="independent">', f'<sampler type="{SAMPLER}">')
         self.instance_groups = instance_refs(text)   # instance id -> its shapegroup's id: the raster preview draws their meshes
         self.geometry_epoch = 0   # counts moves of bodies and pushed objects (set_bodies, set_objects): the raster preview follows
         with progress.watch_load(mi, text, self.name):

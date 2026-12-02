@@ -242,6 +242,12 @@ def plain_properties(rest: str) -> bool:
 
 
 # ---------------------------------------------------------------- the plan (text only)
+# OPTICALNAV_MERGE_ANY_MATERIAL=1: shapes merge by their BSDF text alone. The material's name is part of the key because the
+# ground map reads friction by it; where the same BSDF goes under many names (PH56: 21 cars' paint, glass and tyres under a
+# name per car: 63 meshes for 3 BSDFs) that keeps apart what renders the same.
+ANY_MATERIAL = os.environ.get("OPTICALNAV_MERGE_ANY_MATERIAL", "0") != "0"
+
+
 def _plan(scene_dir: Path, texts: dict[str, str], keep, meta: dict | None, dynamic: dict | None = None,
           fresh: set | None = None) -> dict:
     """Which shapes merge with which, from the unmerged scene files: {"groups": [[id, ...], ...] (base order), "kept":
@@ -280,6 +286,7 @@ def _plan(scene_dir: Path, texts: dict[str, str], keep, meta: dict | None, dynam
 
     kept: Counter = Counter()
     groups: dict = {}
+    first_material: dict = {}
     for s in shapes:
         sid, note = s["id"], s["note"] if isinstance(s["note"], dict) else {}
         file = _FILENAME.search(s["inner"])
@@ -319,7 +326,10 @@ def _plan(scene_dir: Path, texts: dict[str, str], keep, meta: dict | None, dynam
             kept[reason] += 1
             continue
         # a kept movable object's shapes merge among themselves: one body, a mesh per material
-        key = (" ".join(rest.split()), str(note.get("material") or sid), dynamic.get(sid))
+        material = str(note.get("material") or sid)
+        if ANY_MATERIAL:   # one mesh per BSDF text, whatever the materials are called (the first part's name stands for all)
+            material = first_material.setdefault((" ".join(rest.split()), dynamic.get(sid)), material)
+        key = (" ".join(rest.split()), material, dynamic.get(sid))
         groups.setdefault(key, []).append(sid)
     out_groups, keys = [], []
     for key, ids in groups.items():
@@ -581,9 +591,15 @@ def write_merged(scene_dir: Path, arrays: list[dict], merged_inner: str, body: b
             f'<string name="filename" value="assets/{tmp.name}" />', merged_inner, count=1))
         bad = [k for k in ("positions", "uvs", "faces")
                if (back[k] is None) != (merged[k] is None) or (back[k] is not None and not np.array_equal(back[k], merged[k]))]
-        if (back["normals"] is None) != (merged["normals"] is None) or (merged["normals"] is not None and not np.allclose(
-                back["normals"], merged["normals"], rtol=0, atol=NORMAL_TOLERANCE)):
+        if (back["normals"] is None) != (merged["normals"] is None):
             bad.append("normals")
+        elif merged["normals"] is not None:
+            # a vertex without a normal (length 0: a degenerate face's, PH56's cars have ~120 a body) has none to keep: the
+            # loader's renormalisation gives it another value each way, and the whole group stayed apart for it
+            a, b = np.asarray(merged["normals"]).reshape(-1, 3), np.asarray(back["normals"]).reshape(-1, 3)
+            real = np.linalg.norm(a, axis=1) > 1e-6
+            if a.shape != b.shape or not np.allclose(b[real], a[real], rtol=0, atol=NORMAL_TOLERANCE):
+                bad.append("normals")
         for k, v in merged["attrs"].items():
             got = (back.get("attrs") or {}).get(k)
             if got is None or got.shape != v.shape or not np.array_equal(got, v):
