@@ -130,6 +130,10 @@ class SwitchNeed:
 
 SWITCH_NEED = SwitchNeed()
 ABORT_FILE = Path(os.environ.get("OPTICALNAV_SIM_CACHE", Path.home() / ".cache" / "opticalnav_sim")) / "server_abort.json"
+# scan -> its own procedural program budget (program_budget_text), halved each time the memory guard stops the server on
+# that scan: floorM2's 289 programs, 200 kept, peaked at 22 GB of 23 (albedo table, then the recording); 100 kept: 17 GB
+PROGRAM_BUDGETS = ABORT_FILE.parent / "program_budget.json"
+PROGRAM_BUDGET_MIN = 25
 
 
 def mesh_self_rays(mi, scene, per_mesh: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
@@ -271,6 +275,15 @@ def machine_memory() -> tuple[float, float]:
     return 1.0 - info.get("MemAvailable", total) / total, total / 1048576.0
 
 
+def program_budget_for(scan: str | None) -> int:
+    """How many distinct procedural programs ``scan`` keeps: PROGRAM_MAX, or less where the memory guard stopped it
+    (PROGRAM_BUDGETS)."""
+    try:
+        return int(json.loads(PROGRAM_BUDGETS.read_text()).get(scan, PROGRAM_MAX)) if scan else PROGRAM_MAX
+    except (OSError, ValueError):
+        return PROGRAM_MAX
+
+
 def start_memory_guard() -> None:
     """The watchdog thread (MEM_LIMIT)."""
     warned = [0.0]
@@ -298,6 +311,11 @@ def start_memory_guard() -> None:
             with contextlib.suppress(OSError):
                 ABORT_FILE.parent.mkdir(parents=True, exist_ok=True)
                 ABORT_FILE.write_text(json.dumps(note))
+            if note["scan"]:   # its next load keeps half as many procedural programs
+                with contextlib.suppress(OSError, ValueError):
+                    budgets = json.loads(PROGRAM_BUDGETS.read_text()) if PROGRAM_BUDGETS.exists() else {}
+                    budgets[note["scan"]] = max(PROGRAM_BUDGET_MIN, program_budget_for(note["scan"]) // 2)
+                    PROGRAM_BUDGETS.write_text(json.dumps(budgets, indent=1))
             print(f"[memory] {100 * used:.0f}% of {total:.0f} GB in use ({note['rss_gb']} GB this server) while "
                   f"{what or 'idle'} ({note['scan']}): exiting before the machine runs out", flush=True)
             _kill_children()   # a .blend conversion's Blender, a merge: they would go on filling memory without us
@@ -466,6 +484,14 @@ HIDDEN_LIGHT_PREFIX = "light_hidden_"
 # a Blender light that is off for the camera and also for glossy and transmission rays (path_nocaustics's
 # ``hidden_specular``): only diffuse bounces see it, a window pane or a mirror does not show it
 HIDDEN_SPEC_PREFIX = "light_hidden_spec_"
+# Shadow rays as Cycles traces them (path_nocaustics shadow_loop, Mitsuba build b10 after 2026-12-05): shapes whose material
+# lets shadow rays through (Blender: Mix by Light Path "Is Shadow Ray" with Transparent; Infinigen's window panes and the
+# street card outside them, which kept the sun out of every GEN room), hidden shapes that still cast shadows (camera
+# visibility off, shadow on: the leaf card outside the window), and alpha cutouts' partial shadows.
+# OPTICALNAV_SHADOW_LOOP=0: shadow rays as before.
+SHADOW_PASS_PREFIX = "shadowpass_"
+HIDDEN_SHADOW_PREFIX = "light_hidden_gobo_"
+SHADOW_LOOP = os.environ.get("OPTICALNAV_SHADOW_LOOP", "1") != "0"
 ASSIST_SHAPE = re.compile(r'\s*<shape type="rectangle" id="camera_assist_[a-z]+">.*?</shape>', re.S)
 SENSOR_BLOCK = re.compile(r"\s*<sensor\b.*?</sensor>", re.S)
 COMMENT = re.compile(r"\s*<!--.*?-->", re.S)
@@ -625,7 +651,9 @@ GLASS_NEE = os.environ.get("OPTICALNAV_GLASS_NEE", "0") != "0"
 # is past FAR_ALBEDO_M[0] metres from the camera has its later vertices' BSDFs (and their procedural textures) replaced
 # by a diffuse bounce with the hit shape's albedo (albedo_table), all of them past FAR_ALBEDO_M[1], at random in between.
 # A view's "far_albedo": false renders it exact (dataset renders); "far_albedo_m": [near, far] moves the band.
-FAR_ALBEDO = os.environ.get("OPTICALNAV_FAR_ALBEDO", "1") != "0"
+# Off by default: the albedo table compiles every BSDF of the scene once more, on the first load (liquorS, cold kernel
+# cache: first view 480 s with it, 211 s without; a 640 x 480 view then 2.3 s against 2.6 s). OPTICALNAV_FAR_ALBEDO=1.
+FAR_ALBEDO = os.environ.get("OPTICALNAV_FAR_ALBEDO", "0") != "0"
 FAR_ALBEDO_M = tuple(float(v) for v in os.environ.get("OPTICALNAV_FAR_ALBEDO_M", "1,10").split(","))
 SECONDARY_LOD = os.environ.get("OPTICALNAV_SECONDARY_LOD", "0") != "0"   # off: its cyclestex side took recordings past 20 GB
 # Denoiser guides: a denoised view also gets its first surfaces' diffuse albedo and normals (one ray a pixel, noiseless;
@@ -645,21 +673,66 @@ SCENEPACK = os.environ.get("OPTICALNAV_SCENEPACK", "0") != "0"   # see Resident:
 _CYCLESTEX = re.compile(r'<texture name="([a-z_]+)" type="cyclestex">(.*?)</texture>', re.S)
 
 
+def _program_preview(m) -> str:
+    """A ``cyclestex`` texture (a _CYCLESTEX match) as its preview: the image it reads (a reference) or its mean colour; a
+    roughness slot (``alpha``) by its preview's level squared, at least 0.01 (the converter's alpha)."""
+    name, body = m.group(1), m.group(2)
+    ref = re.search(r'<ref name="preview" id="([^"]+)"\s*/>', body)
+    col = re.search(r'<rgb name="preview" value="([^"]+)"', body)
+    level = float(np.mean([float(v) for v in col.group(1).split()])) if col else 0.5
+    if name == "alpha":
+        return f'<float name="alpha" value="{max(level * level, 0.01):.5f}" />'
+    if name == "height":   # a bumpmap's: flat (it takes one texture child with a gradient: bitmap or cyclestex, not an rgb)
+        return '<texture name="height" type="cyclestex"><string name="program" value="const 0" /></texture>'
+    if ref:
+        return f'<ref name="{name}" id="{ref.group(1)}" />'
+    return f'<rgb name="{name}" value="{col.group(1) if col else "0.5 0.5 0.5"}" />'
+
+
 def procedural_off_text(text: str) -> str:
-    """Every ``cyclestex`` texture (tools/blend_to_pack.py's procedural nodes) replaced by its preview: the image it reads
-    (a reference) or its mean colour; a roughness slot (``alpha``) by its preview's level squared, at least 0.01 (the
-    converter's alpha). The look before cyclestex, for speed comparisons and builds without the plugin."""
+    """Every ``cyclestex`` texture (tools/blend_to_pack.py's procedural nodes) replaced by its preview (_program_preview).
+    The look before cyclestex, for speed comparisons and builds without the plugin."""
+    return _CYCLESTEX.sub(_program_preview, text)
+
+
+# Distinct procedural programs a scene keeps (the most used; the rest as their previews). Each distinct program is code of its
+# own in the render kernel: floorM2 (289) died of host memory in its first recording, shopL (135) spent 24 min in OptiX
+# codegen on one kernel of 5.7 M ops. 0: no limit.
+PROGRAM_MAX = int(os.environ.get("OPTICALNAV_PROGRAM_MAX", "200"))
+_PROGRAM_VALUE = re.compile(r'<string name="program" value="([^"]*)"')
+
+
+_IMAGE_RADIANCE = re.compile(r'<texture name="radiance" type="bitmap">(.*?)</texture>', re.S)
+
+
+def uniform_image_emitters_text(text: str) -> tuple[str, int]:
+    """Every emitter with an image radiance (blend_to_pack's textured emission: a street card, a screen) behind a bandscale
+    that reports it as not spatially varying (``sample_uniform``; factors 1 in both bands: the same values). The area light
+    then samples its shape by area and reads the image where a sample lands. Sampled by the image instead, it maps each
+    sample to the surface through Mesh::eval_parameterization, a UV-space scene built lazily and dropped whenever the
+    mesh's vertices change (settling lifts every light): rebuilt inside a recording it failed ("memcpy_async ... source
+    pointer unknown"), rebuilt before a replay the replay crashed (segfault, the old scene's handle). Returns the count."""
+    out, n = _IMAGE_RADIANCE.subn(
+        lambda m: '<texture name="radiance" type="bandscale"><boolean name="sample_uniform" value="true" />'
+                  '<float name="nir" value="1" /><texture name="nested" type="bitmap">' + m.group(1) + '</texture></texture>',
+        text)
+    return out, n
+
+
+def program_budget_text(text: str, keep: int = PROGRAM_MAX) -> tuple[str, int]:
+    """``text`` with at most ``keep`` distinct cyclestex programs: those used by the most textures stay, the others become
+    their previews (_program_preview). Returns (text, programs demoted)."""
+    if keep <= 0:
+        return text, 0
+    uses = Counter(p.group(1) for m in _CYCLESTEX.finditer(text) for p in [_PROGRAM_VALUE.search(m.group(2))] if p)
+    if len(uses) <= keep:
+        return text, 0
+    kept = {p for p, _ in sorted(uses.items(), key=lambda pu: (-pu[1], len(pu[0])))[:keep]}
+
     def one(m):
-        name, body = m.group(1), m.group(2)
-        ref = re.search(r'<ref name="preview" id="([^"]+)"\s*/>', body)
-        col = re.search(r'<rgb name="preview" value="([^"]+)"', body)
-        level = float(np.mean([float(v) for v in col.group(1).split()])) if col else 0.5
-        if name == "alpha":
-            return f'<float name="alpha" value="{max(level * level, 0.01):.5f}" />'
-        if ref:
-            return f'<ref name="{name}" id="{ref.group(1)}" />'
-        return f'<rgb name="{name}" value="{col.group(1) if col else "0.5 0.5 0.5"}" />'
-    return _CYCLESTEX.sub(one, text)
+        p = _PROGRAM_VALUE.search(m.group(2))
+        return m.group(0) if p is None or p.group(1) in kept else _program_preview(m)
+    return _CYCLESTEX.sub(one, text), len(uses) - keep
 
 
 def nir_scene_text(text: str) -> str:
@@ -861,6 +934,48 @@ def notes_from_shapes(shapes: dict) -> list[dict]:
     return out
 
 
+_PART = re.compile(r"^(.+)__part_\d+$")
+
+
+def whole_lamps(notes: list[dict]) -> list[dict]:
+    """``notes`` with the parts of a lamp (``<id>__part_<n>``, the base id without a note of its own, its label a lamp's
+    (_LAMP)) as one note: id the base, label the first part's, box the parts' union (centre x/z, size_m, base_height_m)."""
+    groups: dict[str, list[dict]] = {}
+    for o in notes:
+        m = _PART.match(str(o.get("id") or ""))
+        if m and not o.get("is_emitter") and _LAMP.match(str(o.get("label", ""))) and (o.get("geometry") or {}).get("center"):
+            groups.setdefault(m.group(1), []).append(o)
+    if not groups:
+        return notes
+    have = {o.get("id") for o in notes}
+    out, done = [], set()
+    for o in notes:
+        m = _PART.match(str(o.get("id") or ""))
+        base = m.group(1) if m else None
+        if base not in groups or base in have:
+            out.append(o)
+            continue
+        if base in done:
+            continue
+        done.add(base)
+        lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
+        for p in groups[base]:
+            g = p["geometry"]
+            sx, sy, sz = (float(v) for v in g.get("size_m") or [0.0, 0.0, 0.0])
+            b = float(g.get("base_height_m") or 0.0)
+            (cx, cz) = (float(v) for v in g["center"])
+            lo = np.minimum(lo, [cx - sx / 2, b, cz - sz / 2])
+            hi = np.maximum(hi, [cx + sx / 2, b + sy, cz + sz / 2])
+        whole = dict(groups[base][0], id=base)
+        whole["geometry"] = dict(groups[base][0]["geometry"], center=[float((lo[0] + hi[0]) / 2), float((lo[2] + hi[2]) / 2)],
+                                 size_m=[float(v) for v in hi - lo], base_height_m=float(lo[1]))
+        out.append(whole)
+    return out
+
+
+_SPAWN_NO = re.compile(r"\.spawn_asset_(\d+)")  # an id's first spawn number (a light's names its fixture's)
+
+
 def pair_lamp_lights(notes: list[dict]) -> tuple[list[dict], dict, dict, list[dict]]:
     """The importer's light boxes (``PointLampFactory`` ids, a 0.6 m square or flat cube each) and the lamps that
     glow with them: (lamps, lamp id -> kind, lamp id -> its light, the lights left with no fixture).
@@ -875,9 +990,16 @@ def pair_lamp_lights(notes: list[dict]) -> tuple[list[dict], dict, dict, list[di
        nearest light with no seed of its own within 0.75 of its width (hand-built kits name lights by role:
        ``PointLampFactory_pendant_.spawn_asset_3``). A named lamp with no light stays a lamp (a dark one).
     2. By position, whatever the names: a light still alone takes the nearest asset (an id, a ``...Factory``
-       label) whose footprint holds it (10 cm to spare) and whose height is within 0.6 m of it: a track spot, a
-       ceiling fixture of a kit, any fixture a new kit brings. Kind FIXTURE: what glows follows from its parts.
-    3. Whatever is still alone (a light the importer placed by no mesh) is an orphan."""
+       label) whose footprint holds it (10 cm to spare) and whose height is within 0.6 m of it; of those, the one
+       whose centre is nearest (1 cm steps), on a tie the one whose spawn number the light's id carries
+       (``..._track_.spawn_asset_4_2`` -> ``TrackSpotFactory_<seed>_.spawn_asset_4``: cafeP_minimal's middle track
+       spots sit at their 6 m rail's centre, and the rail, first in the list, won the tie and glowed whole): a track spot, a ceiling fixture of a kit, any fixture a new kit brings. Kind FIXTURE:
+       what glows follows from its parts.
+    3. Whatever is still alone (a light the importer placed by no mesh) is an orphan.
+
+    A lamp written as parts, one note each (``<lamp>__part_<n>``: the .blend converter's split objects), is one
+    lamp here, its box their union: paired alone, a pendant's cord took the light and glowed whole (cafeP_minimal)."""
+    notes = whole_lamps(notes)
     lights = [o for o in notes if o.get("is_emitter") and PLACEHOLDER in str(o.get("id", ""))]
     keyed = {_SPAWN.search(o["id"]).groups(): o for o in lights if _SPAWN.search(o["id"])}
     loose = [o for o in lights if not _SPAWN.search(o["id"]) and (o.get("geometry") or {}).get("center")]
@@ -941,16 +1063,19 @@ def pair_lamp_lights(notes: list[dict]) -> tuple[list[dict], dict, dict, list[di
             continue
         (x, z), (lo, hi) = g["center"], height(light)
         y = (lo + hi) / 2
+        spawn_no = (_SPAWN_NO.search(light["id"]) or [None, None])[1]
         fits = []
         for o in assets:
             c, s = o["geometry"]["center"], [float(v) for v in o["geometry"].get("size_m") or [0.0, 0.0, 0.0]]
             b, t = height(o)
             if abs(x - c[0]) <= s[0] / 2 + 0.1 and abs(z - c[1]) <= s[2] / 2 + 0.1 and b - 0.6 <= y <= t + 0.6:
-                fits.append((math.dist((x, z), c), o))
+                d = math.dist((x, z), c)
+                same = spawn_no is not None and spawn_no == (_SPAWN_NO.search(o["id"]) or [None, None])[1]
+                fits.append((round(d / 0.01), not same, d, o))
         if not fits:
             orphans.append(light)
             continue
-        o = min(fits, key=lambda f: f[0])[1]
+        o = min(fits, key=lambda f: f[:3])[3]  # a tie by centre: the one the light's id names (a spot, not its rail)
         assets.remove(o)
         lamps.append(o)
         kinds[o["id"]] = FIXTURE
@@ -1574,6 +1699,11 @@ SPLIT_EMITTERS = os.environ.get("OPTICALNAV_SPLIT_EMITTERS", "1") != "0"
 VIEW_WEIGHTS = os.environ.get("OPTICALNAV_VIEW_EMITTER_WEIGHTS", "1") != "0"
 SPLIT_MIN_M = 2.0      # an emitting mesh whose box diagonal is longer than this is cut ...
 SPLIT_CELL_M = 1.0     # ... into pieces of a cell this big (its triangles first cut to edges this long)
+SPLIT_MAX_PIECES = 256  # ... and at most about this many: a bigger mesh gets bigger cells (GEN office floors' window backdrop
+                        # cards and ground photos, kilometres wide, made 19,000-29,000 emitters and the recording passed 22 GB)
+SPLIT_MAX_M = 60.0     # ... and one longer than this is not cut at all: a backdrop (a street card behind the windows, 90 m), one
+                       # light the grid counts as everywhere (GRID_WIDE_M); cut, floorM2's eight cards made 2,048 of its 2,407
+                       # emitters, stretched the grid over the 10 km to its room and the recording past the memory guard
 REWEIGHT_MOVE_M = 1.0  # the camera this far from where the weights were made: made again
 SPLIT_CACHE = Path(os.environ.get("OPTICALNAV_SIM_CACHE", Path.home() / ".cache" / "opticalnav_sim")) / "emitter_pieces"
 _EMITTING_PLY = re.compile(r'(\n[ \t]*<!--opticalnav-obj:(\{[^\n]*\})-->)?\n([ \t]*)<shape type="ply" id="([^"]+)">(.*?)\n\3</shape>', re.S)
@@ -1620,7 +1750,7 @@ def split_emitter_meshes(mi, text: str, base_dir: Path) -> tuple[str, int]:
         path = Path(file.group(1)) if file.group(1).startswith("/") else base_dir / file.group(1)
         try:
             key = hashlib.sha1(f"{path.stat().st_size}|{path.stat().st_mtime_ns}|{to_world.group(0) if to_world else ''}|"
-                               f"{SPLIT_MIN_M}|{SPLIT_CELL_M}".encode()).hexdigest()[:16]
+                               f"{SPLIT_MIN_M}|{SPLIT_CELL_M}|{SPLIT_MAX_PIECES}|{SPLIT_MAX_M}".encode()).hexdigest()[:16]
         except OSError:
             return m.group(0)
         folder = SPLIT_CACHE / f"{path.stem}_{key}"
@@ -1634,11 +1764,13 @@ def split_emitter_meshes(mi, text: str, base_dir: Path) -> tuple[str, int]:
             ps = mi.traverse(mesh)
             v = np.array(ps["vertex_positions"], np.float64).reshape(-1, 3)
             f = np.array(ps["faces"], np.int64).reshape(-1, 3)
-            if not len(f) or np.linalg.norm(v.max(0) - v.min(0)) < SPLIT_MIN_M:
+            if not len(f) or not SPLIT_MIN_M <= np.linalg.norm(v.max(0) - v.min(0)) <= SPLIT_MAX_M:
                 files = []
             else:
-                v, f = _subdivide(v, f, SPLIT_CELL_M)
-                cell = np.floor(v[f].mean(1) / SPLIT_CELL_M).astype(np.int64)
+                area = 0.5 * float(np.linalg.norm(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]), axis=1).sum())
+                size = max(SPLIT_CELL_M, (area / SPLIT_MAX_PIECES) ** 0.5)
+                v, f = _subdivide(v, f, size)
+                cell = np.floor(v[f].mean(1) / size).astype(np.int64)
                 _, group = np.unique(cell, axis=0, return_inverse=True)
                 folder.mkdir(parents=True, exist_ok=True)
                 files = []
@@ -1802,7 +1934,10 @@ def build_light_grid(mi, scene) -> dict | None:
             centre[i], radius[i] = place[0], GRID_POINT_R
             if place[1] is not None:
                 spots[i] = (place[1], math.radians(float(np.array(mi.traverse(e)["cutoff_angle"]).ravel()[0])))
-        elif s is None or "__light" in s.id():   # the environment, and a body's lamp (it moves): everywhere
+        elif s is None or "__light" in s.id() or s.id().startswith(ASSIST_PREFIX):
+            # the environment, a body's lamp and the camera's flash (they move): everywhere. The flash sits at the
+            # origin until the first frame moves it; a scene far from the origin (floorM2 at z 10 km) had its grid
+            # stretched over 10 km, 9.3 m cells, 58 of 15050 with a surface
             centre[i], radius[i] = (lo + hi) / 2, -1.0
         else:
             b = s.bbox()
@@ -1901,6 +2036,28 @@ def delta_light_place(mi, emitter):
     return m[:3, 3], m[:3, 2] / max(float(np.linalg.norm(m[:3, 2])), 1e-12), 2.0 * math.pi * (1.0 - math.cos(half))
 
 
+def prime_textured_emitters(mi, scene, emitters: list | None = None) -> list:
+    """Sample each emitter with an image (an area light's ``radiance`` bitmap: a street card, a screen, a sign) once, outside
+    any freeze recording, so nothing it builds lazily on a first sample is built inside one ("Tried to record a memcpy_async
+    operation, but the source pointer ... is unknown"). The server wraps these images in a bandscale with sample_uniform
+    (uniform_image_emitters_text), which leaves nothing lazy; this stays for an image that reaches a scene some other way.
+    ``emitters``: the list a first call returned, sampled again without the search. Returns the textured emitters."""
+    import drjit as dr
+
+    first = emitters is None
+    if first:
+        emitters = [e for e in scene.emitters() if any(k.endswith(".data") for k in mi.traverse(e).keys())]
+    for e in emitters:
+        si = dr.zeros(mi.SurfaceInteraction3f)
+        si.p = mi.Point3f(0.0, 0.0, 0.0)
+        ps, w = e.sample_position(0.0, mi.Point2f(0.5, 0.5))
+        ds, w2 = e.sample_direction(si, mi.Point2f(0.5, 0.5))
+        dr.eval(ps, w, ds, w2, e.pdf_direction(si, ds))
+    if first and emitters:
+        print(f"[resident] textured emitters primed: {len(emitters)}", flush=True)
+    return emitters
+
+
 def emitter_power_weights(mi, scene, radiance: dict[str, float]) -> dict[str, float]:
     """Pick the area emitters for next-event estimation in proportion to their power (radiance x area) instead of
     uniformly (Mitsuba's default, every ``sampling_weight`` 1): with 20-30 lights through an apartment, most
@@ -1924,6 +2081,15 @@ def emitter_power_weights(mi, scene, radiance: dict[str, float]) -> dict[str, fl
     for e in scene.emitters():   # point and spot lights (point_light_xml): power / pi = intensity x solid angle / pi
         place = delta_light_place(mi, e)
         key = f"{e.id()}.sampling_weight"
+        if place is None and key in params and float(params[key]) == 1.0 and mi.has_flag(e.flags(), mi.EmitterFlags.DeltaDirection):
+            # a sun: its irradiance as a light GRID_SKY_M away (the light grid weighs it there), in the area lights'
+            # units (radiance x area / distance^2 is their irradiance). At weight 1 it was one lamp's share among
+            # hundreds: GEN rooms' sun patches came from a few samples a pixel and the denoiser smoothed them away
+            pe = mi.traverse(e)
+            ik = next((k for k in ("irradiance.nested.value", "irradiance.value") if k in pe), None)
+            level = float(np.mean(np.array(pe[ik]).ravel()[:3])) if ik else 1.0
+            power[key] = level * GRID_SKY_M ** 2
+            continue
         if place is None or key not in params or float(params[key]) != 1.0:
             continue
         pe = mi.traverse(e)
@@ -2355,12 +2521,13 @@ class Resident:
     recording, so later changes replay the same recording."""
 
     hidden_specular = False  # the plugin knows ``hidden_specular`` (set by the server at start)
+    shadow_rays = False      # the plugin knows ``shadow_loop`` (SHADOW_LOOP; set by the server at start)
 
     def __init__(self, mi, xml: Path, mode: str, flash: dict | None = None, freeze: bool = False,
                  flash_xml: Path | None = None, hideable=(), envs=None, freeze_spp: int = 0, nir: bool = False,
                  pool: dict | None = None, upgrade_flash: bool = False, hidden: str = "", fill_gain: float = 1.0,
                  blender_power: bool = False, alpha_power: float = 1.0, watt_gain: float = 1.0, bodies: str = "",
-                 objects: dict | None = None):
+                 objects: dict | None = None, lamp_parts: bool = True):
         self.mi, self.mode = mi, mode
         # an RGBN variant: every render holds both bands (R, G, B lanes and the near-infrared lane)
         self.rgbn = "_rgbn" in mi.variant()
@@ -2396,8 +2563,11 @@ class Resident:
             return [float(v) for v in dr.ravel(box.min)], [float(v) for v in dr.ravel(box.max)]
 
         import drjit as dr
-        # OPTICALNAV_BOX_LIGHTS=1: lit lamps keep the importer's boxes (the earlier look, for comparisons)
-        text, self.lamp_lights = lamp_lights_text(text, mesh_info, lit=not os.environ.get("OPTICALNAV_BOX_LIGHTS"),
+        # OPTICALNAV_BOX_LIGHTS=1: lit lamps keep the importer's boxes (the earlier look, for comparisons).
+        # lamp_parts False (a scene converted from its .blend): its lights are Blender's own, camera-hidden, at Blender's
+        # place and cone (boxes_at_blender_power), so a lit lamp keeps its light; moved onto the lamp's parts it lit up
+        # cafeP_minimal's black track spot heads whole and its pendant cords (Cycles shows neither)
+        text, self.lamp_lights = lamp_lights_text(text, mesh_info, lit=lamp_parts and not os.environ.get("OPTICALNAV_BOX_LIGHTS"),
                                                   mesh_bounds=mesh_bounds, blender_power=blender_power, watt_gain=watt_gain)
         if alpha_power != 1.0:  # the simulator's own scenes: the importer's roughness as Blender's alpha (r**2)
             text = power_alpha_text(text, base_dir, alpha_power)
@@ -2423,8 +2593,18 @@ class Resident:
             hideable |= {m["id"] for m in pool["mirrors"]} | {g["id"] for g in pool["glass"]}
         if not PROCEDURAL:   # OPTICALNAV_PROCEDURAL=0: Blender's procedural nodes (cyclestex) off, their previews instead
             text = procedural_off_text(text)
+        else:
+            keep = program_budget_for(LOADING.get("scan"))
+            text, demoted = program_budget_text(text, keep)
+            if demoted:
+                print(f"[resident] {demoted} procedural programs past {keep} (OPTICALNAV_PROGRAM_MAX={PROGRAM_MAX}"
+                      f"{', lowered for this scene by the memory guard' if keep < PROGRAM_MAX else ''}) as their previews "
+                      "(the least used)", flush=True)
         if nir:  # base colours behind one visible / near-infrared switch (rgb2nir), lights per band (bandscale)
             text = band_lights_text(nir_scene_text(text), self.classes, self.groups)
+        text, n_img = uniform_image_emitters_text(text)
+        if n_img:
+            print(f"[resident] {n_img} image emitters sampled by area (bandscale sample_uniform)", flush=True)
         text, self.env_original = controllable_env(mi, text, xml.parent, blank_env_file(mi))
         if not os.environ.get("OPTICALNAV_KEEP_UNREFERENCED"):  # after every transform: they add referenced ids
             size = len(text)
@@ -2446,11 +2626,15 @@ class Resident:
             if SCENEPACK:
                 from . import scenepack
                 load_text, pack_reader = scenepack.attach(mi, xml.parent, text)
+            if os.environ.get("OPTICALNAV_DUMP_SCENE"):   # the text Mitsuba loads, for a standalone repro (a directory)
+                with contextlib.suppress(OSError):
+                    (Path(os.environ["OPTICALNAV_DUMP_SCENE"]) / f"{xml.parent.name}_{mode}.xml").write_text(load_text)
             try:
                 self.scene = mi.load_string(load_text, parallel=LOAD_PARALLEL)
             finally:
                 if pack_reader is not None:
                     scenepack.detach(pack_reader)
+        self.textured_emitters = prime_textured_emitters(mi, self.scene)
         # OPTICALNAV_UNIFORM_EMITTERS=1: Mitsuba's default, every emitter picked as often (for comparisons)
         self.emitter_weights = {} if os.environ.get("OPTICALNAV_UNIFORM_EMITTERS") else \
             emitter_power_weights(mi, self.scene, radiance)
@@ -2638,6 +2822,8 @@ class Resident:
                 inner["hidden"] = self.hidden
                 if self.hidden == HIDDEN_LIGHT_PREFIX and Resident.hidden_specular:
                     inner["hidden_specular"] = HIDDEN_SPEC_PREFIX
+            if Resident.shadow_rays:
+                inner.update(shadow_loop=True, shadow_pass=SHADOW_PASS_PREFIX, hidden_shadow=HIDDEN_SHADOW_PREFIX)
             if self.rr_depth:
                 inner["rr_depth"] = int(self.rr_depth)
             if pdf is not None:
@@ -2650,7 +2836,7 @@ class Resident:
                     inner["reference_axis"] = self.mi.ScalarVector3f(*spec["reference_axis"])
             self.integrators[key] = self.mi.load_dict(inner)
             self._give_light_grid(self.integrators[key])
-            if self.hidden:
+            if self.hidden or Resident.shadow_rays:
                 self._give_hidden_tab(self.integrators[key], self.hidden,
                                       HIDDEN_SPEC_PREFIX if self.hidden == HIDDEN_LIGHT_PREFIX and Resident.hidden_specular else "")
         return self.integrators[key]
@@ -2700,6 +2886,8 @@ class Resident:
                 inner["hidden"] = self.hidden
                 if self.hidden == HIDDEN_LIGHT_PREFIX and Resident.hidden_specular:
                     inner["hidden_specular"] = HIDDEN_SPEC_PREFIX
+            if Resident.shadow_rays:
+                inner.update(shadow_loop=True, shadow_pass=SHADOW_PASS_PREFIX, hidden_shadow=HIDDEN_SHADOW_PREFIX)
             if pdf is not None:
                 inner["specular_pdf_threshold"] = pdf
             if self.mode != "rgb" or self.rgbn:
@@ -2715,7 +2903,7 @@ class Resident:
                 ka = next(k for k in pa.keys() if k.endswith("albedo_tab"))
                 pa[ka] = self._albedo
                 pa.update()
-            if self.hidden:
+            if self.hidden or Resident.shadow_rays:
                 self._give_hidden_tab(it, self.hidden,
                                       HIDDEN_SPEC_PREFIX if self.hidden == HIDDEN_LIGHT_PREFIX and Resident.hidden_specular else "")
             self.__dict__.setdefault("_runtime_written", {})[key] = None
@@ -2772,8 +2960,13 @@ class Resident:
         for s, rid in zip(shapes, ids):
             sid = s.id()
             is_spec = bool(spec) and sid.startswith(spec)
-            if is_spec or sid.startswith(hidden):
+            if is_spec or (hidden and sid.startswith(hidden)):
                 tab[rid] = 3 if is_spec else 1
+            if Resident.shadow_rays:   # 4: shadow rays go through; 8: hidden, yet casts shadows
+                if sid.startswith(SHADOW_PASS_PREFIX):
+                    tab[rid] |= 4
+                if sid.startswith(HIDDEN_SHADOW_PREFIX):
+                    tab[rid] |= 8
         p[prefix + "hidden_tab"] = self.mi.UInt32(tab)
         p.update()
         return True
@@ -4210,6 +4403,9 @@ class Renderer:
         # an older plugin lacks ``hidden_specular``: such lights then show in reflections and through glass
         Resident.hidden_specular = self.has_hidden and self._has_plugin(
             {"type": "path_nocaustics", "hidden": HIDDEN_LIGHT_PREFIX, "hidden_specular": HIDDEN_SPEC_PREFIX})
+        Resident.shadow_rays = SHADOW_LOOP and self.has_nocaustics and self._has_plugin(
+            {"type": "path_nocaustics", "shadow_loop": True, "shadow_pass": SHADOW_PASS_PREFIX, "hidden_shadow": HIDDEN_SHADOW_PREFIX})
+        print(f"[serve] shadow rays: {'shadow_loop, shadow_pass, hidden_shadow' if Resident.shadow_rays else 'plain'}", flush=True)
         # path_nocaustics's "unpolarized" (2026-11-26): the rgb mode renders the polarized RGBN scene without Mueller
         # matrices (S0 per lane, 5.5 ms against 67 ms a 512x384 16 spp CS02 frame, the cuda_rgbn variant's own 5.4 ms):
         # one scene in memory for both modes, one load, recordings of one scene
@@ -4287,6 +4483,9 @@ class Renderer:
         from . import blend_scenes
         if sid_or_path in self.blend_files:
             sid, blend = sid_or_path, Path(self.blend_files[sid_or_path])
+        elif sid_or_path in self.meta and not Path(sid_or_path).suffix:
+            # a scene already served (converted beside the library, e.g. tools/blend_to_pack.py --scene-id ...): as it is
+            return sid_or_path
         else:
             sid, blend = blend_scenes.parse_spec(sid_or_path)
         # one conversion of a scene at a time: a second request (a client that gave up waiting and asked again) waits for
@@ -4314,7 +4513,10 @@ class Renderer:
         if not blend:
             return None
         path = self.scene_dir(scan) / blend["file"]
-        if not path.is_file():
+        try:
+            if not path.is_file():
+                return None
+        except OSError:   # a working copy another user made (a peer converting as root: /root/.cache/...) is not ours to read
             return None
         if blend.get("origin"):   # a working copy (blend_paths): Cycles needs where the original is, for its relative paths
             return path, tuple(blend["origin_offset"]), {"origin": blend["origin"], "moves": blend.get("moves")}
@@ -4663,6 +4865,7 @@ class Renderer:
                 blender_power=self.lamp_power == "blender" and own,
                 alpha_power=self.alpha_power if own and not self.direct_scene(scan) else 1.0,
                 watt_gain=math.pi if self.direct_scene(scan) else 1.0,
+                lamp_parts=not self.direct_scene(scan),
                 bodies=body_models.scene_xml(self.body_models, [(b, name) for b, name, _ in with_bodies[0]])
                 if with_bodies else "",
                 objects=self.object_shapes(scan) if with_bodies and OBJECT_INSTANCES else None)   # pushed: instances
@@ -5317,6 +5520,7 @@ class Renderer:
                                                   time.perf_counter(),
                                                   any(bool(v.get("depth")) for v in views[i:j]), hfovs).result()
             outs, kernels, render_s, denoise_s = done() if callable(done) else done  # (see _start: assemble)
+            self._keep_last(key, checked[i][1], outs[0] if outs else None, views[i])
             t0 = time.perf_counter()
             results.extend(self._finish(key[2], out, dtype, bool(views[i + n].get("preview", True)),
                                         bool(views[i + n].get("s3", True)))
@@ -5332,6 +5536,29 @@ class Renderer:
             i = j
         total["views"] = len(views)
         return results, total
+
+    def _keep_last(self, key: tuple, c2w, out: dict | None, view: dict) -> None:
+        """The last view rendered (whoever asked), for a viewer that only watches (GET /v1/last, /v1/last.jpg): a small
+        tone-mapped JPEG and what it shows. Depth and LiDAR requests are not pictures and are left out."""
+        try:
+            if out is None or view.get("renderer", "path") not in ("path", "cycles", "raster", "solid"):
+                return
+            img = out.get("radiance") if out.get("radiance") is not None else out.get("s0")
+            if img is None:
+                return
+            a = np.nan_to_num(np.asarray(img, np.float32)[..., :3])
+            a = a / max(float(np.percentile(a, 99)), 1e-6) * 0.9            # its own exposure: what it shows, not how bright
+            a = np.clip(a, 0, 1) ** (1 / 2.2)
+            from PIL import Image
+            import io
+            buf = io.BytesIO()
+            Image.fromarray((a * 255 + 0.5).astype(np.uint8)).save(buf, "JPEG", quality=85)
+            self.last_view = {"jpeg": buf.getvalue(), "meta": {
+                "scan": key[0], "mode": key[2], "width": key[3], "height": key[4], "hfov_deg": key[5], "spp": key[6],
+                "denoise": bool(key[8]), "camera_to_world": np.asarray(c2w, float).reshape(4, 4).round(4).tolist(),
+                "time": time.time(), "seq": getattr(self, "last_view", {}).get("meta", {}).get("seq", 0) + 1}}
+        except Exception as exc:  # noqa: BLE001 - a watcher's picture never fails a render
+            print(f"[last] {type(exc).__name__}: {exc}", flush=True)
 
     def render(self, view: dict, dtype) -> tuple[dict[str, np.ndarray], dict[str, float]]:
         results, timing = self.render_views([view], dtype)
@@ -5383,6 +5610,21 @@ def make_handler(renderer: Renderer, token: str | None = None):
                 return
             parts = [p for p in self.path.split("?")[0].split("/") if p]
             try:
+                if parts == ["v1", "last"]:   # the last view rendered: what it shows (a watching viewer)
+                    lv = getattr(renderer, "last_view", None)
+                    return self._json(200, {"last": lv["meta"] if lv else None, "activity": ACTIVITY.snapshot()})
+                if parts == ["v1", "last.jpg"]:
+                    lv = getattr(renderer, "last_view", None)
+                    if not lv:
+                        return self._json(404, {"error": "nothing rendered yet"})
+                    body = lv["jpeg"]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if parts == ["v1", "status"]:  # cheap; answers while a render, load or recording runs
                     served = renderer.served()
                     from . import blend_scenes
@@ -5582,7 +5824,11 @@ def make_handler(renderer: Renderer, token: str | None = None):
             except (BrokenPipeError, ConnectionResetError):  # the client left mid-reply (a viewer restarted)
                 return
             except Exception as exc:  # noqa: BLE001
-                self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
+                # the whole chain in the log: a frozen recording's own error is the cause, its message only "see above"
+                import traceback
+                print("[render] failed:\n" + "".join(traceback.format_exception(exc)), flush=True)
+                cause = f" (cause: {type(exc.__cause__).__name__}: {exc.__cause__})" if exc.__cause__ is not None else ""
+                self._json(500, {"error": f"{type(exc).__name__}: {exc}{cause}"})
 
     return Handler
 

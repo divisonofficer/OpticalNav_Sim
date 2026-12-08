@@ -65,6 +65,9 @@ def ensure(pack: Path, sid: str, blend: Path, force: bool = False, moved: dict |
         return 0.0
     pack.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
+    # the converter as it is now, before it runs: a stamp taken afterwards named a converter edited during the conversion
+    # (the scene then counted as converted by code that never ran on it)
+    version = converter_version()
     print(f"[blend] converting {blend.name} -> {sid} (the first time takes seconds to minutes)", flush=True)
     PROGRESS[sid] = {"fraction": 0.01, "stage": "복사", "t0": t0}
     moved = moved or {}
@@ -73,24 +76,36 @@ def ensure(pack: Path, sid: str, blend: Path, force: bool = False, moved: dict |
     moves_file = copy.parent / "moves.json"
     moves_file.write_text(json.dumps(moved))
     PROGRESS[sid] = {"fraction": 0.02, "stage": "시작", "t0": t0}
-    proc = subprocess.Popen([sys.executable, str(CONVERTER), "--pack", str(pack), "--blend", str(copy), "--scene-id", sid, "--link-blend",
-                             "--origin", str(origin), "--moves", str(moves_file)],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-    tail: list[str] = []
-    try:
-        for line in proc.stdout:
-            m = re.match(r"\[progress\] ([0-9.]+) (.*)", line)
-            if m:
-                PROGRESS[sid] = {"fraction": float(m.group(1)), "stage": m.group(2).strip(), "t0": t0}
-            tail = (tail + [line])[-40:]
-        proc.wait()
-    finally:
-        PROGRESS.pop(sid, None)
-    if proc.returncode or not (pack / "scenes" / sid / "base.xml").is_file():
+    def run(extra: list[str]) -> tuple[int, list[str], str]:
+        proc = subprocess.Popen([sys.executable, str(CONVERTER), "--pack", str(pack), "--blend", str(copy), "--scene-id", sid,
+                                 "--link-blend", "--origin", str(origin), "--moves", str(moves_file), *extra],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        tail: list[str] = []
+        stage = ""
+        try:
+            for line in proc.stdout:
+                m = re.match(r"\[progress\] ([0-9.]+) (.*)", line)
+                if m:
+                    stage = m.group(2).strip()
+                    PROGRESS[sid] = {"fraction": float(m.group(1)), "stage": stage, "t0": t0}
+                tail = (tail + [line])[-40:]
+            proc.wait()
+        finally:
+            PROGRESS.pop(sid, None)
+        return proc.returncode, tail, stage
+
+    code, tail, stage = run([])
+    if code:
+        # Blender itself can die in the bird's-eye map's Cycles render (REF_RURAL_04: Embree in rtcSetSharedGeometryBuffer);
+        # the map is optional (the viewer then draws the ground map alone): once more without it
+        print(f"[blend] {sid}: the converter died at '{stage}'; once more without the bird's-eye map", flush=True)
+        code, tail2, stage2 = run(["--no-map"])
+        tail = [f"(first try died at '{stage}')\n"] + tail2
+    if code or not (pack / "scenes" / sid / "base.xml").is_file():
         raise SystemExit(f"--blend: converting {blend} failed:\n{''.join(tail)[-1500:]}")
     st = blend.stat()
     (pack / "scenes" / sid / ".source.json").write_text(json.dumps(
-        {"blend": str(blend), "size": st.st_size, "mtime_ns": st.st_mtime_ns, "converter": converter_version()}))
+        {"blend": str(blend), "size": st.st_size, "mtime_ns": st.st_mtime_ns, "converter": version}))
     print(f"[blend] {sid} converted in {time.monotonic() - t0:.0f} s", flush=True)
     return time.monotonic() - t0
 

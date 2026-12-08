@@ -142,6 +142,18 @@ public:
         m_assist = std::string(props.get<std::string_view>("assist", ""));
         m_hidden = std::string(props.get<std::string_view>("hidden", ""));
         m_hidden_spec = std::string(props.get<std::string_view>("hidden_specular", ""));
+        /* Shadow rays as Cycles traces them (Blender's materials: Mix Shader by Light Path "Is Shadow Ray" with a
+           Transparent BSDF, alpha cutouts, ray visibility):
+           - shadow_pass: shapes (id prefix) that shadow rays go through, seen by every other ray (Infinigen's window
+             panes and the street card outside them: a sun that came in nowhere);
+           - hidden_shadow: hidden shapes (id prefix) that still cast shadows (camera visibility off, shadow on: the
+             leaf card that throws a tree's shadow through the window);
+           - shadow_loop: every light sample's shadow ray stepped through those, hidden shapes and alpha cutouts (a
+             mask's null transmission: leaves, grilles), up to eight surfaces; glass too with glass_nee.
+           hidden_tab bits: 1 hidden, 2 hidden_specular, 4 shadow_pass, 8 hidden_shadow. */
+        m_shadow_pass = std::string(props.get<std::string_view>("shadow_pass", ""));
+        m_hidden_shadow = std::string(props.get<std::string_view>("hidden_shadow", ""));
+        m_shadow_loop = props.get<bool>("shadow_loop", false);
         std::string mode(props.get<std::string_view>("assist_mode", "all"));
         if (mode == "all")
             m_assist_mode = AssistMode::All;
@@ -514,12 +526,17 @@ public:
            out of the way of what lies behind it (a ceiling patch above a softbox kept in its shadow: a dark blob).
            Shadow rays ignore them as well (``shadow_blocked``). Hitting the front still counts the emission. */
         std::vector<const Shape *> hidden_shapes, spec_shapes;  // spec_shapes (hidden_specular) are in both
+        std::vector<const Shape *> pass_shapes, gobo_shapes;    // shadow_pass; hidden_shadow (hidden as well)
         for (const auto &shape : scene->shapes()) {
             bool spec = !m_hidden_spec.empty() && string::starts_with(shape->id(), m_hidden_spec);
             if (spec || (!m_hidden.empty() && string::starts_with(shape->id(), m_hidden)))
                 hidden_shapes.push_back(shape.get());
             if (spec)
                 spec_shapes.push_back(shape.get());
+            if (!m_shadow_pass.empty() && string::starts_with(shape->id(), m_shadow_pass))
+                pass_shapes.push_back(shape.get());
+            if (!m_hidden_shadow.empty() && string::starts_with(shape->id(), m_hidden_shadow))
+                gobo_shapes.push_back(shape.get());
         }
         /* With ``hidden_tab`` (the server's: shape registry id -> 1 hidden, 2 hidden_specular too) the test is a lookup;
            the comparisons below wrote every hidden shape's registry id into the kernel, and those ids follow the order
@@ -551,6 +568,21 @@ public:
                 hit |= (shape == ShapePtr(s));
             return hit;
         };
+        /* What a shadow ray goes through: hidden shapes but those that cast shadows (hidden_shadow), and shadow_pass ones */
+        auto is_shadow_skip = [&hidden_shapes, &pass_shapes, &gobo_shapes, use_tab, &tab_bits](const ShapePtr &shape) {
+            if (use_tab) {
+                UInt32 b = tab_bits(shape);
+                return Mask(((b & 1u) != 0u && (b & 8u) == 0u) || (b & 4u) != 0u);
+            }
+            Mask hid = false, gobo = false, pass = false;
+            for (const Shape *s : hidden_shapes)
+                hid |= (shape == ShapePtr(s));
+            for (const Shape *s : gobo_shapes)
+                gobo |= (shape == ShapePtr(s));
+            for (const Shape *s : pass_shapes)
+                pass |= (shape == ShapePtr(s));
+            return (hid && !gobo) || pass;
+        };
         /* ``nondiffuse``: lanes whose last bounce was not diffuse; hidden_specular shapes are skipped there from the
            front as well (a ray from the camera is such a lane too: it has no bounce). */
         auto skip_hidden = [&](Ray3f &ray, PreliminaryIntersection3f &pi, Mask active, bool back_only,
@@ -581,7 +613,7 @@ public:
             Mask pending = blocked && active;
             for (int k = 0; k < 3 && dr::any_or<true>(pending); ++k) {
                 PreliminaryIntersection3f pi = scene->ray_intersect_preliminary(sray, false, false, 0, 0, pending);
-                Mask hid = pending && pi.is_valid() && is_hidden(pi.shape);
+                Mask hid = pending && pi.is_valid() && is_shadow_skip(pi.shape);
                 if (dr::none_or<false>(hid))
                     break;
                 SurfaceInteraction3f hsi = pi.compute_surface_interaction(sray, +RayFlags::Minimal, hid);
@@ -596,7 +628,7 @@ public:
         /* glass_nee: a light sample's shadow ray stepped through thin glass and hidden shapes (six surfaces at most):
            (blocked, transmission from the light to the shading point, went through glass). A symbolic loop: traced once. */
         auto glass_shadow = [&](const SurfaceInteraction3f &si, const DirectionSample3f &ds, Mask active) {
-            Mask glass_on = m_runtime ? Mask(m_rt_glass != 0u) : Mask(true);
+            Mask glass_on = !m_glass_nee ? Mask(false) : m_runtime ? Mask(m_rt_glass != 0u) : Mask(true);
             Ray3f sray = si.spawn_ray_to(ds.p);
             S T(1.f);
             Mask blocked = false, through = false, done = !active;
@@ -604,17 +636,25 @@ public:
             std::tie(sray, T, blocked, through, done, k) = dr::while_loop(
                 std::make_tuple(sray, T, blocked, through, done, k),
                 [](const Ray3f &, const S &, const Mask &, const Mask &, const Mask &done, const UInt32 &k) {
-                    return !done && (k < 6u);
+                    return !done && (k < 8u);
                 },
                 [&](Ray3f &sray, S &T, Mask &blocked, Mask &through, Mask &done, UInt32 &k) {
                     PreliminaryIntersection3f pi = scene->ray_intersect_preliminary(sray, false, false, 0, 0, true);
                     Mask hit = pi.is_valid();
                     SurfaceInteraction3f hsi = pi.compute_surface_interaction(sray, +RayFlags::All, hit);
-                    Mask hid = hit && is_hidden(pi.shape);
-                    UInt32 fl = hsi.bsdf(RayDifferential3f(sray))->flags(hit && !hid);
-                    Mask glass = hit && !hid && glass_on && has_flag(fl, BSDFFlags::DeltaTransmission) &&
+                    Mask hid = hit && is_shadow_skip(pi.shape);
+                    BSDFPtr hb = hsi.bsdf(RayDifferential3f(sray));
+                    UInt32 fl = hb->flags(hit && !hid);
+                    // an alpha cutout: its null transmission (0 where opaque: stopped)
+                    Mask nul = hit && !hid && has_flag(fl, BSDFFlags::Null);
+                    UnpolarizedSpectrum tn = 0.f;
+                    if (dr::any_or<true>(nul))
+                        tn = unpolarized_spectrum(hb->eval_null_transmission(hsi, nul));
+                    Mask opaque = nul && dr::all(tn <= 0.f);
+                    dr::masked(T, nul && !opaque) = T * unpolarized_as<S>(tn);
+                    Mask glass = hit && !hid && !nul && glass_on && has_flag(fl, BSDFFlags::DeltaTransmission) &&
                                  !has_flag(fl, BSDFFlags::Smooth);
-                    Mask stop = hit && !hid && !glass;
+                    Mask stop = hit && !hid && !glass && (!nul || opaque);
                     dr::masked(T, glass) = T * glass_transmission<S>(hsi, sray.d);
                     through |= glass;
                     blocked |= stop;
@@ -623,7 +663,7 @@ public:
                     k += 1u;
                 },
                 "path_nocaustics_glass_shadow");
-            blocked |= !done;   // still surfaces in the way after six: blocked
+            blocked |= !done;   // still surfaces in the way after eight: blocked
             return std::make_tuple(blocked, T, through);
         };
 
@@ -728,7 +768,7 @@ public:
         dr::tie(ls) = dr::while_loop(dr::make_tuple(ls),
             [](const LoopState& ls) { return ls.active; },
             [this, scene, bsdf_ctx, &skip_assist, &assist_hits, assist_emitter, &hidden_shapes,
-             &skip_hidden, &shadow_blocked, &glass_shadow](LoopState& ls) {
+             &skip_hidden, &shadow_blocked, &glass_shadow, &pass_shapes](LoopState& ls) {
 
             /* dr::while_loop implicitly masks all code in the loop using the
                'active' flag, so there is no need to pass it to every function */
@@ -839,7 +879,8 @@ public:
                     }
                 } else {
                     // with hidden shapes in the scene the visibility test is ours (shadow_blocked)
-                    bool own_test = hidden_shapes.empty() && !m_glass_nee;   // else the visibility test is below
+                    bool shadow_loop = m_glass_nee || m_shadow_loop;
+                    bool own_test = hidden_shapes.empty() && pass_shapes.empty() && !shadow_loop;   // else below
                     auto [ds_s, w_s] = !m_grid_on
                         ? scene->sample_emitter_direction(si, ls.sampler->next_2d(), own_test, active_em)
                         : m_ris ? grid_sample_emitter_ris(scene, si, ls.sampler, own_test, active_em)
@@ -848,7 +889,7 @@ public:
                     em_weight = lift<S>(w_s);
                     if (m_assist_mode == AssistMode::Exclude || m_assist_mode == AssistMode::Split)
                         active_em &= ds.emitter != EmitterPtr(assist_emitter);
-                    if (m_glass_nee) {
+                    if (shadow_loop) {
                         Mask sampled = active_em && (ds.pdf != 0.f);
                         if (dr::any_or<true>(sampled)) {
                             auto [occluded, T, through] = glass_shadow(si, ds, sampled);
@@ -857,7 +898,7 @@ public:
                             dr::masked(ds.pdf, occluded) = 0.f;
                             glass_through = sampled && through && !occluded;
                         }
-                    } else if (!hidden_shapes.empty()) {
+                    } else if (!hidden_shapes.empty() || !pass_shapes.empty()) {
                         Mask sampled = active_em && (ds.pdf != 0.f);
                         if (dr::any_or<true>(sampled)) {
                             Mask occluded = shadow_blocked(si, ds, sampled);
@@ -980,26 +1021,34 @@ public:
             ls.valid_ray |= ls.active && si.is_valid() &&
                          !has_flag(bsdf_sample.sampled_type, BSDFFlags::Null);
 
+            /* A ray going straight on through a surface (a mask's or cutout's null transmission) is still the ray of
+               the vertex before it when the light samples go through such surfaces too: that vertex's pdf and state
+               stand. Taken as a delta bounce, the light behind came twice (its light sample and, at full weight, this
+               path: 1.13 to 1.43 times too bright), or not at all with caustics off. */
+            Mask passed = (m_glass_nee || m_shadow_loop) && has_flag(bsdf_sample.sampled_type, BSDFFlags::Null);
+            Mask moved = !passed;
+
             if (m_glass_nee) {   // before prev_bsdf_delta moves on: was the vertex before this one rough?
                 UInt32 fl = bsdf->flags();
                 Mask glass_t = has_flag(bsdf_sample.sampled_type, BSDFFlags::DeltaTransmission) &&
                                has_flag(fl, BSDFFlags::DeltaTransmission) && !has_flag(fl, BSDFFlags::Smooth);
-                ls.glass_chain = glass_t && (ls.glass_chain || !ls.prev_bsdf_delta);
+                dr::masked(ls.glass_chain, moved) = glass_t && (ls.glass_chain || !ls.prev_bsdf_delta);
             }
 
             // Information about the current vertex needed by the next iteration
-            ls.prev_si = Interaction3f(si);
-            ls.prev_bsdf_pdf = bsdf_sample.pdf;
-            ls.prev_bsdf_delta = has_flag(bsdf_sample.sampled_type, BSDFFlags::Delta);
-            ls.prev_nondiffuse = !(has_flag(bsdf_sample.sampled_type, BSDFFlags::DiffuseReflection) ||
-                                   has_flag(bsdf_sample.sampled_type, BSDFFlags::DiffuseTransmission));
+            dr::masked(ls.prev_si, moved) = Interaction3f(si);
+            dr::masked(ls.prev_bsdf_pdf, moved) = bsdf_sample.pdf;
+            dr::masked(ls.prev_bsdf_delta, moved) = has_flag(bsdf_sample.sampled_type, BSDFFlags::Delta);
+            dr::masked(ls.prev_nondiffuse, moved) =
+                !(has_flag(bsdf_sample.sampled_type, BSDFFlags::DiffuseReflection) ||
+                  has_flag(bsdf_sample.sampled_type, BSDFFlags::DiffuseTransmission));
 
             Mask near_specular =
                 has_flag(bsdf_sample.sampled_type, BSDFFlags::Delta) ||
                 has_flag(bsdf_sample.sampled_type, BSDFFlags::Null) ||
                 (bsdf_sample.pdf > m_specular_pdf_threshold);
-            ls.prev_caustic = near_specular && ls.rough_seen;
-            ls.rough_seen |= !near_specular;
+            dr::masked(ls.prev_caustic, moved) = near_specular && ls.rough_seen;
+            ls.rough_seen |= moved && !near_specular;
 
             // -------------------- Stopping criterion ---------------------
 
@@ -1125,6 +1174,8 @@ public:
     std::string m_assist;
     std::string m_hidden;
     std::string m_hidden_spec;
+    std::string m_shadow_pass, m_hidden_shadow;   // shadow rays: through / stopped by (see the constructor)
+    bool m_shadow_loop = false;
     // spatial light selection (grid_sample_emitter); m_grid_on once the server set the tables
     Float m_grid_meta, m_grid_pdf, m_grid_prob;
     UInt32 m_grid_alias, m_grid_lut;

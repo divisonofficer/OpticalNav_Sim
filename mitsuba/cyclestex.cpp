@@ -80,6 +80,8 @@ public:
         for (int k = 0; k < MaxImages; ++k)
             m_img[k] = props.get_texture<Texture>("img" + std::to_string(k), 0.f);
         m_preview = props.get_texture<Texture>("preview", .5f);
+        m_bump_strength = props.get<ScalarFloat>("bump_strength", 1.f);
+        m_bump_distance = props.get<ScalarFloat>("bump_distance", 1.f);
         // its mean read now, on the host: a BSDF may ask for it while a frozen render records (a read of a device
         // value there fails the recording)
         m_mean = dr::slice(m_preview->mean());
@@ -344,6 +346,153 @@ public:
         Throw("cyclestex: mix blend %s", kind);
     }
 
+    // ------------------------------------------------ more of Cycles' textures (kernel/svm/brick.h, checker.h, gradient.h,
+    // white_noise.h, wave.h, voronoi.h, magic.h; util/hash.h): straight-line arithmetic, no loops left in the kernel
+    static void mix_(UInt32 &a, UInt32 &b, UInt32 &c) {
+        a -= c; a ^= rot(c, 4);  c += b; b -= a; b ^= rot(a, 6);  a += c; c -= b; c ^= rot(b, 8);
+        b += a; a -= c; a ^= rot(c, 16); c += b; b -= a; b ^= rot(a, 19); a += c; c -= b; c ^= rot(b, 4); b += a;
+    }
+    static UInt32 hash4(const UInt32 &x, const UInt32 &y, const UInt32 &z, const UInt32 &w) {
+        UInt32 a(0xdeadbeefu + (4u << 2) + 13u), b = a, c = a;
+        a += x; b += y; c += z;
+        mix_(a, b, c);
+        a += w;
+        final_(a, b, c);
+        return c;
+    }
+    static Float to_unit(const UInt32 &h) { return Float(h) * (1.0f / (float) 0xFFFFFFFFu); }
+    static UInt32 bits(const Float &x) { return dr::reinterpret_array<UInt32>(x); }
+    static Float hash_f3(const V3 &k) { return to_unit(hash3(bits(k.x()), bits(k.y()), bits(k.z()))); }
+    static V3 hash_f3_3(const V3 &k) {
+        return V3(hash_f3(k), to_unit(hash4(bits(k.x()), bits(k.y()), bits(k.z()), bits(Float(1.f)))),
+                  to_unit(hash4(bits(k.x()), bits(k.y()), bits(k.z()), bits(Float(2.f)))));
+    }
+    static V3 hash_i3_3(const Int32 &x, const Int32 &y, const Int32 &z) {
+        UInt32 ux = dr::reinterpret_array<UInt32>(x), uy = dr::reinterpret_array<UInt32>(y), uz = dr::reinterpret_array<UInt32>(z);
+        return V3(to_unit(hash3(ux, uy, uz)), to_unit(hash4(ux, uy, uz, UInt32(1u))), to_unit(hash4(ux, uy, uz, UInt32(2u))));
+    }
+    static Int32 tmod(const Int32 &a, int b) { return a - (a / b) * b; }   // C's %, as Cycles' int arithmetic
+
+    static Float brick_noise(const UInt32 &n0) {
+        UInt32 n = (n0 + 1013u) & 0x7fffffffu;
+        n = (n >> 13) ^ n;
+        UInt32 nn = (n * (n * n * 60493u + 19990303u) + 1376312589u) & 0x7fffffffu;
+        return .5f * (Float(nn) / 1073741824.f);
+    }
+    /// svm_brick: (tint, mortar)
+    static std::pair<Float, Float> brick(const V3 &p, const Float &mortar_size, const Float &mortar_smooth, const Float &bias,
+                                         Float brick_width, const Float &row_height, float offset_amount, int offset_freq,
+                                         float squash_amount, int squash_freq) {
+        Int32 rownum = Int32(dr::floor(p.y() / row_height));
+        Float offset(0.f);
+        if (offset_freq && squash_freq) {
+            brick_width *= dr::select(tmod(rownum, squash_freq) != 0, 1.f, squash_amount);
+            offset = dr::select(tmod(rownum, offset_freq) != 0, 0.f, brick_width * offset_amount);
+        }
+        Int32 bricknum = Int32(dr::floor((p.x() + offset) / brick_width));
+        Float x = (p.x() + offset) - brick_width * Float(bricknum), y = p.y() - row_height * Float(rownum);
+        UInt32 seed = dr::reinterpret_array<UInt32>((rownum << 16) + (bricknum & 0xFFFF));
+        Float tint = dr::clip(brick_noise(seed) + bias, 0.f, 1.f);
+        Float min_dist = dr::minimum(dr::minimum(x, y), dr::minimum(brick_width - x, row_height - y));
+        Float md = 1.f - min_dist / dr::select(mortar_size != 0.f, mortar_size, 1.f);
+        Float t = md / dr::select(mortar_smooth != 0.f, mortar_smooth, 1.f);
+        Float smooth = dr::select(md < mortar_smooth, t * t * (3.f - 2.f * t), 1.f);
+        Float mortar = dr::select(min_dist >= mortar_size, 0.f, dr::select(mortar_smooth == 0.f, 1.f, smooth));
+        return { tint, mortar };
+    }
+    static Float checker(V3 p) {
+        p = (p + 1e-6f) * 0.999999f;
+        Int32 xi = dr::abs(Int32(dr::floor(p.x()))), yi = dr::abs(Int32(dr::floor(p.y()))), zi = dr::abs(Int32(dr::floor(p.z())));
+        Mask same = (xi & 1) == (yi & 1), odd_z = (zi & 1) != 0;
+        return dr::select(!(same ^ odd_z), 1.f, 0.f);
+    }
+    static Float gradient(const V3 &p, const std::string &type) {
+        Float x = p.x(), y = p.y(), len = dr::sqrt(p.x() * p.x() + p.y() * p.y() + p.z() * p.z());
+        Float r;
+        if (type == "LINEAR") r = x;
+        else if (type == "QUADRATIC") { Float q = dr::maximum(x, 0.f); r = q * q; }
+        else if (type == "EASING") { Float q = dr::clip(x, 0.f, 1.f), t = q * q; r = 3.f * t - 2.f * t * q; }
+        else if (type == "DIAGONAL") r = (x + y) * .5f;
+        else if (type == "RADIAL") r = dr::atan2(y, x) / (2.f * dr::Pi<float>) + .5f;
+        else if (type == "QUADRATIC_SPHERE") { Float q = dr::maximum(1.f - len, 0.f); r = q * q; }
+        else r = dr::maximum(1.f - len, 0.f);   // SPHERICAL
+        return dr::clip(r, 0.f, 1.f);
+    }
+    static Float wave(V3 p, const std::string &type, const std::string &dir, const std::string &profile, const Float &distortion,
+                      float detail, const Float &dscale, float droughness, const Float &phase) {
+        p = (p + 1e-6f) * 0.999999f;
+        Float n;
+        if (type == "BANDS") {
+            if (dir == "X") n = p.x() * 20.f;
+            else if (dir == "Y") n = p.y() * 20.f;
+            else if (dir == "Z") n = p.z() * 20.f;
+            else n = (p.x() + p.y() + p.z()) * 10.f;
+        } else {
+            V3 rp = p;
+            if (dir == "X") rp.x() = 0.f;
+            else if (dir == "Y") rp.y() = 0.f;
+            else if (dir == "Z") rp.z() = 0.f;
+            n = dr::sqrt(rp.x() * rp.x() + rp.y() * rp.y() + rp.z() * rp.z()) * 20.f;
+        }
+        n += phase;
+        n += distortion * (fbm(p * dscale, 3, detail, droughness, 2.f, true) * 2.f - 1.f);
+        if (profile == "SAW") { n /= 2.f * dr::Pi<float>; return n - dr::floor(n); }
+        if (profile == "TRI") { n /= 2.f * dr::Pi<float>; return dr::abs(n - dr::floor(n + .5f)) * 2.f; }
+        return .5f + .5f * dr::sin(n - .5f * dr::Pi<float>);
+    }
+    /// voronoi F1 (3D, or 2D with z = 0): (distance, colour, position)
+    static void voronoi(const V3 &coord, const Float &randomness, const std::string &metric, int dims,
+                        Float &dist, V3 &colour, V3 &pos) {
+        V3 cell = dr::floor(coord), local = coord - cell;
+        Int32 cx = Int32(cell.x()), cy = Int32(cell.y()), cz = Int32(cell.z());
+        Float best(1e30f);
+        V3 best_off(0.f), best_pt(0.f);
+        int kz0 = dims == 2 ? 0 : -1, kz1 = dims == 2 ? 0 : 1;
+        for (int k = kz0; k <= kz1; ++k)
+            for (int j = -1; j <= 1; ++j)
+                for (int i = -1; i <= 1; ++i) {
+                    V3 off((float) i, (float) j, (float) k);
+                    V3 h = hash_i3_3(cx + i, cy + j, cz + k);
+                    if (dims == 2) h.z() = 0.f;
+                    V3 pt = off + h * randomness;
+                    V3 d = pt - local;
+                    Float dd;
+                    if (metric == "MANHATTAN") dd = dr::abs(d.x()) + dr::abs(d.y()) + dr::abs(d.z());
+                    else if (metric == "CHEBYCHEV") dd = dr::maximum(dr::abs(d.x()), dr::maximum(dr::abs(d.y()), dr::abs(d.z())));
+                    else dd = dr::sqrt(d.x() * d.x() + d.y() * d.y() + d.z() * d.z());
+                    auto closer = dd < best;
+                    best = dr::select(closer, dd, best);
+                    best_off = dr::select(closer, off, best_off);
+                    best_pt = dr::select(closer, pt, best_pt);
+                }
+        dist = best;
+        colour = hash_i3_3(cx + Int32(best_off.x()), cy + Int32(best_off.y()), cz + Int32(best_off.z()));
+        if (dims == 2) colour.z() = to_unit(hash4(dr::reinterpret_array<UInt32>(cx + Int32(best_off.x())),
+                                                  dr::reinterpret_array<UInt32>(cy + Int32(best_off.y())), UInt32(0u), UInt32(2u)));
+        pos = best_pt + cell;
+    }
+    static V3 magic(V3 p, int n, const Float &distortion) {
+        float m = 4.f * dr::Pi<float>;
+        p = p - dr::trunc(p / m) * m;
+        Float x = dr::sin((p.x() + p.y() + p.z()) * 5.f), y = dr::cos((-p.x() + p.y() - p.z()) * 5.f),
+              z = -dr::cos((-p.x() - p.y() + p.z()) * 5.f);
+        if (n > 0) {
+            x *= distortion; y *= distortion; z *= distortion;
+            y = -dr::cos(x - y + z) * distortion;
+            if (n > 1) { x = dr::cos(x - y - z) * distortion;
+            if (n > 2) { z = dr::sin(-x - y - z) * distortion;
+            if (n > 3) { x = -dr::cos(-x + y - z) * distortion;
+            if (n > 4) { y = -dr::sin(-x + y + z) * distortion;
+            if (n > 5) { y = -dr::cos(-x + y + z) * distortion;
+            if (n > 6) { x = dr::cos(x + y + z) * distortion;
+            if (n > 7) { z = dr::sin(x + y - z) * distortion;
+            if (n > 8) { x = -dr::cos(-x - y + z) * distortion;
+            if (n > 9) { y = -dr::sin(x - y + z) * distortion; } } } } } } } } }
+        }
+        Float d2 = dr::select(distortion != 0.f, distortion * 2.f, 1.f);
+        return V3(.5f - x / d2, .5f - y / d2, .5f - z / d2);
+    }
+
     static Float smoothstep(float e0, float e1, const Float &x) {
         Float t = (x - e0) / (e1 - e0);
         return dr::select(x < e0, 0.f, dr::select(x >= e1, 1.f, (3.f - 2.f * t) * t * t));
@@ -388,6 +537,21 @@ public:
         if (op == "SINE") return dr::sin(a);
         if (op == "COSINE") return dr::cos(a);
         if (op == "TANGENT") return dr::tan(a);
+        // Cycles' safe_asinf / safe_acosf: outside [-1, 1] the end values
+        if (op == "ARCSINE") return dr::asin(dr::clip(a, -1.f, 1.f));
+        if (op == "ARCCOSINE") return dr::acos(dr::clip(a, -1.f, 1.f));
+        if (op == "ARCTANGENT") return dr::atan(a);
+        if (op == "ARCTAN2") return dr::atan2(a, b);
+        if (op == "SINH") return (dr::exp(a) - dr::exp(-a)) * .5f;
+        if (op == "COSH") return (dr::exp(a) + dr::exp(-a)) * .5f;
+        if (op == "TANH") return dr::tanh(a);
+        if (op == "SMOOTH_MIN" || op == "SMOOTH_MAX") {   // smoothminf; smooth max = -smoothmin(-a, -b, c)
+            V3 s = op == "SMOOTH_MIN" ? V3(1.f) : V3(-1.f), x = a * s, y = b * s;
+            V3 h = dr::maximum(c - dr::abs(x - y), 0.f) / dr::select(c != 0.f, c, 1.f);
+            V3 m = dr::select(c != 0.f, dr::minimum(x, y) - h * h * h * c * (1.f / 6.f), dr::minimum(x, y));
+            return m * s;
+        }
+        if (op == "WRAP") { V3 r = b - c; return dr::select(r != 0.f, a - r * dr::floor((a - c) / safe(r)), c); }
         if (op == "RADIANS") return a * (dr::Pi<float> / 180.f);
         if (op == "DEGREES") return a * (180.f / dr::Pi<float>);
         Throw("cyclestex: math %s", op);
@@ -508,6 +672,19 @@ public:
                     out = V3(v[0]);
                 else
                     out = V3(v);
+            } else if (op == "imgat") {    // x k: image k at the uv (x, y) of a computed vector (a triplanar or projected lookup)
+                SurfaceInteraction3f si2(si);
+                V3 x = a(0);
+                si2.uv = Point2f(x.x(), x.y());
+                UnpolarizedSpectrum v = m_img[(int) n(1)]->eval(si2, active);
+                if constexpr (is_rgbn_v<Spectrum>)
+                    out = V3(v[0], v[1], v[2]);
+                else if constexpr (is_monochromatic_v<Spectrum>)
+                    out = V3(v[0]);
+                else
+                    out = V3(v);
+            } else if (op == "nrm") {      // the shading normal (Mitsuba world; the converter turns it into Blender's)
+                out = V3(si.sh_frame.n);
             } else if (op == "invert") {   // fac colour
                 V3 c = a(1);
                 out = interp(c, V3(1.f) - c, f(0));
@@ -523,6 +700,28 @@ public:
             } else if (op == "vscale") { out = a(0) * f(1);
             } else if (op == "vlength") { V3 c = a(0); out = V3(dr::sqrt(c.x() * c.x() + c.y() * c.y() + c.z() * c.z()));
             } else if (op == "vdot") { V3 c = a(0), d = a(1); out = V3(c.x() * d.x() + c.y() * d.y() + c.z() * d.z());
+            } else if (op == "brick") {    // x c1 c2 mortar scale msize msmooth bias bwidth rheight offset offfreq squash sqfreq fac
+                auto [tint, mortar] = brick(a(0) * f(4), f(5), f(6), f(7), f(8), f(9), n(10), (int) n(11), n(12), (int) n(13));
+                V3 c1 = dr::select(mortar != 1.f, (1.f - tint) * a(1) + tint * a(2), a(1));
+                out = n(14) != 0.f ? V3(mortar) : (1.f - mortar) * c1 + mortar * a(3);
+            } else if (op == "checker") {  // x c1 c2 scale fac
+                Float fc = checker(a(0) * f(3));
+                out = n(4) != 0.f ? V3(fc) : dr::select(fc == 1.f, a(1), a(2));
+            } else if (op == "gradient") { // x TYPE
+                out = V3(gradient(a(0), t.at(1).s));
+            } else if (op == "whitenoise") { // x colour
+                out = n(1) != 0.f ? hash_f3_3(a(0)) : V3(hash_f3(a(0)));
+            } else if (op == "wave") {     // x scale distortion detail dscale droughness phase TYPE DIR PROFILE
+                out = V3(wave(a(0) * f(1), t.at(7).s, t.at(8).s, t.at(9).s, f(2), dr::clip(n(3), 0.f, 15.f), f(4),
+                              std::max(n(5), 0.f), f(6)));
+            } else if (op == "voronoi") {  // x scale randomness METRIC OUT dims
+                Float dist; V3 col, pos;
+                voronoi(a(0) * f(1), dr::clip(f(2), 0.f, 1.f), t.at(3).s, (int) n(5), dist, col, pos);
+                const std::string &which = t.at(4).s;
+                out = which == "dist" ? V3(dist) : which == "color" ? col : pos;
+            } else if (op == "magic") {    // x scale depth distortion fac
+                V3 c = magic(a(0) * f(1), (int) n(2), f(3));
+                out = n(4) != 0.f ? V3((c.x() + c.y() + c.z()) * (1.f / 3.f)) : c;
             } else {
                 Throw("cyclestex: unknown instruction %s", op);
             }
@@ -554,7 +753,33 @@ public:
         return run(si, active).x();   // a float socket's program ends broadcast (the converter adds gray / avg)
     }
 
+    /// The height's gradient over (u, v) for Mitsuba's ``bumpmap``: the program again 1 cm along dp_du and along dp_dv
+    /// (its position and uv moved together: a world-position, Object or uv pattern all follow), as Cycles' bump takes the
+    /// height's differentials. Three runs of the program, for a bump's height only.
+    Vector2f eval_1_grad(const SurfaceInteraction3f &si, Mask active) const override {
+        MI_MASKED_FUNCTION(ProfilerPhase::TextureEvaluate, active);
+        Float h0 = run(si, active).x();
+        // a step near a pixel's footprint on a wall a few metres away (1.5 mm made a brick edge's slope near vertical: black)
+        Float eu = 1e-2f / dr::maximum(dr::norm(si.dp_du), 1e-6f), ev = 1e-2f / dr::maximum(dr::norm(si.dp_dv), 1e-6f);
+        SurfaceInteraction3f su(si), sv(si);
+        su.p = dr::fmadd(si.dp_du, eu, si.p);
+        su.uv.x() += eu;
+        sv.p = dr::fmadd(si.dp_dv, ev, si.p);
+        sv.uv.y() += ev;
+        Float hu = run(su, active).x(), hv = run(sv, active).x();
+        Float gu = (hu - h0) / eu * m_bump_distance, gv = (hv - h0) / ev * m_bump_distance;   // metres of height per uv
+        if (m_bump_strength >= 1.f)
+            return Vector2f(gu, gv);
+        // Cycles' Bump: the bumped normal mixed with the surface's by Strength, n' = normalize(s n_b + (1 - s) n); as a
+        // slope: tan' = s g / ((1 - s) sqrt(1 + g^2) + s), g the slope per metre (a strength under 1 caps how far it tilts)
+        Float mu = gu / dr::maximum(dr::norm(si.dp_du), 1e-6f), mv = gv / dr::maximum(dr::norm(si.dp_dv), 1e-6f);
+        float st = std::max(m_bump_strength, 0.f);
+        Float k = st / ((1.f - st) * dr::sqrt(1.f + mu * mu + mv * mv) + st);
+        return Vector2f(k * gu, k * gv);
+    }
+
     Float mean() const override { return Float(m_mean); }
+    ScalarFloat m_bump_strength = 1.f, m_bump_distance = 1.f;   // a Bump node's Strength and Distance (eval_1_grad)
     bool is_spatially_varying() const override { return true; }
 
     std::string to_string() const override {

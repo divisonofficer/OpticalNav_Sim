@@ -67,16 +67,33 @@ def run_inside(cfg: dict) -> None:
         print(f"[blend] file paths from {cfg['origin']}: {report['paths']}", flush=True)
     scene = bpy.context.scene
     if cfg["origin_offset"] is None:
-        # no importer offset (a scene the old pipeline never imported): the plan frame starts at the scene's bounding box, so x, y and height
-        # are non-negative like the other scenes' (plan x = bx + ox, plan y = oy - by, height = bz + oz)
+        # no importer offset: the plan frame starts 5 m outside the place itself (its cameras and lamps), not the whole
+        # bounding box. Mitsuba lifts a ray off a surface by (1 + largest |coordinate|) x 8.9e-5: with horizon scenery
+        # pushing the rooms to z = 400 m that was 3.6 cm, so a ray entering a 2 cm pane skipped its far side and stayed
+        # bent inside the glass (PH75's garden: warped and dark); at 10 km (floorO4) it was 0.9 m. Far scenery may go negative.
+        from mathutils import Vector
         lo_all, hi_all = np.full(3, np.inf), np.full(3, -np.inf)
         for o in scene.objects:
             if o.type == "MESH" and not o.hide_render:
-                corners = np.array([np.array(o.matrix_world @ __import__("mathutils").Vector(c)) for c in o.bound_box])
+                corners = np.array([np.array(o.matrix_world @ Vector(c)) for c in o.bound_box])
                 lo_all, hi_all = np.minimum(lo_all, corners.min(0)), np.maximum(hi_all, corners.max(0))
-        cfg["origin_offset"] = [round(float(-lo_all[0]), 3), round(float(hi_all[1]), 3), round(float(-lo_all[2]), 3)]
+        core = [np.array(o.matrix_world)[:3, 3] for o in scene.objects
+                if o.type == "CAMERA" or (o.type == "LIGHT" and o.data.type != "SUN" and not o.hide_render)]
+        if core:
+            core = np.array(core)
+            core = core[np.linalg.norm(core - np.median(core, axis=0), axis=1) < 80.0]  # not an aerial camera or a far lamp
+        if len(core):
+            lo_c = np.maximum(lo_all, core.min(0) - [5.0, 5.0, 10.0])
+            hi_c = np.minimum(hi_all, core.max(0) + 5.0)
+        else:
+            lo_c, hi_c = lo_all, hi_all
+        cfg["origin_offset"] = [round(float(-lo_c[0]), 3), round(float(hi_c[1]), 3), round(float(-lo_c[2]), 3)]
     ox, oy, oz = cfg["origin_offset"]
     report["origin_offset"] = cfg["origin_offset"]
+    # the author's colour management (AgX, Filmic, Standard ...): a comparison with the scene's own renders tone-maps by it
+    vs_ = scene.view_settings
+    report["view"] = {"view_transform": vs_.view_transform, "look": vs_.look, "exposure": round(float(vs_.exposure), 4),
+                      "gamma": round(float(vs_.gamma), 4), "display": scene.display_settings.display_device}
     L = np.array([[1.0, 0, 0], [0, 0, 1.0], [0, -1.0, 0]])  # Blender -> Mitsuba, rotation part
     T = np.array([ox, oz, oy])
     report["cameras"] = []
@@ -85,8 +102,20 @@ def run_inside(cfg: dict) -> None:
             wm = np.array(o.matrix_world)
             fwd = -wm[:3, 2]
             yaw = math.degrees(math.atan2(fwd[0], -fwd[1]))
+            # the camera itself too (Mitsuba's frame, p = L b + T; both look along -z with y up): to render what the author saw
+            c2w = np.eye(4)
+            c2w[:3, :3], c2w[:3, 3] = L @ wm[:3, :3], L @ wm[:3, 3] + T
+            cd = o.data
+            rx, ry = scene.render.resolution_x, scene.render.resolution_y
+            horizontal = cd.sensor_fit == "HORIZONTAL" or (cd.sensor_fit == "AUTO" and rx >= ry)
+            hfov = math.degrees(cd.angle_x if horizontal else 2 * math.atan(math.tan(cd.angle_y / 2) * rx / max(ry, 1)))
             report["cameras"].append({"name": o.name, "position": [round(float(wm[0, 3] + ox), 3), round(float(wm[1, 3] - oy), 3), round(float(wm[2, 3] + oz), 3)],
-                                      "heading_deg": round((180.0 - yaw) % 360.0, 1)})
+                                      "heading_deg": round((180.0 - yaw) % 360.0, 1),
+                                      "camera_to_world": [[round(float(v), 6) for v in row] for row in c2w],
+                                      "hfov_deg": round(float(hfov), 3), "resolution": [int(rx), int(ry)],
+                                      "perspective": cd.type == "PERSP",
+                                      # lens shift (fractions of the larger image side): an off-centre crop of a wider view
+                                      "shift": [round(float(cd.shift_x), 5), round(float(cd.shift_y), 5)]})
     dg = bpy.context.evaluated_depsgraph_get()
 
     def progress(frac: float, stage: str) -> None:
@@ -147,7 +176,10 @@ def run_inside(cfg: dict) -> None:
             self.c, self.a, self.uv, self.coord, self.src, self.proj = c, a, uv, coord, src, proj
 
     IDENT = [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0]
-    px_cache: dict[str, "np.ndarray"] = {}
+    px_cache: "collections.OrderedDict[str, np.ndarray]" = collections.OrderedDict()
+    # the decoded images kept for value_of (float32 RGBA: 268 MB a 4K image), least recently used dropped past this budget,
+    # and Blender's own copy freed once read (PH55 and PH04_V2 took the converter past 20 GB)
+    PX_BUDGET = float(os.environ.get("OPTICALNAV_B2M_IMAGE_CACHE_GB", "3")) * 1e9
     hsv_cache: dict = {}   # (image array, hue, saturation, value, factor) -> the HSV node's result
 
     def skip_reroute(sock):
@@ -172,8 +204,28 @@ def run_inside(cfg: dict) -> None:
             a = a.reshape(h, w, 4)[::-1].copy()
             if img.colorspace_settings.name.startswith("sRGB"):
                 a[..., :3] = srgb_to_linear(a[..., :3])
+            try:
+                img.buffers_free()   # Blender's decoded copy: read again from the file if asked for once more
+            except Exception:   # noqa: BLE001 - a packed or generated image may not let go
+                pass
             px_cache[key] = a
+            while len(px_cache) > 1 and sum(v.nbytes for v in px_cache.values()) > PX_BUDGET:
+                px_cache.popitem(last=False)
+        px_cache.move_to_end(key)
         return px_cache[key]
+
+    def relative_flat(p0: dict, p1: dict) -> list | None:
+        """The 2D uv matrix taking the uv a mesh was written with (projection ``p0``: FLAT, its x, y) to the uv of projection
+        ``p1`` of the same coordinates: an image looked up through another Mapping (PH75's ground: grass, dirt and gravel at
+        5 m, 9 m and 30 m tiles, all by world position). None unless both are FLAT and their x, y need no z."""
+        if p0.get("projection") != "FLAT" or p1.get("projection") != "FLAT" or p0.get("coord") != p1.get("coord"):
+            return None
+        M0, M1 = np.array(p0["M"], float).reshape(3, 3)[:2], np.array(p1["M"], float).reshape(3, 3)[:2]
+        if np.abs(M0[:, 2]).max() > 1e-9 or np.abs(M1[:, 2]).max() > 1e-9 or abs(np.linalg.det(M0[:, :2])) < 1e-12:
+            return None
+        A = M1[:, :2] @ np.linalg.inv(M0[:, :2])
+        b = np.array(p1["loc"], float)[:2] - A @ np.array(p0["loc"], float)[:2]
+        return [A[0, 0], A[0, 1], b[0], A[1, 0], A[1, 1], b[1], 0.0, 0.0, 1.0]
 
     def coords_of(node) -> tuple[list, str, dict | None] | None:
         """(2D uv matrix, coordinate source UV | OBJECT | GENERATED, projection) an Image Texture's Vector input amounts to; None if
@@ -272,6 +324,7 @@ def run_inside(cfg: dict) -> None:
     # a colour attribute (vertex colours: leaves coloured per leaf, baked occlusion) is read as its mean over the objects that use the material:
     # Mitsuba would need a per-vertex texture, and a constant keeps the material's tone (PH37's leaves were white with the attribute as 1.0)
     cur_mat: list = [None]
+    no_program: set = set()   # materials over the scene's program budget: their sockets as value_of's means (program_budget)
     mat_users: dict = collections.defaultdict(list)
     for ob_ in bpy.data.objects:
         if ob_.type == "MESH":
@@ -294,17 +347,57 @@ def run_inside(cfg: dict) -> None:
             attr_cache[key] = acc / cnt if cnt else None
         return attr_cache[key]
 
+    approx_nodes: set = set()   # node types value_of stood in for (reported per material)
     group_ctx: list = []  # the Group nodes being looked into, innermost last: a Group Input socket is the outer node's input of that name
 
     def group_shader(g):
-        """The shader node feeding a Group node's output inside its node tree."""
-        outs = [n for n in g.node_tree.nodes if n.type == "GROUP_OUTPUT"]
-        for o_ in outs:
-            for i in o_.inputs:
-                s = skip_reroute(i)
-                if i.name == "Shader" and s.is_linked:
-                    return s.links[0].from_node
+        """The shader node feeding a Group node's output inside its node tree: its socket named Shader, else its first
+        linked shader socket (Infinigen names them "surface" or "BSDF": all of its shader_* materials were the grey default)."""
+        outs = [n for n in g.node_tree.nodes if n.type == "GROUP_OUTPUT" and n.is_active_output] or \
+            [n for n in g.node_tree.nodes if n.type == "GROUP_OUTPUT"]
+        for want in (lambda i: i.name == "Shader", lambda i: i.type == "SHADER"):
+            for o_ in outs:
+                for i in o_.inputs:
+                    s = skip_reroute(i)
+                    if want(i) and s.is_linked:
+                        return s.links[0].from_node
         return None
+
+    def rgb_to_hsv(x) -> "np.ndarray":
+        """(..., 3) RGB as hue (0..1), saturation, value (Cycles' rgb_to_hsv)."""
+        x = np.asarray(x, np.float32)[..., :3]
+        mx, mn = x.max(-1), x.min(-1)
+        d = mx - mn
+        dd = np.maximum(d, 1e-12)
+        r, g, b = x[..., 0], x[..., 1], x[..., 2]
+        h = np.where(d == 0, 0.0, np.where(mx == r, ((g - b) / dd) % 6, np.where(mx == g, (b - r) / dd + 2, (r - g) / dd + 4))) / 6
+        return np.stack([h, np.where(mx == 0, 0.0, d / np.maximum(mx, 1e-12)), mx], axis=-1).astype(np.float32)
+
+    def hsv_to_rgb(x) -> "np.ndarray":
+        x = np.asarray(x, np.float32)
+        h, s, v = x[..., 0], x[..., 1], x[..., 2]
+        k = lambda nn: (nn + h * 6) % 6
+        fn = lambda nn: v - v * s * np.clip(np.minimum(k(nn), 4 - k(nn)), 0, 1)
+        return np.stack([fn(5), fn(3), fn(1)], axis=-1).astype(np.float32)
+
+    def curve_table(n, size: int = 256) -> tuple[float, float, list[float]]:
+        """A Float Curve node as a table over its x range (x0, x1, values): outside the range the end values hold."""
+        mp = n.mapping
+        mp.initialize()
+        x0, x1 = (float(mp.clip_min_x), float(mp.clip_max_x)) if mp.use_clip else (0.0, 1.0)
+        return x0, x1, [float(mp.evaluate(mp.curves[0], x0 + (x1 - x0) * i / (size - 1))) for i in range(size)]
+
+    # nodes whose output is a constant when every input is (no coordinate, texture or attribute among them)
+    CONST_NODES = ("RGB", "VALUE", "MATH", "MIX", "MIX_RGB", "SEPHSV", "COMBHSV", "SEPARATE_COLOR", "COMBINE_COLOR", "SEPRGB", "COMBRGB",
+                   "SEPARATE_RGB", "COMBINE_RGB", "HUE_SAT", "MAP_RANGE", "CLAMP", "INVERT", "BRIGHTCONTRAST", "RGBTOBW", "CURVE_FLOAT",
+                   "VALTORGB")
+
+    def pure_const(sock, depth: int = 0) -> bool:
+        sock = skip_reroute(sock)
+        if not sock.is_linked:
+            return True
+        n = sock.links[0].from_node
+        return depth < 24 and n.type in CONST_NODES and all(pure_const(i, depth + 1) for i in n.inputs if i.enabled)
 
     def value_of(sock, depth: int = 0) -> V | None:
         sock = skip_reroute(sock)
@@ -333,8 +426,13 @@ def run_inside(cfg: dict) -> None:
                 return None
             co = coords_of(n)
             if co is None:
-                warn("image texture on camera/window/normal coordinates")
-                return None
+                # coordinates a mesh cannot carry (camera, window, normal, a driven mapping ...): the image's mean colour
+                # rather than the socket's default (PH76's scanned wood and terrazzo came out white)
+                warn("image texture on camera/window/normal coordinates (its mean colour)")
+                approx_nodes.add("TEX_IMAGE coordinates")
+                a = image_array(n.image)
+                m_ = a[..., 3].mean() if out == "Alpha" else a[..., :3].reshape(-1, 3).mean(0)
+                return const(float(m_) if out == "Alpha" else [float(x) for x in m_])
             a = image_array(n.image)
             a = a[..., 3:4].repeat(3, axis=2) if out == "Alpha" else a[..., :3]
             return V(a=a, uv=co[0], coord=co[1], src=n.image if out == "Color" else None, proj=co[2])
@@ -347,6 +445,24 @@ def run_inside(cfg: dict) -> None:
                 warn("attribute node read as 1.0 (no colour attribute of that name)")
                 return const(1.0)
             return const(list(mean)) if out == "Color" else const(float(mean.mean()))
+        if t in ("SEPHSV", "COMBHSV") or (t in ("SEPARATE_COLOR", "COMBINE_COLOR") and getattr(n, "mode", "RGB") == "HSV"):
+            if t.startswith("SEP"):
+                v = inp(0)
+                if v is None:
+                    return None
+                ch = {"H": 0, "S": 1, "V": 2, "Red": 0, "Green": 1, "Blue": 2}[out]
+                return combine(lambda x: np.repeat(rgb_to_hsv(x)[..., ch:ch + 1], 3, axis=-1), v)
+            parts = [value_of(i, depth + 1) for i in n.inputs[:3]]
+            if None in parts:
+                return None
+            return combine(lambda h, s, v_: hsv_to_rgb(np.stack([np.asarray(q, np.float32)[..., 0] for q in (h, s, v_)], axis=-1)), *parts)
+        if t == "CURVE_FLOAT":
+            v, fac = inp("Value"), inp("Factor")
+            if v is None or fac is None:
+                return None
+            x0, x1, tab = curve_table(n)
+            grid, fc = np.linspace(x0, x1, len(tab)), float(fac.c[0])
+            return combine(lambda x: lerp(fc, np.asarray(x, np.float32), np.interp(np.asarray(x, np.float32), grid, tab).astype(np.float32)), v)
         if t in ("COMBINE_COLOR", "COMBINE_RGB"):
             parts = [value_of(i, depth + 1) for i in n.inputs[:3]]
             if None in parts:
@@ -438,7 +554,19 @@ def run_inside(cfg: dict) -> None:
                    "MAXIMUM": lambda a, b=0, c=0: np.maximum(a, b), "MINIMUM": lambda a, b=0, c=0: np.minimum(a, b),
                    "MULTIPLY_ADD": lambda a, b=1, c=0: a * b + c, "SQRT": lambda a, b=0, c=0: np.sqrt(np.maximum(a, 0)),
                    "ABSOLUTE": lambda a, b=0, c=0: np.abs(a), "LESS_THAN": lambda a, b=0, c=0: (a < b) * 1.0,
-                   "GREATER_THAN": lambda a, b=0, c=0: (a > b) * 1.0}
+                   "GREATER_THAN": lambda a, b=0, c=0: (a > b) * 1.0, "FLOOR": lambda a, b=0, c=0: np.floor(a),
+                   "CEIL": lambda a, b=0, c=0: np.ceil(a), "FRACT": lambda a, b=0, c=0: a - np.floor(a),
+                   "ROUND": lambda a, b=0, c=0: np.floor(a + 0.5), "TRUNC": lambda a, b=0, c=0: np.trunc(a),
+                   "MODULO": lambda a, b=1, c=0: np.where(np.asarray(b) != 0, a - np.trunc(a / np.where(np.asarray(b) == 0, 1, b)) * b, 0),
+                   "FLOORED_MODULO": lambda a, b=1, c=0: np.where(np.asarray(b) != 0, a - np.floor(a / np.where(np.asarray(b) == 0, 1, b)) * b, 0),
+                   "SNAP": lambda a, b=1, c=0: np.where(np.asarray(b) != 0, np.floor(a / np.where(np.asarray(b) == 0, 1, b)) * b, 0),
+                   "SINE": lambda a, b=0, c=0: np.sin(a), "COSINE": lambda a, b=0, c=0: np.cos(a),
+                   "EXPONENT": lambda a, b=0, c=0: np.exp(a), "SIGN": lambda a, b=0, c=0: np.sign(a),
+                   "LOGARITHM": lambda a, b=np.e, c=0: np.log(np.maximum(a, 1e-30)) / np.log(np.where(np.asarray(b) > 0, b, np.e)),
+                   "COMPARE": lambda a, b=0, c=0: (np.abs(a - b) <= np.maximum(c, 1e-5)) * 1.0,
+                   "PINGPONG": lambda a, b=1, c=0: np.where(np.asarray(b) != 0, np.abs((a - b) % (2 * np.where(np.asarray(b) == 0, 1, b)) - b), 0),
+                   "WRAP": lambda a, b=1, c=0: np.where(np.asarray(b) != np.asarray(c), a - (b - c) * np.floor((a - c) / np.where(np.asarray(b) == np.asarray(c), 1, b - c)), c),
+                   "RADIANS": lambda a, b=0, c=0: np.radians(a), "DEGREES": lambda a, b=0, c=0: np.degrees(a)}
             if op not in tab:
                 warn(f"math operation {op}")
                 return None
@@ -479,15 +607,55 @@ def run_inside(cfg: dict) -> None:
                 x = np.asarray(x)[..., 0] if np.ndim(x) == 3 else np.asarray(x)[0]
                 return np.stack([np.interp(x, pos, cols[:, k]) for k in range(3)], axis=-1)
             return combine(ramp, v)
-        warn(f"node {t}")
-        return None
+        if t == "TEX_BRICK":
+            # its mean (the cyclestex program draws the pattern itself): bricks (the two colours' average) and mortar by area
+            c1, c2, mo = inp("Color1"), inp("Color2"), inp("Mortar")
+            if None in (c1, c2, mo) or c1.a is not None or c2.a is not None or mo.a is not None:
+                return const(0.5)
+            w_, h_ = (max(float(n.inputs[k].default_value), 1e-6) for k in ("Brick Width", "Row Height"))
+            m_ = min(max(float(n.inputs["Mortar Size"].default_value), 0.0), min(w_, h_))
+            mortar = 1.0 - (w_ - m_) * (h_ - m_) / (w_ * h_)
+            if out == "Fac":
+                return const(mortar)
+            return const(list((1 - mortar) * 0.5 * (np.asarray(c1.c) + np.asarray(c2.c)) + mortar * np.asarray(mo.c)))
+        if t == "VECT_MATH" and n.operation in ("SCALE", "MULTIPLY", "ADD", "SUBTRACT", "MINIMUM", "MAXIMUM") \
+                and out == "Vector":
+            # Vector Math on a colour (HSSD's metals: Base Color = min(image, 0.9) or image x 0.9) is per-channel arithmetic; the fallback below
+            # had no "Vector" input to pass on and made the whole texture a constant 0.5
+            a_ = value_of(n.inputs[0], depth + 1)
+            b_ = value_of(n.inputs["Scale"] if n.operation == "SCALE" else n.inputs[1], depth + 1)
+            if a_ is not None and b_ is not None:
+                f_ = {"SCALE": lambda x, y: x * y, "MULTIPLY": lambda x, y: x * y,
+                      "ADD": lambda x, y: x + y, "SUBTRACT": lambda x, y: x - y,
+                      "MINIMUM": np.minimum, "MAXIMUM": np.maximum}[n.operation]
+                return combine(f_, a_, b_)
+        if t == "VECT_MATH" and n.operation == "DOT_PRODUCT" and out == "Value":
+            # dot of two normals (an edge-wear mask: the surface's against its Bevel'd one) is 1 away from edges; 0.5 here
+            # made RURAL_04's cabinets their wear colour all over
+            srcs = {skip_reroute(i).links[0].from_node.type for i in n.inputs[:2] if skip_reroute(i).is_linked}
+            if srcs and srcs <= {"NEW_GEOMETRY", "BEVEL", "NORMAL_MAP", "BUMP", "TEX_COORD"}:
+                approx_nodes.add("VECT_MATH dot of normals as 1")
+                return const(1.0)
+        # Any other node: stand in what it passes on (its colour input) or a neutral 0.5, instead of losing the whole socket
+        # to its default (RURAL_04's stone walls came out the Principled default white). Counted in the report.
+        approx_nodes.add(t)
+        for k in ("Color", "Color1", "A", "Image", "Value", "Fac"):
+            i_ = n.inputs.get(k)
+            if i_ is not None and i_.enabled and i_.type in ("RGBA", "VALUE"):
+                v_ = value_of(i_, depth + 1)
+                if v_ is not None:
+                    return v_
+        return const(0.5)
 
     # ------------------------------------------------ procedural nodes as a cyclestex program
     # A socket whose graph holds a procedural texture (Noise ...) or a colour attribute is written as a program for Mitsuba's
     # ``cyclestex`` (mitsuba/cyclestex.cpp: Cycles' own SVM functions), evaluated per lookup: a floor's stains and wet patches
     # stay where Blender draws them instead of averaging to value_of's 0.5. A graph with a node the program does not know keeps
     # value_of's path (and the report counts it under ``procedural_fallback``).
-    PROCEDURAL = ("TEX_NOISE", "ATTRIBUTE")
+    # (Object Info alone does not make a program: its per-object value is worth a BSDF per object only beside a pattern;
+    # PH02 with it had 112 of 126 materials as programs and its renders past 22 GB)
+    PROCEDURAL = ("TEX_NOISE", "ATTRIBUTE", "TEX_BRICK", "TEX_CHECKER", "TEX_GRADIENT", "TEX_WHITE_NOISE",
+                  "TEX_WAVE", "TEX_VORONOI", "TEX_MAGIC")
     ctex_defs: list[str] = []      # top-level image textures the programs reference by id
     ctex_ids: dict[tuple, str] = {}
 
@@ -517,6 +685,8 @@ def run_inside(cfg: dict) -> None:
         seen.add(n.name)
         if n.type in PROCEDURAL:
             return True
+        if n.type == "TEX_IMAGE" and n.image is not None and coords_of(n) is None:
+            return True   # a computed lookup (triplanar, a math-built vector): the program's imgat reads it, value_of only its mean
         if n.type == "GROUP_INPUT" and group_ctx:
             outer = group_ctx.pop()
             try:
@@ -577,8 +747,13 @@ def run_inside(cfg: dict) -> None:
         return n.inputs[name]
 
     def const_of(sock) -> float:
+        """A socket's constant value; a linked one when it comes to a constant (Infinigen's noises take their Detail from
+        a Group Input set on the group node: the colour of its bricks, plastics and metals fell back to a mean)."""
         sock = skip_reroute(sock)
         if sock.is_linked:
+            v = value_of(sock)
+            if v is not None and v.a is None:
+                return float(np.asarray(v.c).ravel()[0])
             raise Unsupported(f"linked {sock.name}")
         return float(sock.default_value)
 
@@ -654,6 +829,10 @@ def run_inside(cfg: dict) -> None:
             raise Unsupported(f"texture coordinate {name}")
         if t == "UVMAP":
             return P.emit("uv"), "vector"
+        if t == "NEW_GEOMETRY" and name in ("Normal", "True Normal"):
+            # the shading normal, into Blender's world frame (L^T); triplanar mappings blend by it
+            Li = np.asarray(L, float).T
+            return P.emit("affine " + P.emit("nrm") + " " + " ".join(fnum(v) for v in Li.ravel()) + " 0 0 0"), "vector"
         if t == "NEW_GEOMETRY" and name == "Position":
             # Blender's world position: the hit point (Mitsuba's frame, p = L b + T) taken back, b = L^T (p - T)
             Li = np.asarray(L, float).T
@@ -666,9 +845,11 @@ def run_inside(cfg: dict) -> None:
         if t == "VALUE":
             return P.emit("const " + fnum(n.outputs[0].default_value)), "float"
         if t == "TEX_NOISE":
-            dims = {"2D": 2, "3D": 3}.get(n.noise_dimensions)
-            if dims is None or getattr(n, "noise_type", "FBM") != "FBM":
-                raise Unsupported(f"noise {n.noise_dimensions} {getattr(n, 'noise_type', '')}")
+            dims = {"1D": 3, "2D": 2, "3D": 3, "4D": 3}.get(n.noise_dimensions)   # 4D / 1D: the 3D noise (its W a fixed slice)
+            if dims is None:
+                raise Unsupported(f"noise {n.noise_dimensions}")
+            if n.noise_dimensions in ("1D", "4D") or getattr(n, "noise_type", "FBM") != "FBM":
+                P.stat.setdefault("approx", []).append(f"noise {n.noise_dimensions} {getattr(n, 'noise_type', 'FBM')} as 3D FBM")
             vs = node_input(n, "Vector")
             x = c(vs, "vector") if skip_reroute(vs).is_linked else generated(P)
             sc = skip_reroute(n.inputs["Scale"])
@@ -683,10 +864,54 @@ def run_inside(cfg: dict) -> None:
                 raise Unsupported("image alpha or none")
             co = coords_of(n)
             if co is None:
-                raise Unsupported("image coordinates")
-            if co[1] != "UV":   # projected into the mesh's uv by the material's one projection (the mesh writer below)
-                if P.stat.setdefault("coord", co[1]) != co[1] or P.stat.setdefault("proj", co[2]) != co[2]:
-                    raise Unsupported("mixed image projections")
+                # a computed lookup (Geometry Position through math, a triplanar blend): the image at that vector's x, y
+                vs_ = skip_reroute(n.inputs["Vector"])
+                if not vs_.is_linked or getattr(n, "projection", "FLAT") != "FLAT":
+                    raise Unsupported("image coordinates")
+                x_ = c(vs_, "vector")
+                path_ = image_file(n.image)
+                if path_ is None:
+                    raise Unsupported("image data")
+                raw_ = not n.image.colorspace_settings.name.startswith("sRGB")
+                key_ = (path_, tuple(IDENT), raw_)
+                if key_ not in ctex_ids:
+                    tid_ = f"ctex_img_{len(ctex_ids)}"
+                    ctex_ids[key_] = tid_
+                    ctex_defs.append(tex_xml("x", path_, IDENT, raw_, "  ").replace('<texture name="x" type="bitmap">',
+                                                                                     f'<texture type="bitmap" id="{tid_}">', 1))
+                tid_ = ctex_ids[key_]
+                if tid_ not in P.imgs:
+                    if len(P.imgs) >= 8:
+                        raise Unsupported("over 8 images")
+                    P.imgs.append(tid_)
+                return P.emit(f"imgat {x_} {P.imgs.index(tid_)}"), "color"
+            if co[1] != "UV":   # projected into the mesh's uv by the material's first projection (the mesh writer below)
+                if P.stat.setdefault("coord", co[1]) != co[1]:
+                    raise Unsupported("mixed image coordinates")
+                p0_ = P.stat.setdefault("proj", co[2])
+                if p0_ != co[2]:   # another Mapping of the same coordinates: the written uv through a 2D affine, then
+                    rel_ = relative_flat(p0_, co[2])   # the image there (imgat: one image slot for all its Mappings)
+                    if rel_ is None:
+                        raise Unsupported("mixed image projections")
+                    path_ = image_file(n.image)
+                    if path_ is None:
+                        raise Unsupported("image data")
+                    raw_ = not n.image.colorspace_settings.name.startswith("sRGB")
+                    key_ = (path_, tuple(IDENT), raw_)
+                    if key_ not in ctex_ids:
+                        tid_ = f"ctex_img_{len(ctex_ids)}"
+                        ctex_ids[key_] = tid_
+                        ctex_defs.append(tex_xml("x", path_, IDENT, raw_, "  ").replace('<texture name="x" type="bitmap">',
+                                                                                         f'<texture type="bitmap" id="{tid_}">', 1))
+                    tid_ = ctex_ids[key_]
+                    if tid_ not in P.imgs:
+                        if len(P.imgs) >= 8:
+                            raise Unsupported("over 8 images")
+                        P.imgs.append(tid_)
+                    u_ = P.emit("uv")
+                    x_ = P.emit("affine " + u_ + " " + " ".join(fnum(v) for v in (rel_[0], rel_[1], 0, rel_[3], rel_[4], 0, 0, 0, 1))
+                                + " " + " ".join(fnum(v) for v in (rel_[2], rel_[5], 0)))
+                    return P.emit(f"imgat {x_} {P.imgs.index(tid_)}"), "color"
             elif P.stat.setdefault("coord", "UV") != "UV":
                 raise Unsupported("mixed image coordinates")
             path = image_file(n.image)
@@ -739,10 +964,32 @@ def run_inside(cfg: dict) -> None:
                 return P.emit(f"lerp {fac} {c(node_input(n, 'A', 'A_' + sfx), w)} {c(node_input(n, 'B', 'B_' + sfx), w)}"), w
             raise Unsupported(f"mix {dt}")
         if t == "MAP_RANGE":
-            if n.data_type != "FLOAT":
-                raise Unsupported("vector map range")
+            if n.data_type not in ("FLOAT", "FLOAT_VECTOR"):
+                raise Unsupported(f"map range {n.data_type}")
             types = {"LINEAR": 0, "STEPPED": 1, "SMOOTHSTEP": 2, "SMOOTHERSTEP": 3}
             ty = types[n.interpolation_type]
+            if n.data_type == "FLOAT_VECTOR":
+                # per component (Infinigen's brick cutter maps a brick-local position to the mortar gap this way)
+                vins = [node_input(n, "Vector", "Vector")] + [node_input(n, k, k2) for k, k2 in (
+                    ("From Min", "From_Min_FLOAT3"), ("From Max", "From_Max_FLOAT3"), ("To Min", "To_Min_FLOAT3"),
+                    ("To Max", "To_Max_FLOAT3"), ("Steps", "Steps_FLOAT3"))]
+                if ty >= 2 and (skip_reroute(vins[1]).is_linked or skip_reroute(vins[2]).is_linked):
+                    raise Unsupported("smoothstep with linked edges")
+                vregs = [c(x, "vector") for x in vins]
+                tlo = thi = None
+                if n.clamp and ty in (0, 1):
+                    tlo, thi = (np.asarray(value_of(x).c, float).ravel() if not skip_reroute(x).is_linked else None for x in vins[3:5])
+                    if tlo is None or thi is None:
+                        raise Unsupported("clamped vector map range with linked targets")
+                comp = []
+                for k in range(3):
+                    ck = [P.emit(f"sep {r_} {k}") for r_ in vregs]
+                    rk = P.emit("maprange " + " ".join(ck) + f" {ty}")
+                    if tlo is not None:
+                        a_, b_ = float(tlo[min(k, len(tlo) - 1)]), float(thi[min(k, len(thi) - 1)])
+                        rk = P.emit(f"clamp {rk} {fnum(min(a_, b_))} {fnum(max(a_, b_))}")
+                    comp.append(rk)
+                return P.emit(f"comb {comp[0]} {comp[1]} {comp[2]}"), "vector"
             ins_ = [node_input(n, k, k2) for k, k2 in (("Value", "Value"), ("From Min", "From_Min"), ("From Max", "From_Max"),
                                                          ("To Min", "To_Min"), ("To Max", "To_Max"), ("Steps", "Steps"))]
             if ty >= 2 and (skip_reroute(ins_[1]).is_linked or skip_reroute(ins_[2]).is_linked):
@@ -771,6 +1018,32 @@ def run_inside(cfg: dict) -> None:
                 return P.emit(f"vlength {a_}"), "float"
             if op == "DOT_PRODUCT":
                 return P.emit(f"vdot {a_} {b_}"), "float"
+            if op == "DISTANCE":
+                return P.emit(f"vlength {P.emit(f'vsub {a_} {b_}')}"), "float"
+            if op == "NORMALIZE":
+                ln = P.emit(f"vlength {a_}")
+                return P.emit(f"vscale {a_} {P.emit(f'math DIVIDE 1 {ln} 0')}"), "vector"
+            if op == "CROSS_PRODUCT":
+                ax_ = [P.emit(f"sep {a_} {k}") for k in range(3)]
+                bx_ = [P.emit(f"sep {b_} {k}") for k in range(3)]
+                comp = []
+                for i_, j_ in ((1, 2), (2, 0), (0, 1)):
+                    p1 = P.emit(f"math MULTIPLY {ax_[i_]} {bx_[j_]} 0")
+                    p2 = P.emit(f"math MULTIPLY {ax_[j_]} {bx_[i_]} 0")
+                    comp.append(P.emit(f"math SUBTRACT {p1} {p2} 0"))
+                return P.emit(f"comb {comp[0]} {comp[1]} {comp[2]}"), "vector"
+            per = {"DIVIDE": "DIVIDE", "ABSOLUTE": "ABSOLUTE", "MINIMUM": "MINIMUM", "MAXIMUM": "MAXIMUM", "FLOOR": "FLOOR",
+                   "CEIL": "CEIL", "FRACTION": "FRACT", "MODULO": "MODULO", "SNAP": "SNAP", "SINE": "SINE", "COSINE": "COSINE",
+                   "TANGENT": "TANGENT", "WRAP": "WRAP"}
+            if op in per:
+                c3 = c(n.inputs[2], "vector") if op == "WRAP" else None
+                comp = []
+                for k in range(3):
+                    ak = P.emit(f"sep {a_} {k}")
+                    bk = P.emit(f"sep {b_} {k}")
+                    ck = P.emit(f"sep {c3} {k}") if c3 is not None else "0"
+                    comp.append(P.emit(f"math {per[op]} {ak} {bk} {ck}"))
+                return P.emit(f"comb {comp[0]} {comp[1]} {comp[2]}"), "vector"
             raise Unsupported(f"vector math {op}")
         if t == "VALTORGB":
             ramp = n.color_ramp
@@ -779,6 +1052,25 @@ def run_inside(cfg: dict) -> None:
             op = "ramp" if name == "Color" else "ramp_a"
             return P.emit(f"{op} {c(n.inputs['Fac'], 'float')} {len(P.ramps) - 1} {int(ramp.interpolation != 'CONSTANT')}"), \
                 ("color" if name == "Color" else "float")
+        if t == "CURVE_FLOAT":   # the curve as a table (ramp_a reads a table's fourth channel)
+            x0, x1, tab = curve_table(n)
+            v = c(n.inputs["Value"], "float")
+            x = v if (x0 == 0.0 and x1 == 1.0) else P.emit(f"maprange {v} {fnum(x0)} {fnum(x1)} 0 1 4 0")
+            P.ramps.append([y for y in tab for _ in range(4)])
+            r = P.emit(f"ramp_a {x} {len(P.ramps) - 1} 1")
+            fs = skip_reroute(node_input(n, "Factor"))
+            if fs.is_linked or float(fs.default_value) != 1.0:
+                r = P.emit(f"lerp {c(fs, 'float')} {v} {r}")
+            return r, "float"
+        if t in ("SEPHSV", "COMBHSV") or (t in ("SEPARATE_COLOR", "COMBINE_COLOR") and getattr(n, "mode", "RGB") == "HSV"):
+            # HSV of constants (infinigen's leaves: a fixed colour taken apart, darkened, put together): folded here; the
+            # program has no HSV split of a varying colour
+            sep = t.startswith("SEP")
+            if not all(pure_const(i) for i in (n.inputs[:1] if sep else n.inputs[:3])):
+                raise Unsupported("HSV of a varying colour")
+            if sep:
+                return fnum(rgb_to_hsv(value_of(n.inputs[0]).c)[{"H": 0, "S": 1, "V": 2, "Red": 0, "Green": 1, "Blue": 2}[name]]), "float"
+            return vec(hsv_to_rgb(np.array([float(value_of(i).c[0]) for i in n.inputs[:3]], np.float32))), "color"
         if t in ("SEPARATE_COLOR", "SEPRGB", "SEPXYZ", "SEPARATE_XYZ"):
             if t == "SEPARATE_COLOR" and n.mode != "RGB":
                 raise Unsupported("separate HSV/HSL")
@@ -803,6 +1095,90 @@ def run_inside(cfg: dict) -> None:
             if n.clamp_type == "RANGE":
                 lo, hi = P.emit(f"math MINIMUM {lo} {hi} 0"), P.emit(f"math MAXIMUM {lo} {hi} 0")
             return P.emit(f"clamp {v} {lo} {hi}"), "float"
+        if t in ("TEX_BRICK", "TEX_CHECKER", "TEX_GRADIENT", "TEX_WHITE_NOISE", "TEX_WAVE", "TEX_VORONOI", "TEX_MAGIC"):
+            vs = node_input(n, "Vector")
+            x = c(vs, "vector") if skip_reroute(vs).is_linked else generated(P)
+            sc_ = lambda: c(n.inputs["Scale"], "float")
+            colour = name == "Color"
+            if t == "TEX_BRICK":
+                ins_ = [c(n.inputs[k], "color") for k in ("Color1", "Color2", "Mortar")] + \
+                       [c(n.inputs[k], "float") for k in ("Scale", "Mortar Size", "Mortar Smooth", "Bias", "Brick Width", "Row Height")]
+                return P.emit("brick " + x + " " + " ".join(ins_) + f" {fnum(n.offset)} {int(n.offset_frequency)} "
+                              f"{fnum(n.squash)} {int(n.squash_frequency)} {int(not colour)}"), "color" if colour else "float"
+            if t == "TEX_CHECKER":
+                return P.emit(f"checker {x} {c(n.inputs['Color1'], 'color')} {c(n.inputs['Color2'], 'color')} {sc_()} "
+                              f"{int(not colour)}"), "color" if colour else "float"
+            if t == "TEX_GRADIENT":
+                return P.emit(f"gradient {x} {n.gradient_type}"), "color" if colour else "float"
+            if t == "TEX_WHITE_NOISE":
+                if n.noise_dimensions != "3D":
+                    P.stat.setdefault("approx", []).append(f"white noise {n.noise_dimensions} as 3D")
+                return P.emit(f"whitenoise {x} {int(colour)}"), "color" if colour else "float"
+            if t == "TEX_WAVE":
+                det = const_of(n.inputs["Detail"]) if "Detail" in n.inputs else 0.0
+                dsc = c(n.inputs["Detail Scale"], "float") if "Detail Scale" in n.inputs else "1"
+                drough = const_of(n.inputs["Detail Roughness"]) if "Detail Roughness" in n.inputs else 0.5
+                phase = c(n.inputs["Phase Offset"], "float") if "Phase Offset" in n.inputs else "0"
+                dir_ = n.bands_direction if n.wave_type == "BANDS" else n.rings_direction
+                dir_ = {"SPHERICAL": "S", "DIAGONAL": "D"}.get(dir_, dir_)
+                r = P.emit(f"wave {x} {sc_()} {c(n.inputs['Distortion'], 'float')} {fnum(det)} {dsc} {fnum(drough)} {phase} "
+                           f"{n.wave_type} {dir_} {n.wave_profile}")
+                return r, "color" if colour else "float"
+            if t == "TEX_VORONOI":
+                dims = {"2D": 2, "3D": 3}.get(n.voronoi_dimensions, 3)
+                if n.voronoi_dimensions not in ("2D", "3D") or n.feature != "F1" or n.distance not in ("EUCLIDEAN", "MANHATTAN", "CHEBYCHEV"):
+                    P.stat.setdefault("approx", []).append(f"voronoi {n.voronoi_dimensions} {n.feature} {n.distance} as F1")
+                rnd = c(n.inputs["Randomness"], "float") if "Randomness" in n.inputs else "1"
+                which = {"Distance": "dist", "Color": "color", "Position": "pos"}.get(name)
+                if which is None:
+                    raise Unsupported(f"voronoi output {name}")
+                r = P.emit(f"voronoi {x} {sc_()} {rnd} {n.distance} {which} {dims}")
+                return r, {"dist": "float", "color": "color", "pos": "vector"}[which]
+            if t == "TEX_MAGIC":
+                return P.emit(f"magic {x} {sc_()} {int(n.turbulence_depth)} {c(n.inputs['Distortion'], 'float')} "
+                              f"{int(not colour)}"), "color" if colour else "float"
+        if t == "OBJECT_INFO":
+            # per object: place_program writes the object's own value for these ("objrand" / "objloc" / "objcol"); a material
+            # on many objects (one BSDF for all) gets their mean
+            P.stat["program_object_info"] = True
+            if name == "Random":
+                return P.emit("objrand"), "float"
+            if name == "Location":
+                return P.emit("objloc"), "vector"
+            if name == "Color":
+                return P.emit("objcol"), "color"
+            return P.emit("const " + fnum(1.0 if name == "Alpha" else 0.0)), "float"
+        if t == "AMBIENT_OCCLUSION":   # no occlusion term: the colour passes, AO reads as unoccluded
+            if name == "Color":
+                return c(n.inputs["Color"], "color"), "color"
+            return P.emit("const 1"), "float"
+        if t == "BEVEL":   # the rounded-edge normal: the shading normal (no rounding: an edge-wear mask reads "no edge")
+            Li = np.asarray(L, float).T
+            return P.emit("affine " + P.emit("nrm") + " " + " ".join(fnum(v) for v in Li.ravel()) + " 0 0 0"), "vector"
+        if t == "VECTOR_ROTATE":
+            vt = n.rotation_type
+            ins_ = {i.name: skip_reroute(i) for i in n.inputs if i.enabled}
+            if any(ins_[k].is_linked for k in ins_ if k != "Vector"):
+                raise Unsupported("linked vector rotation")
+            x = c(n.inputs["Vector"], "vector")
+            cen = np.array(ins_["Center"].default_value, float) if "Center" in ins_ else np.zeros(3)
+            if vt == "EULER_XYZ":
+                rx, ry, rz = np.array(ins_["Rotation"].default_value, float)
+                Rx = np.array([[1, 0, 0], [0, np.cos(rx), -np.sin(rx)], [0, np.sin(rx), np.cos(rx)]])
+                Ry = np.array([[np.cos(ry), 0, np.sin(ry)], [0, 1, 0], [-np.sin(ry), 0, np.cos(ry)]])
+                Rz = np.array([[np.cos(rz), -np.sin(rz), 0], [np.sin(rz), np.cos(rz), 0], [0, 0, 1]])
+                R = Rz @ Ry @ Rx
+            else:
+                ang = float(ins_["Angle"].default_value)
+                ax = {"X_AXIS": [1, 0, 0], "Y_AXIS": [0, 1, 0], "Z_AXIS": [0, 0, 1]}.get(vt)
+                ax = np.array(ax if ax is not None else ins_["Axis"].default_value, float)
+                ax = ax / max(np.linalg.norm(ax), 1e-12)
+                K = np.array([[0, -ax[2], ax[1]], [ax[2], 0, -ax[0]], [-ax[1], ax[0], 0]])
+                R = np.eye(3) + np.sin(ang) * K + (1 - np.cos(ang)) * K @ K
+            if getattr(n, "invert", False):
+                R = R.T
+            tr = cen - R @ cen
+            return P.emit("affine " + x + " " + " ".join(fnum(v) for v in R.ravel()) + " " + " ".join(fnum(v) for v in tr)), "vector"
         raise Unsupported(f"node {t}")
 
     def program_xml(sock, name: str, kind: str, stat: dict, ind: str, squared: bool = False) -> str | None:
@@ -816,6 +1192,7 @@ def run_inside(cfg: dict) -> None:
             out = compile_sock(P, sock, "color" if kind == "colour" else "float")
         except (Unsupported, KeyError, AttributeError, IndexError) as e:
             stat["procedural_fallback"] = f"{name}: {e}"[:120]
+            stat.setdefault("procedural_fallbacks", []).append(f"{name}: {e}"[:120])   # every socket, not the last one only
             return None
         stat.clear()
         stat.update(trial)   # its coordinates and attributes, for the mesh writer
@@ -835,6 +1212,7 @@ def run_inside(cfg: dict) -> None:
         else:
             pv = [0.5] * 3 if old is None else ([float(x) for x in np.asarray(old.a).reshape(-1, old.a.shape[-1]).mean(0)[:3]]
                                                  if old.a is not None else [float(x) for x in (list(np.asarray(old.c).ravel()) * 3)[:3]])
+            pv = [min(max(x, 0.0), 1.0) for x in pv]   # a reflectance (a height program's mean may pass 1: PH56's wave bump)
             preview = f'{ind}  <rgb name="preview" value="{rgb(pv)}" />\n'
         ramps = ""
         if P.ramps:
@@ -842,19 +1220,40 @@ def run_inside(cfg: dict) -> None:
         return (f'{ind}<texture name="{name}" type="cyclestex">\n{ind}  <string name="program" value="{";".join(P.ins)}" />\n'
                 f'{refs}{preview}{ramps}{ind}</texture>\n')
 
+    EMISSION_TEX_MAX = 1024   # px, the longer side of a radiance map (a street card: 4K in Infinigen; 100 MB as float RGB)
+
     def emission_xml(color_sock, strength: float, ind: str) -> tuple[str, list] | None:
-        """(the emitter's radiance element, its mean radiance) of an Emission colour socket. An image (a painting, a screen, a sign)
-        is flattened to its mean: a textured area emitter makes Dr.Jit's frozen recording fail in the polarized CUDA variant
-        (20 of PH33's emitters; replaced by constants it renders)."""
+        """(the emitter's radiance element, its mean radiance) of an Emission colour socket. An image (a street card behind a
+        window, a screen, a sign) is a linear EXR of colour x strength on the shape's UVs, at most EMISSION_TEX_MAX px: a
+        bitmap radiance (area emitters sample it by its own distribution, built before the render is frozen). Flattened to its
+        mean, the cafes' window cards showed a grey sheet where Cycles shows a street."""
         v = value_of(color_sock)
         if v is None:
             return None
         if v.a is None:
             rad = [float(c) * strength for c in np.asarray(v.c).ravel()[:3]]
-        else:
-            rad = [float(x) * strength for x in v.a.reshape(-1, 3).mean(0)]
+            return f'{ind}<rgb name="radiance" value="{rgb(rad)}" />\n', rad
+        a = np.clip(np.asarray(v.a, np.float32)[..., :3], 0.0, None) * float(strength)
+        rad = [float(x) for x in a.reshape(-1, 3).mean(0)]
+        if v.coord != "UV" or v.proj is not None or a.ndim != 3:
             report["textured_emission_flattened"] = report.get("textured_emission_flattened", 0) + 1
-        return f'{ind}<rgb name="radiance" value="{rgb(rad)}" />\n', rad
+            return f'{ind}<rgb name="radiance" value="{rgb(rad)}" />\n', rad
+        step = max(1, int(math.ceil(max(a.shape[:2]) / EMISSION_TEX_MAX)))
+        if step > 1:   # box-filter down: the mean (the emitter's power) stays
+            h, w = (a.shape[0] // step) * step, (a.shape[1] // step) * step
+            a = a[:h, :w].reshape(h // step, step, w // step, step, 3).mean((1, 3))
+        stem = f"tex_{hashlib.sha1(a.tobytes()).hexdigest()[:20]}_e"
+        path = assets / f"{stem}.exr"
+        if not path.exists():
+            img = bpy.data.images.new(stem, a.shape[1], a.shape[0], alpha=False, float_buffer=True)
+            px = np.ones((a.shape[0], a.shape[1], 4), np.float32)
+            px[..., :3] = a[::-1]   # Blender's pixels: bottom row first; v.a runs top down (as write_tex's PNGs)
+            img.pixels.foreach_set(px.ravel())
+            img.filepath_raw, img.file_format = str(path), "OPEN_EXR"
+            img.save()
+            bpy.data.images.remove(img)
+        report["textured_emission"] = report.get("textured_emission", 0) + 1
+        return tex_xml("radiance", f"assets/{stem}.exr", v.uv or IDENT, False, ind), rad
 
     def write_tex(name: str, v: V, kind: str, ind: str, stat: dict, squared: bool = False) -> str:
         """A bitmap texture of an array value. An untouched image keeps its own bytes; else colours go out as 8-bit sRGB, normal
@@ -894,7 +1293,7 @@ def run_inside(cfg: dict) -> None:
 
     def spec(sock, name: str, ind: str, kind: str, stat: dict, squared: bool = False):
         """A pplastic / conductor parameter of a socket: (xml, constant or None). ``kind``: colour | scalar."""
-        if cfg.get("procedural", True):
+        if cfg.get("procedural", True) and (cur_mat[0] is None or cur_mat[0].name not in no_program):
             prog = program_xml(sock, name, kind, stat, ind, squared)
             if prog is not None:
                 stat["textured"] = stat.get("textured", 0) + 1
@@ -932,6 +1331,13 @@ def run_inside(cfg: dict) -> None:
         metal, metal_const = scalar_const(node.inputs["Metallic"])
         trans, _ = scalar_const(node.inputs["Transmission Weight"])
         ior = float(node.inputs["IOR"].default_value) if not node.inputs["IOR"].is_linked else 1.5
+        if ior < 1.0:
+            # Blender's F0 = ((ior - 1) / (ior + 1))^2 is the same at 1 / ior; Mitsuba's int_ior must be above 1. IOR 0 (HSSD's
+            # tables) is F0 = 1, a white mirror coat in Cycles: 1 / ior capped at 50 (F0 0.92). REF_PH64's tables came out black.
+            stat["ior_inverted"] = round(ior, 4)
+            ior = min(1.0 / max(ior, 1e-6), 50.0)
+        elif ior < 1.0005:
+            ior = 1.0005
         emission = None
         es = node.inputs["Emission Strength"]
         if not es.is_linked and float(es.default_value) > 0:
@@ -975,25 +1381,284 @@ def run_inside(cfg: dict) -> None:
                 core = f'{ind}<bsdf type="blendbsdf">\n{w_xml}{plastic}{conductor}{ind}</bsdf>\n'
         core = two(core)
         av = value_of(node.inputs["Alpha"])
-        if av is not None and av.a is None and float(av.c[0]) < 0.99:
+        a_prog = None
+        if skip_reroute(node.inputs["Alpha"]).is_linked and (av is None or av.a is None):
+            # a procedural alpha (the window leaf card's noise through a ramp read as a constant 0: no card, no tree shadow):
+            # its program, when there is one
+            a_xml, a_c = spec(node.inputs["Alpha"], "opacity", ind + "  ", "scalar", stat)
+            if a_c is None:
+                a_prog = a_xml
+            elif av is None:
+                av = const(float(a_c))
+        if a_prog is not None:
+            stat["alpha_program"] = True
+            core = f'{ind}<bsdf type="mask">\n{a_prog}{core}{ind}</bsdf>\n'
+        elif av is not None and av.a is None and float(av.c[0]) < 0.99:
             core = f'{ind}<bsdf type="mask">\n{ind}  <float name="opacity" value="{f(av.c[0])}" />\n{core}{ind}</bsdf>\n'
         elif av is not None and av.a is not None:
             alpha_of[stat["name"]] = av
             stat["alpha_texture"] = True
             if not cutting[0]:
                 core = f'{ind}<bsdf type="mask">\n{write_tex("opacity", av, "scalar", ind + "  ", stat)}{core}{ind}</bsdf>\n'
-        nsock = skip_reroute(node.inputs["Normal"])
-        if nsock.is_linked and nsock.links[0].from_node.type == "NORMAL_MAP":
-            nm = nsock.links[0].from_node
-            tv = value_of(nm.inputs["Color"])
-            if tv is not None and tv.a is not None:
-                core = f'{ind}<bsdf type="normalmap">\n{write_tex("normalmap", tv, "normal", ind + "  ", stat)}{core}{ind}</bsdf>\n'
-                stat["normalmap"] = True
-        elif nsock.is_linked:
+        tv = normal_texture(node.inputs["Normal"], stat)
+        if tv is not None:
+            core = f'{ind}<bsdf type="normalmap">\n{write_tex("normalmap", tv, "normal", ind + "  ", stat)}{core}{ind}</bsdf>\n'
+            stat["normalmap"] = True
+        # a Bump over a procedural height (bricks, noise): Mitsuba's bumpmap over that height as a program, its gradient
+        # taken per lookup (cyclestex eval_1_grad), so the relief is as sharp as Blender's
+        ns_ = skip_reroute(node.inputs["Normal"])
+        if ns_.is_linked and ns_.links[0].from_node.type == "BUMP":
+            bn = ns_.links[0].from_node
+            hs_ = skip_reroute(bn.inputs["Height"])
+            if hs_.is_linked and has_procedural(hs_):
+                st_, _ = scalar_const(bn.inputs["Strength"], 1.0)
+                di_, _ = scalar_const(bn.inputs["Distance"], 1.0)
+                core = bump_wrap(core, hs_, di_ * (-1.0 if bn.invert else 1.0), stat, ind, strength=st_)
+        if ns_.is_linked and not stat.get("normalmap") and not stat.get("bumpmap"):
             stat["bump_ignored"] = True
         return core, emission
 
+    def bump_wrap(core: str, height_sock, scale: float, stat: dict, ind: str, strength: float = 1.0) -> str:
+        """``core`` under Mitsuba's bumpmap of a height socket (a program, or a bitmap of an image height) at ``scale``
+        metres per unit of height; ``core`` unchanged when the height cannot be written. ``strength``: Cycles' Bump mixes
+        the bumped normal with the surface's by it (not a scale); a program applies it (cyclestex bump_strength)."""
+        tex = program_xml(height_sock, "height", "scalar", stat, ind + "  ")
+        if tex is not None:
+            tex = tex.replace('<string name="program"', f'<float name="bump_strength" value="{f(strength)}" />\n{ind}    '
+                              f'<float name="bump_distance" value="{f(scale)}" />\n{ind}    <string name="program"', 1)
+            scale = 1.0
+        else:
+            hv = value_of(height_sock)
+            if hv is None or hv.a is None:
+                return core
+            tex = write_tex("height", hv, "scalar", ind + "  ", stat)
+            scale *= strength   # a bitmap's gradient cannot be mixed: scaled (the same for gentle slopes)
+        stat["bumpmap"] = round(float(scale), 5)
+        stat["bump_strength"] = round(float(strength), 4)
+        return (f'{ind}<bsdf type="bumpmap">\n{tex}{ind}  <float name="scale" value="{f(scale)}" />\n'
+                f'{core}{ind}</bsdf>\n')
+
+    def normal_texture(sock, stat: dict, depth: int = 0):
+        """The tangent-space normal map (a V of 0..1 RGB) a BSDF's Normal input amounts to, or None.
+        Normal Map node: its Strength blends the map's normal with the surface's, n' = normalize((1 - s) z + s n) (full
+        strength made CS03's and PH20's polished floors ripple). Bump node over an image height: the height's slope per texel,
+        the texture taken as one metre a uv unit, times Strength x Distance (Blender's bump in metres); a Bump fed by a normal
+        map keeps that map under it. A procedural height (noise) stays ignored."""
+        sock = skip_reroute(sock)
+        if not sock.is_linked or depth > 4:
+            return None
+        nd = sock.links[0].from_node
+        if nd.type == "NORMAL_MAP":
+            if getattr(nd, "space", "TANGENT") != "TANGENT":
+                stat["normalmap_space_ignored"] = nd.space
+                return None
+            tv = value_of(nd.inputs["Color"])
+            if tv is None or tv.a is None:
+                return None
+            st_, ok_ = scalar_const(nd.inputs["Strength"], 1.0)
+            if ok_ and abs(st_ - 1.0) > 1e-3:
+                n_ = tv.a[..., :3].astype(np.float32) * 2 - 1
+                n_ = (1 - st_) * np.array([0, 0, 1], np.float32) + st_ * n_
+                n_ /= np.maximum(np.linalg.norm(n_, axis=-1, keepdims=True), 1e-6)
+                stat["normalmap_strength"] = round(st_, 3)
+                return V(a=(n_ * 0.5 + 0.5).astype(np.float32), uv=tv.uv, coord=tv.coord, proj=tv.proj)
+            return tv
+        if nd.type == "BUMP":
+            hv = value_of(nd.inputs["Height"])
+            under = normal_texture(nd.inputs["Normal"], stat, depth + 1)
+            if hv is None or hv.a is None:
+                if under is not None:
+                    stat["bump_procedural_ignored"] = True
+                return under
+            st_, _ = scalar_const(nd.inputs["Strength"], 1.0)
+            ds_, _ = scalar_const(nd.inputs["Distance"], 1.0)
+            h_ = hv.a[..., :3].mean(-1).astype(np.float32) if hv.a.ndim == 3 else hv.a.astype(np.float32)
+            hh, ww = h_.shape
+            if getattr(nd, "invert", False):
+                h_ = -h_
+            # slope = d(height x distance) / d(world): a texel is 1 / (size x texture units per metre) metres. A projected
+            # texture (Object / World coordinates through a Mapping) repeats at its scale: PH24's brick, ~3 a metre,
+            # came out almost flat when one unit was taken as a metre; uv (unknown size) stays one metre a unit
+            per_m = 1.0
+            if hv.proj and hv.proj.get("M"):
+                M3 = np.asarray(hv.proj["M"], float).reshape(3, 3)
+                per_m = float(np.clip(np.linalg.norm(M3, axis=1).mean(), 0.05, 50.0))
+            elif hv.uv is not None and list(hv.uv) != IDENT:
+                per_m = float(np.clip(np.hypot(hv.uv[0], hv.uv[3]), 0.05, 50.0))
+            stat["bump_texture_per_m"] = round(per_m, 3)
+            gx = (np.roll(h_, -1, 1) - np.roll(h_, 1, 1)) * 0.5 * ww * per_m * ds_ * st_
+            gy = (np.roll(h_, -1, 0) - np.roll(h_, 1, 0)) * 0.5 * hh * per_m * ds_ * st_
+            gx, gy = np.clip(gx, -4, 4), np.clip(gy, -4, 4)
+            n_ = np.stack([-gx, gy, np.ones_like(gx)], -1)     # rows run top down (v down): + y is - row
+            if under is not None and under.a is not None and under.a.shape[:2] == h_.shape:
+                b_ = under.a[..., :3] * 2 - 1
+                n_ = np.stack([b_[..., 0] - gx, b_[..., 1] + gy, b_[..., 2]], -1)
+            n_ /= np.maximum(np.linalg.norm(n_, axis=-1, keepdims=True), 1e-6)
+            stat["bump_from_image"] = True
+            return V(a=(n_ * 0.5 + 0.5).astype(np.float32), uv=hv.uv, coord=hv.coord, proj=hv.proj)
+        return None
+
+    # ------------------------------------------------ a water film (a puddle laid over the ground)
+    # Blender's puddle: Mix(Transparent, Mix(Fresnel: Mix(Transparent, dark Diffuse), Glossy 0)), its outer factor fading the
+    # film out towards the mesh's rim. Mitsuba cannot show what is under a transmitting film here: a shadow ray stops at it
+    # and path_nocaustics drops light that reaches a rough surface through a specular one, so the ground under it would be
+    # black. Taking the first non-transparent branch (as for other mixes) left the dark Diffuse alone: a matt slab over the wet
+    # road (PH56). It is written as what it looks like instead: an opaque smooth coat (pplastic at ALPHA_MIN: Fresnel mirror
+    # reflection, polarized) over a dark body, the mesh cut where the fade is under a half (clip_triangles).
+    FILM_GROUND = 0.05   # the wet ground seen through the film (assumed: the film does not know what lies under it)
+    film_cut: dict = {}  # material name -> opacity(uv) of its fade
+
+    def uv_scalar(sock, depth: int = 0):
+        """A function uv (n, 2) -> values (n,), or vectors (n, 3), of a socket whose graph reads only the mesh's uv; None otherwise."""
+        sock = skip_reroute(sock)
+        if not sock.is_linked:
+            dv = sock.default_value
+            if hasattr(dv, "__len__"):
+                a = np.array(list(dv)[:3], dtype=float)
+                return lambda uv: np.broadcast_to(a, (len(uv), 3))
+            return lambda uv, x=float(dv): np.full(len(uv), x)
+        if depth > 16:
+            return None
+        n, out = sock.links[0].from_node, sock.links[0].from_socket.name
+        t = n.type
+        if t == "UVMAP" or (t == "TEX_COORD" and out == "UV"):
+            return lambda uv: np.concatenate([uv, np.zeros((len(uv), 1))], axis=1)
+        if t == "VALUE":
+            return lambda uv, x=float(n.outputs[0].default_value): np.full(len(uv), x)
+        if t == "VECT_MATH":
+            a, b = uv_scalar(n.inputs[0], depth + 1), uv_scalar(n.inputs[1], depth + 1)
+            if a is None or b is None:
+                return None
+            return {"SUBTRACT": lambda uv: a(uv) - b(uv), "ADD": lambda uv: a(uv) + b(uv), "MULTIPLY": lambda uv: a(uv) * b(uv),
+                    "LENGTH": lambda uv: np.linalg.norm(a(uv), axis=1),
+                    "DISTANCE": lambda uv: np.linalg.norm(a(uv) - b(uv), axis=1)}.get(n.operation)
+        if t == "MATH":
+            xs = [uv_scalar(i, depth + 1) for i in n.inputs[:3] if i.enabled]
+            ops = {"ADD": lambda a, b: a + b, "SUBTRACT": lambda a, b: a - b, "MULTIPLY": lambda a, b: a * b,
+                   "DIVIDE": lambda a, b: a / np.where(b == 0, 1e-9, b), "MINIMUM": np.minimum, "MAXIMUM": np.maximum,
+                   "POWER": lambda a, b: np.power(np.maximum(a, 0), b)}
+            if None in xs or len(xs) != 2 or n.operation not in ops:
+                return None
+            op, clamp = ops[n.operation], n.use_clamp
+            return lambda uv: np.clip(op(xs[0](uv), xs[1](uv)), 0, 1) if clamp else op(xs[0](uv), xs[1](uv))
+        if t == "MAP_RANGE" and n.data_type == "FLOAT" and n.interpolation_type in ("LINEAR", "SMOOTHSTEP", "SMOOTHERSTEP"):
+            v = uv_scalar(node_input(n, "Value", "Value"), depth + 1)
+            edges = [skip_reroute(node_input(n, k, k.replace(" ", "_"))) for k in ("From Min", "From Max", "To Min", "To Max")]
+            if v is None or any(e.is_linked for e in edges):
+                return None
+            f0, f1, t0, t1 = (float(e.default_value) for e in edges)
+            kind, clamp = n.interpolation_type, n.clamp
+
+            def mr(uv):
+                x = (v(uv) - f0) / (f1 - f0 if f1 != f0 else 1e-9)
+                if kind != "LINEAR":
+                    x = np.clip(x, 0, 1)
+                    x = x * x * (3 - 2 * x) if kind == "SMOOTHSTEP" else x * x * x * (x * (x * 6 - 15) + 10)
+                elif clamp:
+                    x = np.clip(x, 0, 1)
+                return t0 + x * (t1 - t0)
+            return mr
+        return None
+
+    def water_film(shader, stat: dict) -> str | None:
+        """The BSDF of a Mix Shader tree that is a water film (see above), or None. Its fade goes to ``film_cut``."""
+        fade, glossy, fresnel, body = [], None, None, []   # body: (leaf, its share) of what the Fresnel mix leaves to the film
+
+        def linked(i):
+            s = skip_reroute(i)
+            return s.links[0].from_node if s.is_linked else None
+
+        def walk(node, share, under_fresnel, depth=0) -> bool:
+            nonlocal glossy, fresnel
+            if node is None or depth > 6:
+                return False
+            if node.type == "BSDF_TRANSPARENT" or node.type in ("BSDF_DIFFUSE",):
+                if under_fresnel:
+                    body.append((node, share))
+                return True   # (a Transparent above the Fresnel mix: the fade's other side)
+            if node.type != "MIX_SHADER":
+                return False
+            fs, a, b = skip_reroute(node.inputs[0]), linked(node.inputs[1]), linked(node.inputs[2])
+            src = fs.links[0].from_node if fs.is_linked else None
+            if src is not None and src.type in ("FRESNEL", "LAYER_WEIGHT"):
+                gl = b if b is not None and b.type in ("BSDF_GLOSSY", "BSDF_ANISOTROPIC") else None
+                if gl is None or glossy is not None or scalar_const(gl.inputs["Roughness"], 1.0)[0] > 0.1:
+                    return False
+                glossy, fresnel = gl, src
+                return walk(a, share, True, depth + 1)
+            if src is None:
+                w = float(fs.default_value)
+                return walk(a, share * (1 - w), under_fresnel, depth + 1) and walk(b, share * w, under_fresnel, depth + 1)
+            # a varying factor: the fade, with Transparent on one side
+            if under_fresnel or a is None or b is None or (a.type == "BSDF_TRANSPARENT") == (b.type == "BSDF_TRANSPARENT"):
+                return False
+            fade.append((node.inputs[0], b.type != "BSDF_TRANSPARENT"))
+            return walk(b if a.type == "BSDF_TRANSPARENT" else a, share, False, depth + 1)
+
+        if not walk(shader, 1.0, False) or glossy is None or len(fade) > 1:
+            return None
+        through = sum(w for n_, w in body if n_.type == "BSDF_TRANSPARENT")
+        if through <= 0.0:
+            return None   # nothing shows through it: an ordinary glossy surface, the other path's
+        col = np.full(3, FILM_GROUND * through)
+        for n_, w in body:
+            if n_.type == "BSDF_DIFFUSE":
+                v = value_of(n_.inputs["Color"])
+                col = col + w * (np.asarray(v.c, float)[:3] if v is not None and v.a is None else 0.02)
+        ior = float(fresnel.inputs["IOR"].default_value) if fresnel.type == "FRESNEL" and not fresnel.inputs["IOR"].is_linked else 1.33
+        stat["class"] = "water film (pplastic coat)"
+        stat["film_through"] = round(float(through), 3)
+        if fade:
+            fn = uv_scalar(fade[0][0])
+            if fn is not None:
+                film_cut[stat["name"]] = fn if fade[0][1] else (lambda uv, g=fn: 1.0 - g(uv))
+                stat["film_fade"] = "cut at half"
+            else:
+                stat["film_fade"] = "ignored (not a function of the uv alone)"
+        return ('    <bsdf type="twosided">\n      <bsdf type="pplastic">\n'
+                f'        <float name="int_ior" value="{f(ior, 4)}" />\n'
+                f'        <rgb name="diffuse_reflectance" value="{rgb(col)}" />\n'
+                f'        <float name="alpha" value="{f(ALPHA_MIN)}" />\n      </bsdf>\n    </bsdf>\n')
+
+    def clip_triangles(P, N, UV, fn, level: float = 0.5):
+        """Triangle corners (three rows a triangle) kept where fn(uv) >= level; a triangle the level crosses is cut along it
+        (the crossing on an edge found by bisection in uv: the fade is not linear along it)."""
+        A = np.concatenate([P, N, UV], axis=1).astype(np.float64).reshape(-1, 3, 8)
+        inside = (np.asarray(fn(A[..., 6:8].reshape(-1, 2)), dtype=float).reshape(-1, 3) - level) >= 0
+        cnt = inside.sum(1)
+        out = [A[cnt == 3].reshape(-1, 8)]
+
+        def cross(a, b):   # a inside, b outside: the point between them at the level
+            lo, hi = np.zeros(len(a)), np.ones(len(a))
+            for _ in range(20):
+                mid = (lo + hi) / 2
+                ok = np.asarray(fn(a[:, 6:8] + (b[:, 6:8] - a[:, 6:8]) * mid[:, None]), dtype=float) - level >= 0
+                lo, hi = np.where(ok, mid, lo), np.where(ok, hi, mid)
+            return a + (b - a) * ((lo + hi) / 2)[:, None]
+        for k in range(3):
+            sel = (cnt == 1) & inside[:, k]   # one corner inside: the tip
+            if sel.any():
+                a, b, c_ = A[sel, k], A[sel, (k + 1) % 3], A[sel, (k + 2) % 3]
+                out.append(np.stack([a, cross(a, b), cross(a, c_)], axis=1).reshape(-1, 8))
+            sel = (cnt == 2) & ~inside[:, k]  # one corner outside: the rest, two triangles
+            if sel.any():
+                o_, a, b = A[sel, k], A[sel, (k + 1) % 3], A[sel, (k + 2) % 3]
+                pa, pb = cross(a, o_), cross(b, o_)
+                out.append(np.stack([a, b, pb, a, pb, pa], axis=1).reshape(-1, 8))
+        R = np.concatenate(out)
+        return R[:, :3], R[:, 3:6], R[:, 6:8]
+
     cache: dict[tuple, tuple[str, list | None]] = {}
+
+    DIFFUSE_LIKE = ("BSDF_DIFFUSE", "BSDF_TRANSLUCENT", "BSDF_TOON", "BSDF_VELVET", "SUBSURFACE_SCATTERING")
+
+    def volume_only(m) -> bool:
+        """A node material whose active output has a Volume and no Surface (Cycles draws no surface for it)."""
+        if m is None or not m.use_nodes or m.node_tree is None:
+            return False
+        out_ = next((n for n in m.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
+        return (out_ is not None and not skip_reroute(out_.inputs["Surface"]).is_linked
+                and skip_reroute(out_.inputs["Volume"]).is_linked)
 
     def material(m, cutout: bool = False) -> tuple[str, list | None]:
         """(bsdf xml, emission radiance or None) of a material (cached); ``cutout``: no mask for an alpha texture."""
@@ -1003,57 +1668,226 @@ def run_inside(cfg: dict) -> None:
             return cache[(m.name, cutout)]
         cutting[0] = cutout
         cur_mat[0] = m
+        approx_nodes.clear()
         stat: dict = {"name": m.name}
         out_node = next((n for n in m.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None) if m.use_nodes else None
         shader = skip_reroute(out_node.inputs["Surface"]).links[0].from_node if out_node and skip_reroute(out_node.inputs["Surface"]).is_linked else None
         res = (default_bsdf(), None)
         emission = None
+        film = water_film(shader, stat) if shader is not None and shader.type == "MIX_SHADER" else None
+        if film is not None:
+            shader = None
+        gloss_coat = None
         if shader is not None and shader.type == "MIX_SHADER":  # Transparent + Principled (glass that shadow rays pass): the Principled
             branches = [skip_reroute(i).links[0].from_node for i in shader.inputs[1:] if skip_reroute(i).is_linked]
-            shader = next((b for b in branches if b.type != "BSDF_TRANSPARENT"), shader)
-        group_ctx.clear()
-        for _ in range(8):  # groups and mixes inside groups (PH37's trees: Group -> Mix(Diffuse, Translucent)): the first non-transparent branch
-            if shader is not None and shader.type == "GROUP" and shader.node_tree is not None:
-                group_ctx.append(shader)
-                shader = group_shader(shader)
-                stat["group"] = True
-            elif shader is not None and shader.type == "MIX_SHADER":
-                branches = [skip_reroute(i).links[0].from_node for i in shader.inputs[1:] if skip_reroute(i).is_linked]
-                shader = next((b for b in branches if b.type != "BSDF_TRANSPARENT"), None)
-            else:
-                break
-        if shader is not None and shader.type == "BSDF_PRINCIPLED":
-            core, emission = principled(shader, stat)
-            res = (core, emission)
-        elif shader is not None and shader.type == "EMISSION":
-            st, _ = scalar_const(shader.inputs["Strength"], 1.0)
-            img = value_of(shader.inputs["Color"])
-            if img is not None and img.a is not None and st <= float(cfg["print_max_strength"]):
-                # a picture the author showed by Emission (PH33's banners at strength 1, its wayfinding signs at 3) stands in for a print: in the
-                # room's light it is a diffuse, slightly glossy surface, so it polarizes like one (an emitter's light is unpolarized: DoLP 0).
-                # Image emissions stronger than --print-max-strength (the room numerals, 14) stay emitters, flattened to their mean
-                alb, _ = spec(shader.inputs["Color"], "diffuse_reflectance", "        ", "colour", stat)
+            kinds = {b.type for b in branches}
+            if len(branches) == 2 and kinds & {"BSDF_GLOSSY", "BSDF_ANISOTROPIC"} and kinds & set(DIFFUSE_LIKE):
+                # Diffuse + Glossy (a varnished or polished floor): the diffuse body under a coat as rough as the Glossy
+                gloss_coat = next(b for b in branches if b.type in ("BSDF_GLOSSY", "BSDF_ANISOTROPIC"))
+                shader = next(b for b in branches if b.type in DIFFUSE_LIKE)
+                stat["mix"] = "diffuse + glossy coat"
+            # else: shade() takes it (a blend of two surfaces, or its first non-transparent branch)
+        def thin_sheet(node, stat: dict) -> str | None:
+            """Mix(constant, Transparent, a smooth Glossy), mostly transparent: a window pane made of one face (Infinigen's
+            ``shader_window_glass``, the GEN scenes' ``ir_bg_glass``). A ``mask`` over a mirror, which is that mix: the ray
+            goes straight on (its polarization kept) with the Transparent's share and colour, and reflects with the Glossy's.
+            Not ``thindielectric``: in the polarized variants it depolarizes what is seen through it. (Taken as its
+            non-transparent branch, as other Transparent mixes are, every such window was a perfect mirror that kept the
+            daylight out.)"""
+            fs, a, b = (skip_reroute(i) for i in node.inputs[:3])
+            if fs.is_linked or not (a.is_linked and b.is_linked):
+                return None
+            n1, n2 = a.links[0].from_node, b.links[0].from_node
+            share = float(fs.default_value)
+            if n1.type != "BSDF_TRANSPARENT":
+                n1, n2, share = n2, n1, 1.0 - share
+            rough = scalar_const(n2.inputs["Roughness"], 1.0)[0] if n2.type in ("BSDF_GLOSSY", "BSDF_ANISOTROPIC") else 1.0
+            if n1.type != "BSDF_TRANSPARENT" or not 0.0 < share <= 0.5 or rough > 0.1:
+                return None
+
+            def colour(sock) -> np.ndarray:
+                v_ = value_of(sock)
+                if v_ is None:
+                    return np.ones(3)
+                return np.clip(np.asarray(v_.c if v_.a is None else v_.a.reshape(-1, v_.a.shape[-1]).mean(0), float).ravel()[:3], 0, 1)
+
+            # mask: opacity * mirror + (1 - opacity) * straight on, so 1 - opacity = what the Transparent lets through
+            opacity = np.clip(1.0 - (1.0 - share) * colour(n1.inputs["Color"]), 1e-4, 1.0)
+            mirror = np.clip(share * colour(n2.inputs["Color"]) / opacity, 0.0, 1.0)
+
+            def value(name: str, v_: np.ndarray, ind: str) -> str:   # a plain number where grey: the same in near-infrared
+                if np.ptp(v_) < 1e-4:
+                    return f'{ind}<float name="{name}" value="{float(v_[0]):.5f}" />\n'
+                return f'{ind}<rgb name="{name}" value="{rgb(v_)}" />\n'
+
+            stat["class"] = "mask (transparent + glossy)"
+            report["thin_windows"] = report.get("thin_windows", 0) + 1
+            return ('    <bsdf type="mask">\n' + value("opacity", opacity, "      ") +
+                    '      <bsdf type="twosided">\n        <bsdf type="roughconductor">\n'
+                    '          <string name="material" value="none" />\n'
+                    f'          <float name="alpha" value="{max(float(rough) ** 2, 0.001):.5f}" />\n'
+                    + value("specular_reflectance", mirror, "          ") +
+                    '        </bsdf>\n      </bsdf>\n    </bsdf>\n')
+
+        def shade(shader, gloss_coat, top: bool) -> tuple[str, list | None]:
+            """(bsdf xml, emission) of a shader node, through groups, Add and Mix shaders; ``top``: the material's own
+            surface shader (the output's Displacement bumps it)."""
+            res = (default_bsdf(), None)
+            emission = None
+            for _ in range(8):  # groups and mixes inside groups (PH37's trees: Group -> Mix(Diffuse, Translucent)): the first non-transparent branch
+                if shader is not None and shader.type == "GROUP" and shader.node_tree is not None:
+                    group_ctx.append(shader)
+                    shader = group_shader(shader)
+                    stat["group"] = True
+                elif shader is not None and shader.type == "MIX_SHADER":
+                    sheet = thin_sheet(shader, stat)
+                    if sheet is not None:
+                        return sheet, None
+                    mixed = mix_of(shader, stat)
+                    if mixed is not None:
+                        return mixed
+                    # Mix(surface, Transparent) by Light Path "Is Shadow Ray": shadow rays go through it (Infinigen's window
+                    # panes and the street card outside them): the shape's id says so (shadowpass_, the renderer's shadow_pass)
+                    # (the same for Mix by "Is Camera Ray" whose other side is Transparent: shadow rays take that side)
+                    fs_ = skip_reroute(shader.inputs[0])
+                    if fs_.is_linked and fs_.links[0].from_node.type == "LIGHT_PATH":
+                        side_ = {"Is Shadow Ray": 2, "Is Camera Ray": 1}.get(fs_.links[0].from_socket.name)
+                        s2_ = skip_reroute(shader.inputs[side_]) if side_ else None
+                        if s2_ is not None and s2_.is_linked and s2_.links[0].from_node.type == "BSDF_TRANSPARENT":
+                            stat["shadow_pass"] = True
+                    branches = [skip_reroute(i).links[0].from_node for i in shader.inputs[1:] if skip_reroute(i).is_linked]
+                    shader = next((b for b in branches if b.type != "BSDF_TRANSPARENT"), None)
+                elif shader is not None and shader.type == "ADD_SHADER":   # a BSDF plus a glow: the BSDF (the glow is not an emitter here)
+                    branches = [skip_reroute(i).links[0].from_node for i in shader.inputs if skip_reroute(i).is_linked]
+                    shader = next((b for b in branches if b.type not in ("BSDF_TRANSPARENT", "EMISSION")), branches[0] if branches else None)
+                    stat["add_shader"] = True
+                else:
+                    break
+            if shader is not None and shader.type == "BSDF_PRINCIPLED":
+                core, emission = principled(shader, stat)
+                # (only when Blender bumps it alone: under "Displacement and Bump" its bump is the residual the vertices miss, and
+                # the whole height as a bump on top of the moved vertices turned RURAL_04's walls black at the stones' edges)
+                if top and out_node is not None and getattr(m, "displacement_method", "BUMP") == "BUMP":
+                    # the output's Displacement: Blender shades it as a bump (all three methods); the relief bake moves the
+                    # vertices too for BOTH / DISPLACEMENT
+                    ds_ = skip_reroute(out_node.inputs["Displacement"])
+                    if ds_.is_linked and ds_.links[0].from_node.type == "DISPLACEMENT":
+                        dn_ = ds_.links[0].from_node
+                        if skip_reroute(dn_.inputs["Height"]).is_linked:
+                            core = bump_wrap(core, dn_.inputs["Height"], float(dn_.inputs["Scale"].default_value), stat, "      ")
+                res = (core, emission)
+            elif shader is not None and shader.type == "EMISSION":
+                st, _ = scalar_const(shader.inputs["Strength"], 1.0)
+                img = value_of(shader.inputs["Color"])
+                if img is not None and img.a is not None and st <= float(cfg["print_max_strength"]):
+                    # a picture the author showed by Emission (PH33's banners at strength 1, its wayfinding signs at 3) stands in for a print: in the
+                    # room's light it is a diffuse, slightly glossy surface, so it polarizes like one (an emitter's light is unpolarized: DoLP 0).
+                    # Image emissions stronger than --print-max-strength (the room numerals, 14) stay emitters, flattened to their mean
+                    alb, _ = spec(shader.inputs["Color"], "diffuse_reflectance", "        ", "colour", stat)
+                    res = ('    <bsdf type="twosided">\n      <bsdf type="pplastic">\n        <float name="int_ior" value="1.5000" />\n'
+                           f'{alb}        <float name="alpha" value="0.3000" />\n      </bsdf>\n    </bsdf>\n', None)
+                    stat["class"] = "print (image emission)"
+                    report["emission_prints"] = report.get("emission_prints", 0) + 1
+                else:
+                    if img is not None and img.a is not None:
+                        emission_img[m.name] = (img, st)
+                    emission = emission_xml(shader.inputs["Color"], st, "      ")
+                    stat["class"] = "emission"
+                    res = ('    <bsdf type="diffuse">\n      <rgb name="reflectance" value="0.02 0.02 0.02" />\n    </bsdf>\n', emission)
+            elif shader is not None and shader.type in DIFFUSE_LIKE:
+                col_sock = shader.inputs.get("Color") or shader.inputs.get("Base Color")
+                dif, _ = spec(col_sock, "diffuse_reflectance", "        ", "colour", stat)
+                coat = '        <float name="alpha" value="0.4900" />\n'
+                if gloss_coat is not None:
+                    coat, _ = spec(gloss_coat.inputs["Roughness"], "alpha", "        ", "scalar", stat, squared=True)
                 res = ('    <bsdf type="twosided">\n      <bsdf type="pplastic">\n        <float name="int_ior" value="1.5000" />\n'
-                       f'{alb}        <float name="alpha" value="0.3000" />\n      </bsdf>\n    </bsdf>\n', None)
-                stat["class"] = "print (image emission)"
-                report["emission_prints"] = report.get("emission_prints", 0) + 1
+                       f'{dif}{coat}      </bsdf>\n    </bsdf>\n', None)
+                stat["class"] = f"pplastic ({shader.type.lower()}{' + glossy' if gloss_coat is not None else ''})"
+            elif shader is not None and shader.type in ("BSDF_GLASS", "BSDF_REFRACTION"):
+                # Glass: a dielectric (rough past 0.15), its colour as the transmittance (RURAL_04's windows were the grey default)
+                rv, _ = scalar_const(shader.inputs["Roughness"], 0.0)
+                ior_ = float(shader.inputs["IOR"].default_value) if not shader.inputs["IOR"].is_linked else 1.5
+                ior_ = min(1.0 / max(ior_, 1e-6), 50.0) if ior_ < 1.0 else max(ior_, 1.0005)   # (as the Principled's)
+                tint = value_of(shader.inputs["Color"])
+                tint_xml = ""
+                if tint is not None and tint.a is None and min(tint.c[:3]) < 0.95:
+                    tint_xml = f'      <rgb name="specular_transmittance" value="{rgb(tint.c)}" />\n'
+                if rv >= 0.15:
+                    res = (f'    <bsdf type="roughdielectric">\n      <float name="int_ior" value="{f(ior_, 4)}" />\n'
+                           f'      <float name="alpha" value="{f(rv ** 2)}" />\n{tint_xml}    </bsdf>\n', None)
+                else:
+                    res = (f'    <bsdf type="dielectric">\n      <float name="int_ior" value="{f(ior_, 4)}" />\n{tint_xml}    </bsdf>\n', None)
+                stat["class"] = f"dielectric ({shader.type.lower()})"
+            elif shader is not None and shader.type in ("BSDF_GLOSSY", "BSDF_ANISOTROPIC"):
+                # Glossy alone: a tinted mirror (a conductor whose reflectance is the colour), as rough as the node
+                col = value_of(shader.inputs["Color"])
+                c_ = [float(x) for x in np.asarray(col.c).ravel()[:3]] if col is not None and col.a is None else [0.8, 0.8, 0.8]
+                eta, k = gulbrandsen(c_)
+                al, _ = spec(shader.inputs["Roughness"], "alpha", "        ", "scalar", stat, squared=True)
+                res = ('    <bsdf type="twosided">\n      <bsdf type="roughconductor">\n'
+                       f'        <rgb name="eta" value="{rgb(eta)}" />\n        <rgb name="k" value="{rgb(k)}" />\n{al}'
+                       '      </bsdf>\n    </bsdf>\n', None)
+                stat["class"] = f"roughconductor ({shader.type.lower()})"
+            elif shader is not None and shader.type == "BSDF_SHEEN":
+                dif, _ = spec(shader.inputs["Color"], "diffuse_reflectance", "        ", "colour", stat)
+                res = ('    <bsdf type="twosided">\n      <bsdf type="diffuse">\n'
+                       f'{dif.replace("diffuse_reflectance", "reflectance")}      </bsdf>\n    </bsdf>\n', None)
+                stat["class"] = "diffuse (sheen)"
             else:
-                if img is not None and img.a is not None:
-                    emission_img[m.name] = (img, st)
-                emission = emission_xml(shader.inputs["Color"], st, "      ")
-                stat["class"] = "emission"
-                res = ('    <bsdf type="diffuse">\n      <rgb name="reflectance" value="0.02 0.02 0.02" />\n    </bsdf>\n', emission)
-        elif shader is not None and shader.type in ("BSDF_DIFFUSE", "BSDF_TRANSLUCENT", "BSDF_TOON", "BSDF_VELVET", "SUBSURFACE_SCATTERING"):
-            col_sock = shader.inputs.get("Color") or shader.inputs.get("Base Color")
-            dif, _ = spec(col_sock, "diffuse_reflectance", "        ", "colour", stat)
-            res = ('    <bsdf type="twosided">\n      <bsdf type="pplastic">\n        <float name="int_ior" value="1.5000" />\n'
-                   f'{dif}        <float name="alpha" value="0.4900" />\n      </bsdf>\n    </bsdf>\n', None)
-            stat["class"] = f"pplastic ({shader.type.lower()})"
+                stat["class"] = f"fallback:{shader.type if shader is not None else 'none'}"
+            return res
+
+        def mix_of(node, stat: dict):
+            """A Mix Shader of two surfaces (not Transparent, not Emission, not chosen by a Light Path output) as a
+            blendbsdf weighted by its Fac (Infinigen's bricks: Mix(brick mask, mortar, brick), each a node group); None
+            to keep the old choice (the first non-transparent branch). Fac 0 is the first shader, 1 the second."""
+            socks = [skip_reroute(i) for i in node.inputs[1:3]]
+            if not all(x.is_linked for x in socks):
+                return None
+            b1, b2 = (x.links[0].from_node for x in socks)
+            if {b1.type, b2.type} & {"BSDF_TRANSPARENT", "EMISSION", "HOLDOUT"}:
+                return None
+            fs = skip_reroute(node.inputs[0])
+            if fs.is_linked and fs.links[0].from_node.type == "LIGHT_PATH":
+                return None
+            fv = value_of(node.inputs[0])
+            saved = list(group_ctx)
+            if fv is not None and fv.a is None and float(np.asarray(fv.c).ravel()[0]) <= 1e-3:
+                return shade(b1, None, False)
+            if fv is not None and fv.a is None and float(np.asarray(fv.c).ravel()[0]) >= 1 - 1e-3:
+                return shade(b2, None, False)
+            w_xml, _ = spec(node.inputs[0], "weight", "      ", "scalar", stat)
+            r1 = shade(b1, None, False)
+            c1 = stat.get("class")
+            group_ctx[:] = saved
+            r2 = shade(b2, None, False)
+            c2 = stat.get("class")
+            group_ctx[:] = saved
+            if r1[1] is not None or r2[1] is not None:   # a glow in either: as before, the first
+                return r1
+            stat["class"] = f"blend({c1}, {c2})"
+            report["shader_mixes"] = report.get("shader_mixes", 0) + 1
+            return f'    <bsdf type="blendbsdf">\n{w_xml}{r1[0]}{r2[0]}    </bsdf>\n', None
+
+        group_ctx.clear()
+        if film is not None:
+            res = (film, None)
         else:
-            stat["class"] = f"fallback:{shader.type if shader is not None else 'none'}"
+            res = shade(shader, gloss_coat, True)
+            emission = res[1]
+            # a blend at the top: the output's Displacement bumps the two together (as it bumps a Principled alone)
+            if str(stat.get("class", "")).startswith("blend(") and out_node is not None \
+                    and getattr(m, "displacement_method", "BUMP") == "BUMP":
+                ds_ = skip_reroute(out_node.inputs["Displacement"])
+                if ds_.is_linked and ds_.links[0].from_node.type == "DISPLACEMENT":
+                    dn_ = ds_.links[0].from_node
+                    if skip_reroute(dn_.inputs["Height"]).is_linked:
+                        res = (bump_wrap(res[0], dn_.inputs["Height"], float(dn_.inputs["Scale"].default_value), stat, "    "), None)
         cutting[0] = False
         if emission is not None:
             stat["emission"] = [round(float(x), 4) for x in emission[1]]
+        if approx_nodes:
+            stat["approx_nodes"] = sorted(approx_nodes)
         if not cutout:
             report["materials"][m.name] = {k: v for k, v in stat.items() if k != "name"}
         cache[(m.name, cutout)] = res
@@ -1202,13 +2036,56 @@ def run_inside(cfg: dict) -> None:
     # OPTICALNAV_B2M_PROGRAM_OBJECTS_MAX=0: every material (PH56's 8,364 per-object BSDFs took a recording past 19.5 GB)
     PROGRAM_OBJECTS_MAX = int(os.environ.get("OPTICALNAV_B2M_PROGRAM_OBJECTS_MAX", "16"))
 
-    def place_program(bsdf: str, W, co, mat=None) -> str:
+    def object_info(inst_, ob_) -> dict:
+        """An object's Object Info outputs for the programs: Random (Blender's per-instance random id, or a hash of the name as
+        Cycles takes for a plain object), Location (Blender world), Color (the object's colour)."""
+        rid = int(getattr(inst_, "random_id", 0) or 0) if getattr(inst_, "is_instance", False) else 0
+        if not rid:
+            rid = int(hashlib.sha1(ob_.name.encode()).hexdigest()[:8], 16)
+        W_ = np.asarray(inst_.matrix_world if inst_ is not None else ob_.matrix_world, float)
+        return {"rand": (rid & 0xFFFFFFFF) / 4294967295.0, "loc": W_[:3, 3].tolist(), "col": list(ob_.color)[:3]}
+
+    def object_info_mean(bsdf: str) -> str:
+        """Object Info stand-ins where no single object is known (one BSDF for many objects, a shapegroup): their means."""
+        return bsdf.replace(";objrand", ";const 0.5").replace('value="objrand', 'value="const 0.5') \
+            .replace(";objloc", ";const [0,0,0]").replace('value="objloc', 'value="const [0,0,0]') \
+            .replace(";objcol", ";const [1,1,1]").replace('value="objcol', 'value="const [1,1,1]')
+
+    def instancer_shown(inst_) -> bool:
+        """An instance renders only when its instancer does (PH75's six hidden tree instancers still gave 12,030 parts,
+        which took the instance budget from the atrium's palms)."""
+        par = inst_.parent
+        if par is None:
+            return True
+        po = par.original
+        return not po.hide_render and po.name in view_layer.objects
+
+    # per-object programs are BSDFs of their own (about 12 MB of recording each: CS02 1,586 -> 20 GB): past this many, the rest share one per material (PH56's 8,364 per-object
+    # BSDFs took a recording past 19.5 GB; OPTICALNAV_B2M_PROGRAM_OBJECTS_MAX=0 did the same for every material by hand)
+    PER_OBJECT_PROGRAMS_MAX = int(os.environ.get("OPTICALNAV_B2M_PER_OBJECT_PROGRAMS_MAX", "64"))
+    per_object_programs = [0]
+
+    def place_program(bsdf: str, W, co, mat=None, info: dict | None = None) -> str:
         """A material's cyclestex programs for one object: Blender's Object coordinates (``orco``) and Generated (``attr
         gen``) as the hit position through the object's inverse transform (``opos``), so the renderer reads no per-mesh
         attribute (a dispatch over every shape at each lookup: PH33's first frame took 300 s, a 16-spp frame 2 s)."""
         if "cyclestex" not in bsdf:
             return bsdf
-        if mat is None or len(mat_users.get(mat.name, [])) > PROGRAM_OBJECTS_MAX:
+        progs = re.findall(r'<string name="program" value="([^"]*)"', bsdf)
+        per_object = any(i in ("orco", "attr gen", "objrand", "objloc", "objcol") for p_ in progs for i in p_.split(";"))
+        if not per_object:
+            # nothing of the object's own (world-position, uv or triplanar lookups): one BSDF for every user, not one each
+            # (RURAL_04's 122 per-object copies of its triplanar stone took a recording past 22 GB)
+            return bsdf
+        shared = mat is None or len(mat_users.get(mat.name, [])) > PROGRAM_OBJECTS_MAX or per_object_programs[0] >= PER_OBJECT_PROGRAMS_MAX
+        if not shared:
+            per_object_programs[0] += 1
+            report["per_object_programs"] = per_object_programs[0]
+        elif mat is not None and len(mat_users.get(mat.name, [])) <= PROGRAM_OBJECTS_MAX:
+            report["per_object_programs_capped"] = report.get("per_object_programs_capped", 0) + 1
+        if shared or info is None:
+            bsdf = object_info_mean(bsdf)
+        if shared:
             # one program (one BSDF) for every user: per-object programs made CS02's 1,875 aluminium and ABS parts 1,586
             # BSDFs, whose traced kernel took 20 GB of host memory. Its patterns are a grain (50 to 240 per metre), the same
             # look in world coordinates; Generated over a unit box there
@@ -1223,8 +2100,13 @@ def run_inside(cfg: dict) -> None:
         opos = lambda M, t: "opos " + " ".join(f"{float(v):.7g}" for v in list(M.ravel()) + list(t))
         o_ins, g_ins = opos(Mo, to), opos(D @ Mo, D @ (to - lo_))
 
+        obj = {}
+        if info is not None:
+            obj = {"objrand": "const " + f"{info['rand']:.7g}", "objloc": "const [" + ",".join(f"{v:.7g}" for v in info["loc"]) + "]",
+                   "objcol": "const [" + ",".join(f"{v:.7g}" for v in info["col"]) + "]"}
+
         def prog(m):
-            ins = [o_ins if i == "orco" else g_ins if i == "attr gen" else i for i in m.group(2).split(";")]
+            ins = [o_ins if i == "orco" else g_ins if i == "attr gen" else obj.get(i, i) for i in m.group(2).split(";")]
             return m.group(1) + ";".join(ins) + m.group(3)
         return re.sub(r'(<string name="program" value=")([^"]*)(")', prog, bsdf)
 
@@ -1277,10 +2159,28 @@ def run_inside(cfg: dict) -> None:
         return (o_.data.name, tuple(s.material.name if s.material else None for s in o_.material_slots))
     use_counts: dict = collections.Counter()
     for inst_ in dg.object_instances:
-        if inst_.object.type == "MESH" and (inst_.is_instance or (not inst_.object.original.hide_render and inst_.object.original.name in view_layer.objects)):
+        if inst_.object.type == "MESH" and ((inst_.is_instance and instancer_shown(inst_)) or (not inst_.object.original.hide_render and inst_.object.original.name in view_layer.objects)):
             use_counts[mesh_key(inst_.object, inst_.object.original)] += 1
     n_total, n_done = max(sum(use_counts.values()), 1), [0]
     mesh_cache: dict = {}   # mesh data name -> its arrays (local space), for meshes drawn more than once without modifiers
+
+    def sharp_by_angle(m_, deg):
+        """Mark a mesh's edges sharp where its two faces meet at more than ``deg`` (Blender 4.2's Mesh has no call for it)."""
+        nl_, np_ = len(m_.loops), len(m_.polygons)
+        le_ = np.empty(nl_, np.int32); m_.loops.foreach_get("edge_index", le_)
+        lt_ = np.empty(np_, np.int32); m_.polygons.foreach_get("loop_total", lt_)
+        pn_ = np.empty(np_ * 3, np.float32); m_.polygons.foreach_get("normal", pn_); pn_ = pn_.reshape(-1, 3)
+        lp_ = np.repeat(np.arange(np_), lt_)
+        o_ = np.argsort(le_, kind="stable"); e_, p_ = le_[o_], lp_[o_]
+        first_ = np.r_[True, e_[1:] != e_[:-1]]
+        cnt_ = np.diff(np.r_[np.flatnonzero(first_), len(e_)])
+        two_ = np.flatnonzero(first_)[cnt_ == 2]
+        sharp_ = np.zeros(len(m_.edges), bool)
+        cos_ = np.einsum("ij,ij->i", pn_[p_[two_]], pn_[p_[two_ + 1]])
+        sharp_[e_[two_]] = cos_ < math.cos(math.radians(deg))
+        at_ = m_.attributes.get("sharp_edge") or m_.attributes.new("sharp_edge", "BOOLEAN", "EDGE")
+        at_.data.foreach_set("value", sharp_)
+        m_.update()
 
     def mesh_arrays(m_):
         """(loop triangles, their materials, vertices, loop vertices, corner normals, uv, polygons) of a mesh, local space."""
@@ -1309,12 +2209,46 @@ def run_inside(cfg: dict) -> None:
     # 294 of its 305 M triangles, 40 GB of mesh files, more than the server's memory) is simplified (Blender's Decimate, once per
     # mesh, before the copies are written) so the scene fits; a mesh is never cut under ``min_tris``, single objects are kept.
     budget, min_tris = float(cfg.get("tri_budget") or 0), int(cfg.get("min_tris") or 1500)
+    decimated_data: set = set()   # mesh data cut here (their arrays in mesh_cache, read from there even for a single use)
+    cluster_plan: dict = {}   # mesh key -> the share of triangles its evaluated copies keep (cluster_mesh)
+
+    def cluster_mesh(co_, lv_, tl_, tmat_, ratio):
+        """Vertex clustering to about ``ratio`` of the triangles: vertices snapped to a grid (the cell found by bisection), each
+        cell one vertex (their mean), triangles left with fewer than three cells dropped; corners keep their normals and uvs."""
+        tv_ = lv_[tl_].reshape(-1, 3)
+        want = max(int(len(tv_) * ratio), 4)
+        lo_, hi_ = co_.min(0), co_.max(0)
+        ext = float(np.max(hi_ - lo_)) or 1.0
+        a_, b_ = ext * 1e-5, ext
+        best = None
+        for _ in range(14):
+            cell = (a_ * b_) ** 0.5
+            _, cid = np.unique(np.floor((co_ - lo_) / cell).astype(np.int64), axis=0, return_inverse=True)
+            cid = cid.ravel()
+            ct = cid[tv_]
+            keep = (ct[:, 0] != ct[:, 1]) & (ct[:, 1] != ct[:, 2]) & (ct[:, 0] != ct[:, 2])
+            n_ = int(keep.sum())
+            if n_ > want:
+                a_ = cell
+            else:
+                b_ = cell
+                best = (cid, keep)
+            if abs(n_ - want) < 0.1 * want:
+                best = (cid, keep)
+                break
+        if best is None:
+            return co_, lv_, tl_, tmat_
+        cid, keep = best
+        nc = int(cid.max()) + 1
+        co2 = np.zeros((nc, 3)); np.add.at(co2, cid, co_)
+        co2 /= np.maximum(np.bincount(cid, minlength=nc), 1)[:, None]
+        return co2, cid[lv_], tl_.reshape(-1, 3)[keep].ravel(), tmat_[keep]
     if budget > 0:
         tris_of: dict = {}
         rep: dict = {}   # mesh data name -> an evaluated object showing it (one without modifiers or shape keys)
         for inst_ in dg.object_instances:
             ob_ = inst_.object
-            if ob_.type != "MESH" or not (inst_.is_instance or (not ob_.original.hide_render and ob_.original.name in view_layer.objects)):
+            if ob_.type != "MESH" or not ((inst_.is_instance and instancer_shown(inst_)) or (not ob_.original.hide_render and ob_.original.name in view_layer.objects)):
                 continue
             o_ = ob_.original
             k_ = mesh_key(ob_, o_)
@@ -1325,11 +2259,23 @@ def run_inside(cfg: dict) -> None:
                 if not o_.modifiers and getattr(o_.data, "shape_keys", None) is None:
                     rep[k_] = (o_.data.name, o_.name, inst_.is_instance)
         total_tris = sum(tris_of[k_] * n_ for k_, n_ in use_counts.items() if k_ in tris_of)
-        repeated = {k_: tris_of[k_] for k_, n_ in use_counts.items() if n_ >= 2 and k_ in rep and tris_of.get(k_, 0) > min_tris}
+        # (a mesh drawn once is a candidate too)
+        repeated = {k_: tris_of[k_] for k_, n_ in use_counts.items() if k_ in rep and tris_of.get(k_, 0) > min_tris}
         fixed = total_tris - sum(t_ * use_counts[k_] for k_, t_ in repeated.items())
         if total_tris > budget and repeated:
-            f_ = max(0.0, budget - fixed) / max(sum(t_ * use_counts[k_] for k_, t_ in repeated.items()), 1)
-            plan = {k_: max(min_tris / t_, f_) for k_, t_ in repeated.items() if f_ < 1.0}
+            # only the meshes that hold the triangles are cut: the fewest of the largest (triangles x copies) whose cut is at
+            # most 20 % deeper than cutting every repeated mesh alike (PH56: the trees, 294 of 305 M; an air-conditioner of
+            # 6k triangles x 12 had been cut to 7 % with the rest, its sharp edges smoothed into dark blotches)
+            order = sorted(repeated, key=lambda k_: -repeated[k_] * use_counts[k_])
+            all_ = sum(repeated[k_] * use_counts[k_] for k_ in order)
+            f_all = max(0.0, budget - fixed) / max(all_, 1)
+            big, s_ = [], 0
+            for k_ in order:
+                big.append(k_); s_ += repeated[k_] * use_counts[k_]
+                if max(0.0, budget - fixed - (all_ - s_)) / s_ >= 0.8 * f_all:
+                    break
+            f_ = max(0.0, budget - fixed - (all_ - s_)) / max(s_, 1)
+            plan = {k_: max(min_tris / repeated[k_], f_) for k_ in big if f_ < 1.0}
             for k_, ratio in plan.items():
                 data_name, obj_name, _ = rep[k_]
                 src = bpy.data.objects.get(obj_name)
@@ -1342,7 +2288,11 @@ def run_inside(cfg: dict) -> None:
                 dg.update()
                 ev_t = tmp.evaluated_get(dg)
                 m_t = ev_t.to_mesh()
+                decimated_data.add(data_name)
                 try:
+                    sh_ = src.data.attributes.get("sharp_edge")
+                    if sh_ is not None and any(v_.value for v_ in sh_.data):   # Decimate smooths over the author's sharp edges
+                        sharp_by_angle(m_t, 30.0)
                     mesh_cache[data_name] = mesh_arrays(m_t)
                 finally:
                     ev_t.to_mesh_clear()
@@ -1355,6 +2305,19 @@ def run_inside(cfg: dict) -> None:
                                               for k_, r_ in plan.items()}}
             print(f"[blend_to_pack] {total_tris / 1e6:.1f} M triangles over the budget of {budget / 1e6:.0f} M: "
                   f"{len(plan)} repeated meshes simplified (x{f_:.3f})", flush=True)
+        # meshes Decimate cannot reach (made by modifiers, geometry nodes: PH04_V2's Infinigen branches, 4,025 copies of 57k
+        # triangles, 228 M): each copy's evaluated mesh is clustered on a grid when it is written (cluster_mesh), if the scene
+        # is still over the budget
+        est = total_tris - sum(tris_of[k_] * use_counts[k_] * (1.0 - r_) for k_, r_ in (report.get("decimated") and plan or {}).items())
+        extra = {k_: tris_of[k_] for k_ in use_counts if k_ not in rep and tris_of.get(k_, 0) > min_tris}
+        g_ = sum(t_ * use_counts[k_] for k_, t_ in extra.items())
+        if est > budget and g_ > 0:
+            fc_ = max(0.0, budget - (est - g_)) / g_
+            if fc_ < 1.0:
+                cluster_plan.update({k_: max(min_tris / t_, fc_) for k_, t_ in extra.items()})
+                report["clustered"] = {"meshes": len(cluster_plan), "copies": sum(use_counts[k_] for k_ in cluster_plan),
+                                       "triangles": g_, "ratio": round(fc_, 4)}
+                print(f"[blend_to_pack] {g_ / 1e6:.1f} M triangles in modifier meshes: {len(cluster_plan)} clustered (x{fc_:.3f})", flush=True)
     groups: dict = {}  # (mesh key, material slot) -> shapegroup id
     group_xml: dict = {}  # shapegroup id -> its xml, written only if one of its instances is kept
     pending_inst: list = []  # (distance to the nearest author camera, group id, matrix, object name)
@@ -1363,10 +2326,238 @@ def run_inside(cfg: dict) -> None:
     A4[:3, :3], A4[:3, 3] = L, T
     # every drawn instance, not just scene.objects: trees, vines and grass are leaf / branch objects instanced on the vertices or faces of a
     # parent (PH37: 1,976 instances; scene.objects alone left them out), each with its own matrix
+    # The scene's program budget. Every cyclestex program is traced into the render kernel (once per BSDF), so their sum is
+    # what a recording holds: PH51 (37,513 shapes) at 34,000 weighted instructions recorded past 22 GB, PH20 (6,109 shapes)
+    # at 31,000 did not. All materials are converted once up front; past the budget the most expensive ones (cost x their
+    # objects, up to the per-object cap) go back to their means until the rest fits.
+    PROGRAM_BUDGET = float(os.environ.get("OPTICALNAV_B2M_PROGRAM_BUDGET", "25000"))
+    OP_COST = {"noise": 8, "voronoi": 30, "brick": 4, "wave": 10, "magic": 4, "imgat": 2, "img": 2, "whitenoise": 2}
+
+    def program_cost(xml: str) -> float:
+        c_ = 0.0
+        progs_ = re.findall(r'<texture name="([^"]*)" type="cyclestex">(?:\s*<float [^>]*/>)*\s*<string name="program" value="([^"]*)"', xml)
+        for tname_, p_ in progs_:
+            reps_ = 3 if tname_ == "height" else 1   # a bump's height runs three times (cyclestex eval_1_grad)
+            c_ += (reps_ - 1) * program_cost_one(p_)
+        for p_ in re.findall(r'<string name="program" value="([^"]*)"', xml):
+            for i_ in p_.split(";"):
+                parts_ = i_.split()
+                w_ = OP_COST.get(parts_[0], 1) if parts_ else 0
+                if parts_ and parts_[0] == "noise" and len(parts_) > 3:
+                    try:
+                        w_ *= 1 + int(float(parts_[3]))   # its octaves
+                    except ValueError:
+                        pass
+                c_ += w_
+        return c_
+    def program_cost_one(p_: str) -> float:
+        return program_cost(f'<string name="program" value="{p_}"')
+
+    surface_cache: dict = {}
+
+    def surface_of(o_, mname: str) -> float:
+        """The area (m2) of the object's faces with that material. The object's box overstated what is thin and long: a
+        room's baseboard counted as a wall and kept its pattern while the bathroom's tiled walls lost theirs."""
+        if o_.name not in surface_cache:
+            me_, by_ = o_.data, collections.defaultdict(float)
+            n_ = len(me_.polygons)
+            if n_:
+                a_ = np.empty(n_, np.float32)
+                me_.polygons.foreach_get("area", a_)
+                mi_ = np.empty(n_, np.int32)
+                me_.polygons.foreach_get("material_index", mi_)
+                s_ = [abs(float(x)) for x in o_.matrix_world.to_scale()]
+                scale_ = (s_[0] * s_[1] + s_[1] * s_[2] + s_[0] * s_[2]) / 3
+                tot_ = np.bincount(np.clip(mi_, 0, None), weights=a_)
+                slots_ = o_.material_slots
+                for k_, v_ in enumerate(tot_):
+                    m_ = slots_[min(k_, len(slots_) - 1)].material if len(slots_) else None
+                    if m_ is not None:
+                        by_[m_.name] += float(v_) * scale_
+            else:   # no faces of its own (its modifiers make them): the box, for each of its materials
+                d_ = o_.dimensions
+                box_ = 2 * (d_[0] * d_[1] + d_[1] * d_[2] + d_[0] * d_[2])
+                for sl_ in o_.material_slots:
+                    if sl_.material is not None:
+                        by_[sl_.material.name] = box_ / len(o_.material_slots)
+            surface_cache[o_.name] = by_
+        return surface_cache[o_.name].get(mname, 0.0)
+
+    if cfg.get("procedural", True) and PROGRAM_BUDGET > 0:
+        costs, areas = {}, {}
+        for mname, users in mat_users.items():
+            m_ = bpy.data.materials.get(mname)
+            if m_ is None:
+                continue
+            xml_, _ = material(m_)
+            c_ = program_cost(xml_)
+            if c_:
+                per_obj = any(t_ in xml_ for t_ in ("orco", "attr gen", "objrand", "objloc", "objcol"))
+                copies = min(len(users), PROGRAM_OBJECTS_MAX if PROGRAM_OBJECTS_MAX > 0 else 1) if per_obj else 1
+                costs[mname] = c_ * copies
+                # the surface it covers: a wall's pattern is worth more than a knob's
+                areas[mname] = max(sum(surface_of(o_, mname) for o_ in users), 0.01)
+        total = sum(costs.values())
+        report["program_cost"] = round(total)
+        report["program_costs"] = {m: [round(costs[m]), round(areas[m], 2), len(mat_users[m])] for m in costs}
+        if total > PROGRAM_BUDGET:
+            # most expensive per square metre first (RURAL_04's triplanar stone walls went first by cost alone)
+            for mname, c_ in sorted(costs.items(), key=lambda kv: -kv[1] / areas.get(kv[0], 0.01)):
+                if total <= PROGRAM_BUDGET:
+                    break
+                no_program.add(mname)
+                total -= c_
+                for key_ in [k for k in cache if k[0] == mname]:
+                    del cache[key_]
+                report["materials"].pop(mname, None)
+            report["program_cost_kept"] = round(total)
+            report["programs_demoted"] = sorted(no_program)[:200]
+            print(f"[blend_to_pack] program budget {PROGRAM_BUDGET:.0f}: {len(no_program)} materials back to their means "
+                  f"({report['program_cost']} -> {report['program_cost_kept']})", flush=True)
+
+    # ------------------------------------------------ relief: a material's Displacement (and a procedural Bump on a dense
+    # mesh) moved into the mesh itself. Blender displaces RURAL_04's 86k-polygon stone walls by their shader ("Displacement
+    # and Bump"); Mitsuba has no displacement, and a procedural height cannot be a normal map. The height is baked by Cycles
+    # into a colour attribute at every vertex (exact for any node graph), and the export moves each vertex along its normal.
+    disp_heights: dict = {}   # mesh data name -> (per-vertex displacement in object units, kind)
+    DENSE_PER_M2 = float(os.environ.get("OPTICALNAV_B2M_BUMP_DENSE_PER_M2", "800"))
+
+    def height_spec(m_):
+        """(height socket, midlevel, scale, kind) of a material's relief, or None."""
+        if m_ is None or not m_.use_nodes:
+            return None
+        out_ = next((n for n in m_.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
+        if out_ is None:
+            return None
+        ds_ = skip_reroute(out_.inputs["Displacement"])
+        if ds_.is_linked and getattr(m_, "displacement_method", "BUMP") in ("BOTH", "DISPLACEMENT"):
+            dn = ds_.links[0].from_node
+            if dn.type == "DISPLACEMENT" and skip_reroute(dn.inputs["Height"]).is_linked:
+                mid_ = float(dn.inputs["Midlevel"].default_value)
+                sc_ = float(dn.inputs["Scale"].default_value)
+                return skip_reroute(dn.inputs["Height"]).links[0].from_socket, mid_, sc_, "displacement"
+        sh_ = skip_reroute(out_.inputs["Surface"])
+        bs_ = sh_.links[0].from_node if sh_.is_linked else None
+        if bs_ is not None and bs_.type == "BSDF_PRINCIPLED":
+            ns_ = skip_reroute(bs_.inputs["Normal"])
+            if ns_.is_linked and ns_.links[0].from_node.type == "BUMP":
+                bn = ns_.links[0].from_node
+                hs_ = skip_reroute(bn.inputs["Height"])
+                if hs_.is_linked and has_procedural(hs_) and os.environ.get("OPTICALNAV_B2M_BUMP_AS_GEOMETRY"):
+                    st_, _ = scalar_const(bn.inputs["Strength"], 1.0)
+                    di_, _ = scalar_const(bn.inputs["Distance"], 1.0)
+                    return hs_.links[0].from_socket, None, st_ * di_ * (-1.0 if bn.invert else 1.0), "bump"
+        return None
+
+    def bake_heights():
+        targets = []
+        for o_ in scene.objects:
+            if o_.type != "MESH" or o_.hide_render or o_.name not in view_layer.objects or o_.modifiers:
+                continue
+            specs_ = {s_.material.name: height_spec(s_.material) for s_ in o_.material_slots if s_.material}
+            specs_ = {k: v for k, v in specs_.items() if v is not None}
+            if not specs_ or o_.data.name in disp_heights or any(t_[0].data.name == o_.data.name for t_ in targets):
+                continue
+            if all(v[3] == "bump" for v in specs_.values()):
+                d_ = o_.dimensions
+                area_ = max(2 * (d_[0] * d_[1] + d_[1] * d_[2] + d_[0] * d_[2]), 1e-6)
+                if len(o_.data.polygons) / area_ < DENSE_PER_M2:
+                    continue   # too coarse to carry a bump's relief: it stays a flat surface
+            targets.append((o_, specs_))
+        if not targets:
+            return
+        progress(0.06, f"요철 굽기 {len(targets)}")
+        mats = {}
+        for _, sp_ in targets:
+            mats.update(sp_)
+        saved = []
+        for mn, (sock_, _, _, _) in mats.items():
+            m_ = bpy.data.materials[mn]
+            nt_ = m_.node_tree
+            out_ = next(n for n in nt_.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output)
+            old_ = out_.inputs["Surface"].links[0].from_socket if out_.inputs["Surface"].is_linked else None
+            em_ = nt_.nodes.new("ShaderNodeEmission")
+            nt_.links.new(sock_, em_.inputs["Color"])
+            nt_.links.new(em_.outputs["Emission"], out_.inputs["Surface"])
+            saved.append((m_, out_, old_, em_, getattr(m_, "displacement_method", None)))
+            if hasattr(m_, "displacement_method"):
+                m_.displacement_method = "BUMP"
+        eng_ = scene.render.engine
+        scene.render.engine = "CYCLES"
+        scene.cycles.device, scene.cycles.samples = "CPU", 1
+        try:
+            for o_, sp_ in targets:
+                me_ = o_.data
+                at_ = me_.color_attributes.new("b2m_height", "FLOAT_COLOR", "POINT")
+                me_.color_attributes.active_color = at_
+                for x_ in list(bpy.context.selected_objects):
+                    x_.select_set(False)
+                o_.select_set(True)
+                view_layer.objects.active = o_
+                try:
+                    bpy.ops.object.bake(type="EMIT", target="VERTEX_COLORS")
+                    arr_ = np.empty(len(at_.data) * 4, np.float32)
+                    at_.data.foreach_get("color", arr_)
+                    h_ = arr_.reshape(-1, 4)[:, 0].astype(np.float64)
+                    mid_, sc_, kind_ = next(iter(sp_.values()))[1:]
+                    d_ = (h_ - (mid_ if mid_ is not None else float(np.median(h_)))) * sc_
+                    slots_ = {k_ for k_, s_ in enumerate(o_.material_slots) if s_.material and s_.material.name in sp_}
+                    bumped_ = all("bumpmap" in material(bpy.data.materials[mn_])[0] for mn_ in sp_)
+                    disp_heights[me_.name] = (d_, kind_, slots_, bumped_)
+                    report.setdefault("relief_baked", []).append(f"{o_.name}: {kind_}, {len(h_)} vertices, {float(np.ptp(d_)):.4f} m")
+                except Exception as exc:  # noqa: BLE001 - this mesh stays flat
+                    warn(f"relief bake failed: {type(exc).__name__}: {exc}"[:200])
+                finally:
+                    me_.color_attributes.remove(me_.color_attributes["b2m_height"])
+        finally:
+            for m_, out_, old_, em_, dm_ in saved:
+                nt_ = m_.node_tree
+                nt_.nodes.remove(em_)
+                if old_ is not None:
+                    nt_.links.new(old_, out_.inputs["Surface"])
+                if dm_ is not None:
+                    m_.displacement_method = dm_
+            scene.render.engine = eng_
+    if cfg.get("relief", True):
+        bake_heights()
+        report["relief_meshes"] = len(disp_heights)
+        if disp_heights:
+            dg = bpy.context.evaluated_depsgraph_get()
+            dg.update()
+
+    def apply_relief(mesh_name, me_, co_, lv_, tl_, nrm_, tmat_=None):
+        """co, corner normals of a mesh with its baked relief (unchanged when it has none). Only the vertices of faces
+        whose material has the relief move (a wall's plaster slot beside its stone stays put)."""
+        got_ = disp_heights.get(mesh_name)
+        if got_ is None or len(got_[0]) != len(co_):
+            return co_, nrm_
+        d_ = got_[0].copy()
+        if tmat_ is not None and got_[2]:
+            keep_ = np.zeros(len(co_), bool)
+            tri_v = lv_[tl_].reshape(-1, 3)
+            sel_ = np.isin(tmat_, list(got_[2]))
+            keep_[tri_v[sel_].ravel()] = True
+            d_[~keep_] = 0.0
+        vn_ = np.empty(len(me_.vertices) * 3, np.float32)
+        me_.vertices.foreach_get("normal", vn_)
+        co2 = co_ + vn_.reshape(-1, 3).astype(np.float64) * d_[:, None]
+        if got_[3]:
+            return co2, nrm_   # its materials shade the height as a bump: the surface's own normals under it, not twice
+        tri_ = lv_[tl_].reshape(-1, 3)   # the displaced surface's own smooth normals: the relief shades as Blender's
+        fn_ = np.cross(co2[tri_[:, 1]] - co2[tri_[:, 0]], co2[tri_[:, 2]] - co2[tri_[:, 0]])
+        vn2 = np.zeros_like(co2)
+        for k_ in range(3):
+            np.add.at(vn2, tri_[:, k_], fn_)
+        vn2 /= np.maximum(np.linalg.norm(vn2, axis=1, keepdims=True), 1e-12)
+        return co2, vn2[lv_]
+
     for inst in dg.object_instances:
         ev = inst.object
         o = ev.original
         if ev.type != "MESH":
+            continue
+        if inst.is_instance and not instancer_shown(inst):
+            report["hidden_instancer_parts"] = report.get("hidden_instancer_parts", 0) + 1
             continue
         if not inst.is_instance and (o.hide_render or o.name not in view_layer.objects):
             continue
@@ -1386,7 +2577,7 @@ def run_inside(cfg: dict) -> None:
             pending_inst.append((dist, groups[key], A4 @ W, o.name))
             continue
         # a mesh drawn more than once without modifiers: read from Blender once (to_mesh evaluated it for every copy)
-        mkey = o.data.name if plain and use_counts[key] >= 2 else None
+        mkey = o.data.name if plain and (use_counts[key] >= 2 or o.data.name in decimated_data) else None
         got = mesh_cache.get(mkey) if mkey else None
         me = None
         try:
@@ -1414,6 +2605,9 @@ def run_inside(cfg: dict) -> None:
                 else:
                     uv = np.zeros((len(me.loops), 2), np.float32)
                 npoly = len(me.polygons)
+                co, nrm = apply_relief(o.data.name, me, co, lv, tl, nrm, tmat)
+                if key in cluster_plan:
+                    co, lv, tl, tmat = cluster_mesh(co, lv, tl, tmat, cluster_plan[key])
                 if mkey:
                     mesh_cache[mkey] = (tl, tmat, co, lv, nrm, uv, npoly)
             else:
@@ -1426,7 +2620,10 @@ def run_inside(cfg: dict) -> None:
             report["objects"] += 1
             parts = sorted(set(tmat.tolist()))
             # one shapegroup holds every material part of the mesh, one ``instance`` per use: all parts must qualify
-            grp = (use_counts[key] >= 3 and npoly >= int(cfg["instance_min_polys"]) and not o.modifiers and not flip)
+            # (and only when its copies hold many polygons: a dozen air-conditioners of 2,888 are cheaper written out, and as
+            # instances --max-instances dropped them behind PH56's 8,000 tree copies)
+            grp = (use_counts[key] >= 3 and npoly >= int(cfg["instance_min_polys"])
+                   and npoly * use_counts[key] >= int(cfg.get("instance_min_total") or 0) and not o.modifiers and not flip)
             for k in parts if grp else ():
                 mat_ = slots[min(k, len(slots) - 1)]
                 if mat_ is None:
@@ -1441,6 +2638,11 @@ def run_inside(cfg: dict) -> None:
                     break
             obj_parts: list = []
             for k in parts:
+                if volume_only(slots[min(k, len(slots) - 1)]):
+                    # a volume with no surface (PH04_V2's 10 km haze sphere, Volume Scatter of density 0.0002): Cycles' surface there
+                    # is nothing; written as the fallback plastic it shut the sky out (the scene rendered as night)
+                    report["volume_only_parts"] = report.get("volume_only_parts", 0) + 1
+                    continue
                 sel = np.nonzero(tmat == k)[0]
                 idx = tl.reshape(-1, 3)[sel]
                 if flip:
@@ -1452,7 +2654,9 @@ def run_inside(cfg: dict) -> None:
                 mat = slots[min(k, len(slots) - 1)]
                 bsdf, emission = material(mat)
                 if not grp:   # (a group's copies read their coordinates from the mesh: vertex_orco, vertex_gen)
-                    bsdf = place_program(bsdf, W, co, mat)
+                    bsdf = place_program(bsdf, W, co, mat, object_info(inst, o))
+                else:
+                    bsdf = object_info_mean(bsdf)
                 mstat = report["materials"].get(mat.name, {}) if mat else {}
                 coord = mstat.get("coord", "UV")
                 if coord in ("OBJECT", "GENERATED", "WORLD") and mstat.get("proj"):
@@ -1481,6 +2685,11 @@ def run_inside(cfg: dict) -> None:
                         uvs = X[..., :2].reshape(-1, 2)
                 else:
                     uvs = uv[flat].astype(np.float64)
+                if not grp and mat is not None and mat.name in film_cut and coord == "UV":
+                    kept = clip_triangles(P, N, uvs, film_cut[mat.name])   # a water film ends where its fade is half
+                    if len(kept[0]):
+                        report["film_triangles_cut"] = report.get("film_triangles_cut", 0) + (len(P) - len(kept[0])) // 3
+                        P, N, uvs = kept
                 if grp:
                     gprops, gcols = [], []
                     if mstat.get("program_attrs"):   # the attributes the program reads, per corner
@@ -1512,7 +2721,7 @@ def run_inside(cfg: dict) -> None:
                     if cut is not None:
                         u, tris, n_quads = cut
                         bsdf, emission = material(mat, cutout=True)
-                        bsdf = place_program(bsdf, W, co, mat)
+                        bsdf = place_program(bsdf, W, co, mat, object_info(inst, o))
                         report["cutouts"] = report.get("cutouts", 0) + 1
                         report["cutout_quads"] = report.get("cutout_quads", 0) + n_quads
                 digits = None
@@ -1529,6 +2738,20 @@ def run_inside(cfg: dict) -> None:
                         report["glowing_cutouts"] = report.get("glowing_cutouts", 0) + 1
                 path = write_ply(u[:, :3], u[:, 3:6], u[:, 6:8], tris, u[:, 8:], xprops)
                 sid = unique_id(o.name if len(parts) == 1 else f"{o.name}__part_{k}_")
+                if not getattr(o.original, "visible_camera", True) and not emission:
+                    # Ray Visibility > Camera off (a bounce card, an outside backdrop the author kept out of view): the
+                    # renderer's camera-transparent prefix (path_nocaustics ``hidden``), lit and lighting as before; one that
+                    # keeps Shadow on still casts shadows (``hidden_shadow``: the leaf card throwing a tree's shadow inside)
+                    gobo = getattr(o.original, "visible_shadow", True)
+                    sid = unique_id(f"light_hidden_gobo_{o.name}" if gobo else f"light_hidden_{o.name}")
+                    report["camera_invisible"] = report.get("camera_invisible", 0) + 1
+                    if gobo:
+                        report["shadow_casting_hidden"] = report.get("shadow_casting_hidden", 0) + 1
+                elif mat is not None and report["materials"].get(mat.name, {}).get("shadow_pass"):
+                    # shadow rays go through it (its material: Mix by "Is Shadow Ray" with Transparent): path_nocaustics
+                    # ``shadow_pass``; seen by every other ray
+                    sid = unique_id(f"shadowpass_{o.name}" if len(parts) == 1 else f"shadowpass_{o.name}__part_{k}_")
+                    report["shadow_pass_shapes"] = report.get("shadow_pass_shapes", 0) + 1
                 lo, hi = u[:, :3].min(0), u[:, :3].max(0)
                 note_xml = note(sid, o.name, mat.name if mat else "default", [float((lo[0] + hi[0]) / 2), float((lo[2] + hi[2]) / 2)],
                                 [float(hi[0] - lo[0]), float(hi[1] - lo[1]), float(hi[2] - lo[2])], float(lo[1]),
@@ -1683,8 +2906,48 @@ def run_inside(cfg: dict) -> None:
             report["suns"] = report.get("suns", 0) + 1
     # the image textures cyclestex programs read, declared once at the top (a texture nested in a texture would break the
     # server's regex wrappers: nir_scene_text)
-    xml = ('<scene version="3.0.0">\n' + "\n".join(keep) + "\n" + "".join(ctex_defs) + "".join(shapes_xml) + "".join(lights_xml)
-           + "\n</scene>\n")
+    # One BSDF per distinct program material, shared by reference: every inline copy was a BSDF of its own, and each is
+    # traced into the render kernel (PH51: 64 distinct programs in 8,150 shapes recorded past 22 GB). Only BSDFs holding a
+    # cyclestex program are shared (the rest stay inline, as the server's and merger's rewrites expect).
+    bsdf_defs: list[str] = []
+    bsdf_ids: dict[str, str] = {}
+    tag_ = re.compile(r"<bsdf\b[^>]*?(/?)>|</bsdf>")
+
+    def outer_bsdf(txt: str):
+        """(start, end) of a shape's first, outermost BSDF element (nesting counted: twosided wraps pplastic at one indent)."""
+        depth, start = 0, None
+        for m_ in tag_.finditer(txt):
+            if m_.group(0).startswith("</"):
+                depth -= 1
+                if depth == 0:
+                    end = txt.find("\n", m_.end())
+                    return start, (len(txt) if end < 0 else end + 1)
+            elif m_.group(1) == "/":
+                if depth == 0:
+                    return None   # a self-closing BSDF (nothing to share)
+            else:
+                if depth == 0:
+                    start = txt.rfind("\n", 0, m_.start()) + 1
+                depth += 1
+        return None
+
+    def share(shape_txt: str) -> str:
+        span = outer_bsdf(shape_txt)
+        if span is None:
+            return shape_txt
+        body_ = shape_txt[span[0]:span[1]]
+        if "cyclestex" not in body_:
+            return shape_txt
+        bid = bsdf_ids.get(body_)
+        if bid is None:
+            bid = bsdf_ids[body_] = f"ctex_bsdf_{len(bsdf_ids)}"
+            bsdf_defs.append("  " + re.sub(r"^ *<bsdf\b", f'<bsdf id="{bid}"', body_, count=1).rstrip() + "\n")
+        ind_ = body_[:len(body_) - len(body_.lstrip(" "))]
+        return shape_txt[:span[0]] + f'{ind_}<ref id="{bid}" />\n' + shape_txt[span[1]:]
+    shapes_xml[:] = [share(x) for x in shapes_xml]
+    report["shared_program_bsdfs"] = len(bsdf_ids)
+    xml = ('<scene version="3.0.0">\n' + "\n".join(keep) + "\n" + "".join(ctex_defs) + "".join(bsdf_defs) + "".join(shapes_xml)
+           + "".join(lights_xml) + "\n</scene>\n")
     (out / "base.xml").write_text(xml)
     # the viewer's bird's-eye map: the scene from above (orthographic, Cycles on the CPU), everything above a standing person's head hidden
     # (ceilings, roofs, tree crowns), around the author cameras; scene.json "map" gets the file and its bounds in the R2R frame the map draws
@@ -1763,7 +3026,57 @@ def run_inside(cfg: dict) -> None:
         r.image_settings.file_format, r.image_settings.color_depth, r.image_settings.exr_codec = "OPEN_EXR", "32", "NONE"
         scene.view_settings.view_transform = "Standard"
         r.filepath, r.use_file_extension = str(out / "sky" / "world.exr"), False
-        bpy.ops.render.render(write_still=True)
+        # A sky texture's sun disc (Nishita's: half a degree, most of a clear sky's light) as a directional emitter of its
+        # own, out of the map: in the map it was a few texels among the whole sky, picked by few light samples next to a
+        # room's lamps, and its leaf-dappled patches (GEN cafes: the Cycles renders' sunlight is the disc's, not the sun
+        # lamp's) came out as noise the denoiser flattened. The world is rendered with the disc and without it; the
+        # difference, integrated over the texels' solid angles, is the disc's irradiance, its weighted mean direction the
+        # sun's. The map keeps the sky without the disc.
+        discs = [n_ for n_ in (scene.world.node_tree.nodes if scene.world.use_nodes else [])
+                 if n_.type == "TEX_SKY" and getattr(n_, "sun_disc", False)]
+        if discs:
+            scene.cycles.samples = 128   # the disc is smaller than a texel: its texels' integrals, not one sample of them
+            bpy.ops.render.render(write_still=True)
+            with_disc = np.array(bpy.data.images.load(str(out / "sky" / "world.exr")).pixels[:], np.float64)
+            for n_ in discs:
+                n_.sun_disc = False
+            bpy.ops.render.render(write_still=True)
+            for n_ in discs:
+                n_.sun_disc = True
+            img_ = bpy.data.images.load(str(out / "sky" / "world.exr"), check_existing=False)
+            no_disc = np.array(img_.pixels[:], np.float64)
+            w_, h_ = 1024, 512
+            diff = np.clip((with_disc - no_disc).reshape(h_, w_, 4)[::-1, :, :3], 0.0, None)   # Blender's pixels: bottom row first
+            lat = np.pi / 2 - (np.arange(h_) + 0.5) / h_ * np.pi
+            uu = (np.arange(w_) + 0.5) / w_
+            dom = (2 * np.pi / w_) * (np.pi / h_) * np.cos(lat)[:, None]           # each texel's solid angle
+            e_rgb = (diff * dom[..., None]).sum((0, 1))
+            wsum = diff.mean(-1) * dom
+            if float(e_rgb.max()) > 1e-4 and float(wsum.sum()) > 0:
+                # u = atan2(y, -x) / 2 pi + 0.5 (the camera above): the texel's world direction, Blender's z up
+                phi = (uu - 0.5) * 2 * np.pi
+                dirs = np.stack([-np.cos(lat)[:, None] * np.cos(phi)[None], np.cos(lat)[:, None] * np.sin(phi)[None],
+                                 np.repeat(np.sin(lat)[:, None], w_, 1)], -1)
+                to_sun = (dirs * wsum[..., None]).sum((0, 1))
+                to_sun /= np.linalg.norm(to_sun)
+                travel = L @ (-to_sun)
+                sun_xml = (f'  <emitter type="directional">\n    <vector name="direction" x="{f(travel[0])}" y="{f(travel[1])}" '
+                           f'z="{f(travel[2])}" />\n    <rgb name="irradiance" value="{rgb(e_rgb)}" />\n  </emitter>\n')
+                base_ = (out / "base.xml").read_text()
+                head_ = base_.index("\n") + 1
+                (out / "base.xml").write_text(base_[:head_] + sun_xml + base_[head_:])
+                report["sky_sun"] = {"irradiance": [round(float(x), 4) for x in e_rgb],
+                                     "elevation_deg": round(float(np.degrees(np.arcsin(to_sun[2]))), 2),
+                                     "to_sun_blender": [round(float(x), 4) for x in to_sun]}
+                report["suns"] = report.get("suns", 0) + 1
+            else:   # no disc above the horizon: the sky as rendered with it
+                for n_ in discs:
+                    n_.sun_disc = True
+                bpy.ops.render.render(write_still=True)
+        else:   # an HDRI, a gradient, a sky without a disc: one render (round 3's 6ff170886242 skipped it: every REF sky lost)
+            bpy.ops.render.render(write_still=True)
+        if not (out / "sky" / "world.exr").is_file():
+            raise RuntimeError("sky render wrote no sky/world.exr")
         report["sky"] = "sky/world.exr"
     progress(0.86, "씬 파일 쓰는 중")
     report["seconds"] = round(time.perf_counter() - t_start, 1)
@@ -1782,8 +3095,23 @@ def postprocess_assets(assets: Path, cap: int) -> None:
     from PIL import Image
     Image.MAX_IMAGE_PIXELS = None
     for npy in assets.glob("*.npy"):
-        arr = np.load(npy)
-        im = Image.fromarray(arr)
+        arr = np.ascontiguousarray(np.load(npy))
+        if arr.ndim == 3 and arr.shape[2] == 1:
+            arr = arr[..., 0]
+        if arr.ndim == 3 and arr.dtype == np.uint16:   # PIL has no 16-bit colour: 8 bits a channel
+            arr = (arr >> 8).astype(np.uint8)
+        if arr.ndim == 3 and arr.shape[2] == 2:        # grey + alpha
+            arr = np.ascontiguousarray(arr)
+        if 0 in arr.shape:
+            arr = np.zeros((1, 1) + arr.shape[2:], arr.dtype)
+        try:
+            im = Image.fromarray(arr)
+        except (ValueError, TypeError) as exc:   # (CS03: "tile cannot extend outside image") an 8-bit copy rather than no scene
+            print(f"[blend_to_pack] {npy.name}: {arr.shape} {arr.dtype} {arr.strides}: {exc}; saved as 8 bits", flush=True)
+            a8 = arr.astype(np.float64)
+            top = float(a8.max()) if a8.size else 1.0
+            a8 = a8 / max(top, 1e-9) * 255.0 if (top > 255 or arr.dtype.kind == "f") else a8
+            im = Image.fromarray(np.ascontiguousarray(np.clip(a8, 0, 255).astype(np.uint8)))
         if arr.dtype == np.uint16 and max(im.size) > 1024:  # scalar maps (_s): smooth
             s = 1024 / max(im.size)
             small = Image.fromarray(arr.astype(np.float32), "F").resize((max(1, round(im.width * s)), max(1, round(im.height * s))), Image.BILINEAR)
@@ -1794,11 +3122,15 @@ def postprocess_assets(assets: Path, cap: int) -> None:
             im.save(npy.with_suffix(".png"))
         npy.unlink()
     for p in list(assets.glob("tex_*.png")) + list(assets.glob("tex_*.jp*g")):
-        with Image.open(p) as im:
-            if max(im.size) <= cap:
-                continue
-            s = cap / max(im.size)
-            small = im.resize((max(1, round(im.width * s)), max(1, round(im.height * s))), Image.LANCZOS)
+        try:
+            with Image.open(p) as im:
+                if max(im.size) <= cap:
+                    continue
+                s = cap / max(im.size)
+                small = im.resize((max(1, round(im.width * s)), max(1, round(im.height * s))), Image.LANCZOS)
+        except (OSError, ValueError) as exc:   # a file PIL cannot read (RURAL_04: an image Blender wrote that PIL does not know): as it is
+            print(f"[blend_to_pack] {p.name}: not shrunk ({type(exc).__name__}: {exc})", flush=True)
+            continue
         small.save(p)
 
 
@@ -1820,12 +3152,18 @@ def main() -> int:
     ap.add_argument("--instance-min-polys", type=int, default=2000,
                     help="a mesh drawn 3+ times becomes a shapegroup with instances only from this many polygons (smaller ones are "
                          "expanded: fewer shapes for Dr.Jit to trace)")
+    ap.add_argument("--instance-min-total", type=int, default=300000,
+                    help="... and when its copies together hold this many polygons (fewer: written out as meshes, never dropped by "
+                         "--max-instances)")
     ap.add_argument("--max-instances", type=int, default=300,
                     help="instances of shapegroups kept, the nearest to the .blend's cameras first (default 300: the server's RAM grows "
                          "with them during Dr.Jit's recording; 999 tree instances were an out-of-memory kill)")
     ap.add_argument("--no-map", action="store_true", help="skip the bird's-eye map render (10 to 30 s on the CPU)")
     ap.add_argument("--no-merge", action="store_true",
                     help="leave every object a shape of its own (tools/merge_meshes.py merges static meshes of one material)")
+    ap.add_argument("--no-scene-pack", action="store_true",
+                    help="leave the meshes and images as files only (tools/scene_pack.py writes them into scene.pack, read ahead "
+                         "by the server with OPTICALNAV_SCENEPACK=1; the files stay either way)")
     ap.add_argument("--no-physics", action="store_true",
                     help="do not decide which objects are movable (tools/physics_tag.py writes physics.json; the merge keeps them apart)")
     ap.add_argument("--link-blend", action="store_true",
@@ -1857,8 +3195,8 @@ def main() -> int:
     out = pack / "scenes" / scene_id
     out.mkdir(parents=True, exist_ok=True)
     cfg = {"blend": str(blend), "out": str(out), "origin_offset": list(offset) if offset else None, "max_texture": args.max_texture,
-           "print_max_strength": args.print_max_strength, "instance_min_polys": args.instance_min_polys, "max_instances": args.max_instances, "map": not args.no_map,
-           "instancer": os.environ.get("OPTICALNAV_B2M_INSTANCER", "0") == "1",
+           "print_max_strength": args.print_max_strength, "instance_min_polys": args.instance_min_polys, "instance_min_total": args.instance_min_total, "max_instances": args.max_instances, "map": not args.no_map,
+           "instancer": os.environ.get("OPTICALNAV_B2M_INSTANCER", "1") == "1",
            "tri_budget": float(os.environ.get("OPTICALNAV_B2M_TRI_BUDGET", "30e6")), "min_tris": int(os.environ.get("OPTICALNAV_B2M_MIN_TRIS", "1500")),
            "template_xml": str(template / "base.xml"), "origin": args.origin, "moves": args.moves}
     env = dict(os.environ, OPTICALNAV_B2M_INSIDE="1", OPTICALNAV_B2M_CFG=json.dumps(cfg),
@@ -1965,6 +3303,20 @@ def main() -> int:
         print((merged.stdout or "").strip()[-400:] or f"merge_meshes: exit {merged.returncode}", flush=True)
         if merged.returncode:
             print(f"[blend_to_pack] mesh merging failed, the scene stays unmerged:\n{merged.stderr[-1500:]}", flush=True)
+    # The scene's meshes and images in one file (tools/scene_pack.py; the files stay, so a server without the loader reads
+    # them as before). Last, after the merge has written the meshes the scene names. A pack of an earlier conversion is
+    # removed first: its entries are found by file name, and a name the new conversion wrote again would load the old data.
+    for name in ("scene.pack", "scene.pack.json"):
+        (out / name).unlink(missing_ok=True)
+    if not args.no_scene_pack:
+        print("[progress] 0.99 장면 묶음", flush=True)
+        packed = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "scene_pack.py"), "--pack", str(pack),
+                                 "--scene", scene_id], capture_output=True, text=True)
+        print((packed.stdout or "").strip()[-400:] or f"scene_pack: exit {packed.returncode}", flush=True)
+        if packed.returncode:
+            print(f"[blend_to_pack] scene pack failed, the scene loads from its files:\n{packed.stderr[-1500:]}", flush=True)
+            for name in ("scene.pack", "scene.pack.json"):
+                (out / name).unlink(missing_ok=True)
     print(f"{scene_id}: done in {time.time() - t0:.0f} s -> {out}")
     return 0
 

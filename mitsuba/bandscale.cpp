@@ -24,6 +24,13 @@ Per-band scale (:monosp:`bandscale`)
  * - band
    - |float| or |texture|
    - Above 0.5: every lookup is near-infrared (as :monosp:`rgb2nir`'s ``band``). (Default: 0)
+ * - sample_uniform
+   - |bool|
+   - Report the texture as not spatially varying, so an area emitter samples its shape by area and
+     looks the image up only where a sample lands, instead of sampling the image's own distribution
+     and mapping it to the surface (Mesh::eval_parameterization, a UV-space scene built lazily and
+     dropped whenever the mesh's vertices change: rebuilt inside a frozen replay it crashed). Unbiased,
+     noisier on a very uneven image. (Default: false)
 
 A lookup is near-infrared when ``band`` is set or the ray's time is 0.5 or more (a ``batch`` sensor
 with ``slot_time``: its second slot), so one render holds both bands side by side, each light at its
@@ -42,6 +49,7 @@ public:
         m_rgb = props.get_texture<Texture>("rgb", 1.f);
         m_nir = props.get_texture<Texture>("nir", 0.f);
         m_band = props.get_texture<Texture>("band", 0.f);
+        m_sample_uniform = props.get<bool>("sample_uniform", false);
     }
 
     void traverse(TraversalCallback *cb) override {
@@ -79,7 +87,7 @@ public:
 
     Float mean() const override { return m_nested->mean(); }
     ScalarVector2i resolution() const override { return m_nested->resolution(); }
-    bool is_spatially_varying() const override { return m_nested->is_spatially_varying(); }
+    bool is_spatially_varying() const override { return !m_sample_uniform && m_nested->is_spatially_varying(); }
 
     std::string to_string() const override {
         std::ostringstream oss;
@@ -97,6 +105,7 @@ protected:
     ref<Texture> m_rgb;
     ref<Texture> m_nir;
     ref<Texture> m_band;
+    bool m_sample_uniform;
 
     MI_TRAVERSE_CB(Texture, m_nested, m_rgb, m_nir, m_band)
 };

@@ -215,6 +215,22 @@ index 968476a..8aefeb9 100644
  add_plugin(pplastic             pplastic.cpp)
  add_plugin(principled           principled.cpp)
  add_plugin(principledthin       principledthin.cpp)
+diff --git a/src/bsdfs/bumpmap.cpp b/src/bsdfs/bumpmap.cpp
+index ef623a3..b8ca107 100644
+--- a/src/bsdfs/bumpmap.cpp
++++ b/src/bsdfs/bumpmap.cpp
+@@ -261,6 +261,11 @@ public:
+         return m_nested_bsdf->eval_diffuse_reflectance(si, active);
+     }
+ 
++    /// A cutout under the shading normal (mask inside): its null transmission is the nested BSDF's (shadow rays, opticalnav)
++    Spectrum eval_null_transmission(const SurfaceInteraction3f &si, Mask active) const override {
++        return m_nested_bsdf->eval_null_transmission(si, active);
++    }
++
+     std::string to_string() const override {
+         std::ostringstream oss;
+         oss << "BumpMap[" << std::endl
 diff --git a/src/bsdfs/hair.cpp b/src/bsdfs/hair.cpp
 index 90bd5b5..91b13f4 100755
 --- a/src/bsdfs/hair.cpp
@@ -677,6 +693,22 @@ index 0000000..7b89646
 +
 +MI_EXPORT_PLUGIN(MeasuredPolarizedRGB)
 +NAMESPACE_END(mitsuba)
+diff --git a/src/bsdfs/normalmap.cpp b/src/bsdfs/normalmap.cpp
+index 25eeb26..37c9744 100644
+--- a/src/bsdfs/normalmap.cpp
++++ b/src/bsdfs/normalmap.cpp
+@@ -248,6 +248,11 @@ public:
+         return m_nested_bsdf->eval_diffuse_reflectance(si, active);
+     }
+ 
++    /// A cutout under the shading normal (mask inside): its null transmission is the nested BSDF's (shadow rays, opticalnav)
++    Spectrum eval_null_transmission(const SurfaceInteraction3f &si, Mask active) const override {
++        return m_nested_bsdf->eval_null_transmission(si, active);
++    }
++
+     std::string to_string() const override {
+         std::ostringstream oss;
+         oss << "NormalMap[" << std::endl
 diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
 index 23ebc9b..5642d25 100644
 --- a/src/core/CMakeLists.txt
@@ -1075,10 +1107,10 @@ index bc145f5..2f73110 100644
                  /// Note: this assumes that sensor used sample_rgb_spectrum() to generate 'ray.wavelengths'
 diff --git a/src/integrators/path_nocaustics.cpp b/src/integrators/path_nocaustics.cpp
 new file mode 100755
-index 0000000..be037bc
+index 0000000..99f5365
 --- /dev/null
 +++ b/src/integrators/path_nocaustics.cpp
-@@ -0,0 +1,823 @@
+@@ -0,0 +1,1197 @@
 +#include <mitsuba/core/ray.h>
 +#include <mitsuba/core/properties.h>
 +#include <mitsuba/core/string.h>
@@ -1087,6 +1119,10 @@ index 0000000..be037bc
 +#include <mitsuba/render/integrator.h>
 +#include <mitsuba/render/mueller.h>
 +#include <mitsuba/render/records.h>
++#include <mitsuba/render/fresnel.h>
++#include <mitsuba/core/warp.h>
++#include <drjit/if_stmt.h>
++#include <drjit/while_loop.h>
 +
 +NAMESPACE_BEGIN(mitsuba)
 +
@@ -1174,9 +1210,63 @@ index 0000000..be037bc
 +        m_caustics = props.get<bool>("caustics", false);
 +        m_sky_nir = props.get<ScalarFloat>("sky_nir", 1.f);
 +        m_unpolarized = props.get<bool>("unpolarized", false);
++        // runtime_settings: max_depth, rr_depth, caustics, sky_nir and unpolarized are inputs (opaque, traversed as
++        // rt_*), not constants of the traced code: one frozen recording serves every camera's settings
++        m_runtime = props.get<bool>("runtime_settings", false);
++        // runtime_polarization: also polarization on or off as an input (both paths traced: a frozen recording of PH56
++        // took 19.5 GB of host memory instead of ~12, past the machine). Off: 'unpolarized' stays a constant
++        m_runtime_polarization = m_runtime && props.get<bool>("runtime_polarization", false);
++        // ris: light samples on the grid drawn as that many candidates, one kept by resampled importance (below); 0 off.
++        // With runtime_settings the count is an input (rt_ris), the candidate loop traced once either way
++        m_ris = props.get<uint32_t>("ris", 0);
++        /* glass_nee: light samples go on through thin glass (a smooth dielectric: delta transmission and nothing else) as
++           a straight line, times each interface's Fresnel transmission (a Mueller matrix in polarized variants, IOR
++           glass_eta), instead of being blocked; and a BSDF-sampled path that reaches a light through such glass alone
++           after its last rough bounce is no longer counted (the light sample has it). Window panes: a street lit by
++           the rooms behind them came only through refraction paths a BSDF sample rarely finds (PH56's lit windows).
++           Thin-pane approximation: the pane's sideways shift and total internal reflection are ignored. With
++           runtime_settings, rt_glass (0: off, as before) switches it per frame. */
++        m_glass_nee = props.get<bool>("glass_nee", false);
++        /* secondary_lod: the vertices after a path's first are handed to their BSDFs marked (time + 1e4, on a copy of the
++           interaction): cyclestex runs its program with fewer noise octaves there (three quarters of PH56's GPU time,
++           for about a sixth of its light). rt_lod switches it per frame. */
++        m_secondary_lod = props.get<bool>("secondary_lod", false);
++        /* far_albedo: a path's vertices after its first, on surfaces whose first vertex (what the pixel shows) is far
++           from the camera, skip their BSDF (and its procedural textures): a diffuse bounce with the hit shape's albedo
++           from albedo_tab (shape registry id -> 4 floats, the server's estimate of the BSDF's reflectance). Exact up to
++           rt_far_near metres from the camera, approximate past rt_far_far, in between chosen at random with the
++           exact share falling linearly (no seam). On PH56 the vertices after the first were three quarters of the GPU
++           time for about a sixth of the light. Biased: far surfaces' indirect light loses gloss and pattern. */
++        m_far_albedo = props.get<bool>("far_albedo", false);
++        m_glass_eta = props.get<ScalarFloat>("glass_eta", 1.5f);
++        if constexpr (dr::is_jit_v<Float>) {
++            m_rt_max_depth = dr::opaque<UInt32>(m_max_depth);
++            m_rt_rr_depth = dr::opaque<UInt32>(m_rr_depth);
++            m_rt_caustics = dr::opaque<UInt32>(m_caustics ? 1u : 0u);
++            m_rt_unpolarized = dr::opaque<UInt32>(m_unpolarized ? 1u : 0u);
++            m_rt_sky_nir = dr::opaque<Float>(m_sky_nir);
++            m_rt_ris = dr::opaque<UInt32>(std::max(m_ris, 1u));
++            m_rt_glass = dr::opaque<UInt32>(m_glass_nee ? 1u : 0u);
++            m_rt_lod = dr::opaque<UInt32>(m_secondary_lod ? 1u : 0u);
++            m_rt_far_on = dr::opaque<UInt32>(m_far_albedo ? 1u : 0u);
++            m_rt_far_near = dr::opaque<Float>(1.f);
++            m_rt_far_far = dr::opaque<Float>(10.f);
++        }
 +        m_assist = std::string(props.get<std::string_view>("assist", ""));
 +        m_hidden = std::string(props.get<std::string_view>("hidden", ""));
 +        m_hidden_spec = std::string(props.get<std::string_view>("hidden_specular", ""));
++        /* Shadow rays as Cycles traces them (Blender's materials: Mix Shader by Light Path "Is Shadow Ray" with a
++           Transparent BSDF, alpha cutouts, ray visibility):
++           - shadow_pass: shapes (id prefix) that shadow rays go through, seen by every other ray (Infinigen's window
++             panes and the street card outside them: a sun that came in nowhere);
++           - hidden_shadow: hidden shapes (id prefix) that still cast shadows (camera visibility off, shadow on: the
++             leaf card that throws a tree's shadow through the window);
++           - shadow_loop: every light sample's shadow ray stepped through those, hidden shapes and alpha cutouts (a
++             mask's null transmission: leaves, grilles), up to eight surfaces; glass too with glass_nee.
++           hidden_tab bits: 1 hidden, 2 hidden_specular, 4 shadow_pass, 8 hidden_shadow. */
++        m_shadow_pass = std::string(props.get<std::string_view>("shadow_pass", ""));
++        m_hidden_shadow = std::string(props.get<std::string_view>("hidden_shadow", ""));
++        m_shadow_loop = props.get<bool>("shadow_loop", false);
 +        std::string mode(props.get<std::string_view>("assist_mode", "all"));
 +        if (mode == "all")
 +            m_assist_mode = AssistMode::All;
@@ -1218,11 +1308,12 @@ index 0000000..be037bc
 +        }
 +    }
 +
-+    std::pair<DirectionSample3f, Spectrum> grid_sample_emitter(const Scene *scene, const SurfaceInteraction3f &si,
-+                                                               const Point2f &sample_, bool test_visibility,
-+                                                               Mask active) const {
-+        if constexpr (!dr::is_jit_v<Float>) {   // scalar variants: the scene's own sampling (m_grid_on stays false)
-+            return scene->sample_emitter_direction(si, sample_, test_visibility, active);
++    /// One light sample from the grid cell's pmf, no visibility test: (direction sample with the pdf of picking that
++    /// light times its own, the emitted radiance over that pdf)
++    std::pair<DirectionSample3f, Spectrum> grid_candidate(const Scene *scene, const SurfaceInteraction3f &si,
++                                                          const Point2f &sample_, Mask active) const {
++        if constexpr (!dr::is_jit_v<Float>) {   // scalar variants: the scene's own sampling (no grid)
++            return scene->sample_emitter_direction(si, sample_, false, active);
 +        } else {
 +        Point2f sample(sample_);
 +        UInt32 cell = grid_cell(si.p);
@@ -1241,6 +1332,17 @@ index 0000000..be037bc
 +        auto [ds, spec] = emitter->sample_direction(si, sample, active);
 +        ds.pdf *= pmf;
 +        spec *= dr::select(pmf > 0.f, dr::rcp(pmf), 0.f);
++        return { ds, spec };
++        }
++    }
++
++    std::pair<DirectionSample3f, Spectrum> grid_sample_emitter(const Scene *scene, const SurfaceInteraction3f &si,
++                                                               const Point2f &sample_, bool test_visibility,
++                                                               Mask active) const {
++        if constexpr (!dr::is_jit_v<Float>) {   // scalar variants: the scene's own sampling (m_grid_on stays false)
++            return scene->sample_emitter_direction(si, sample_, test_visibility, active);
++        } else {
++        auto [ds, spec] = grid_candidate(scene, si, sample_, active);
 +        active &= (ds.pdf != 0.f);
 +        if (test_visibility && dr::any_or<true>(active)) {
 +            Mask occluded = scene->ray_test(si.spawn_ray_to(ds.p), active);
@@ -1251,6 +1353,56 @@ index 0000000..be037bc
 +        }
 +    }
 +
++    /* Resampled importance sampling of the grid's light samples (one frame of ReSTIR's direct light, no state across
++       pixels or frames): M candidates drawn as grid_sample_emitter draws one, each weighed by the light it would bring
++       before shadowing (target: mean emitted radiance times |cos| at the shading point; no BSDF, as Cycles' light tree
++       does not need one), one kept in proportion and the only one shadow-tested. The kept sample's weight is its radiance
++       over its target times the candidates' mean weight: unbiased (the target is positive wherever the light gives
++       anything). ds.pdf stays the picked light's own pdf, so MIS against BSDF samples keeps weights that sum to one.
++       On PH56 (572 lights) nine tenths of a 16 spp frame's noise is direct light: the light picked. */
++    std::pair<DirectionSample3f, Spectrum> grid_sample_emitter_ris(const Scene *scene, const SurfaceInteraction3f &si,
++                                                                   Sampler *sampler, bool test_visibility,
++                                                                   Mask active) const {
++        if constexpr (!dr::is_jit_v<Float>) {
++            return scene->sample_emitter_direction(si, sampler->next_2d(active), test_visibility, active);
++        } else {
++            UInt32 count = m_runtime ? UInt32(m_rt_ris) : UInt32(std::max(m_ris, 1u));
++            UInt32 i = dr::zeros<UInt32>(dr::width(si.p));
++            Float wsum = dr::zeros<Float>(dr::width(si.p)), target = dr::zeros<Float>(dr::width(si.p));
++            DirectionSample3f ds = dr::zeros<DirectionSample3f>(dr::width(si.p));
++            Spectrum spec = dr::zeros<Spectrum>(dr::width(si.p));
++            ref<Sampler> s(sampler);
++            std::tie(i, wsum, target, ds, spec, s) = dr::while_loop(
++                std::make_tuple(i, wsum, target, ds, spec, s),
++                [&](const UInt32 &i, const Float &, const Float &, const DirectionSample3f &, const Spectrum &,
++                    const ref<Sampler> &) { return active && (i < count); },
++                [&](UInt32 &i, Float &wsum, Float &target, DirectionSample3f &ds, Spectrum &spec, ref<Sampler> &s) {
++                    auto [ds_c, spec_c] = grid_candidate(scene, si, s->next_2d(), true);
++                    Float cos_c = dr::abs(dr::dot(si.n, ds_c.d));
++                    Float level = dr::mean(unpolarized_spectrum(spec_c));   // radiance over pdf, averaged over lanes
++                    Float w = dr::select(ds_c.pdf > 0.f, dr::maximum(level, 0.f) * cos_c, 0.f);   // target over pdf
++                    wsum += w;
++                    Mask take = (w > 0.f) && (s->next_1d() * wsum < w);
++                    dr::masked(ds, take) = ds_c;
++                    dr::masked(spec, take) = spec_c;
++                    dr::masked(target, take) = w * ds_c.pdf;
++                    i += 1u;
++                },
++                "path_nocaustics_ris");
++            Mask kept = active && (wsum > 0.f) && (target > 0.f);
++            // the kept sample's radiance over its target, times the mean candidate weight
++            spec = dr::select(kept, spec * (ds.pdf * wsum / (Float(count) * target)), dr::zeros<Spectrum>());
++            dr::masked(ds.pdf, !kept) = 0.f;
++            Mask shoot = kept;
++            if (test_visibility && dr::any_or<true>(shoot)) {
++                Mask occluded = scene->ray_test(si.spawn_ray_to(ds.p), shoot);
++                dr::masked(spec, occluded) = 0.f;
++                dr::masked(ds.pdf, occluded) = 0.f;
++            }
++            return { ds, spec };
++        }
++    }
++
 +    void traverse(TraversalCallback *cb) override {
 +        cb->put("grid_meta", m_grid_meta, ParamFlags::NonDifferentiable);
 +        cb->put("grid_pdf", m_grid_pdf, ParamFlags::NonDifferentiable);
@@ -1258,6 +1410,20 @@ index 0000000..be037bc
 +        cb->put("grid_alias", m_grid_alias, ParamFlags::NonDifferentiable);
 +        cb->put("grid_lut", m_grid_lut, ParamFlags::NonDifferentiable);
 +        cb->put("hidden_tab", m_hidden_tab, ParamFlags::NonDifferentiable);
++        cb->put("albedo_tab", m_albedo_tab, ParamFlags::NonDifferentiable);
++        if (m_runtime) {
++            cb->put("rt_max_depth", m_rt_max_depth, ParamFlags::NonDifferentiable);
++            cb->put("rt_rr_depth", m_rt_rr_depth, ParamFlags::NonDifferentiable);
++            cb->put("rt_caustics", m_rt_caustics, ParamFlags::NonDifferentiable);
++            cb->put("rt_unpolarized", m_rt_unpolarized, ParamFlags::NonDifferentiable);
++            cb->put("rt_sky_nir", m_rt_sky_nir, ParamFlags::NonDifferentiable);
++            cb->put("rt_ris", m_rt_ris, ParamFlags::NonDifferentiable);
++            cb->put("rt_glass", m_rt_glass, ParamFlags::NonDifferentiable);
++            cb->put("rt_lod", m_rt_lod, ParamFlags::NonDifferentiable);
++            cb->put("rt_far_on", m_rt_far_on, ParamFlags::NonDifferentiable);
++            cb->put("rt_far_near", m_rt_far_near, ParamFlags::NonDifferentiable);
++            cb->put("rt_far_far", m_rt_far_far, ParamFlags::NonDifferentiable);
++        }
 +    }
 +
 +    void parameters_changed(const std::vector<std::string> & /*keys*/) override {
@@ -1282,6 +1448,15 @@ index 0000000..be037bc
 +                                     const Medium *medium,
 +                                     Float *aovs,
 +                                     Bool active) const override {
++        if constexpr (is_polarized_v<Spectrum> && dr::is_jit_v<Float>) {
++            if (m_runtime_polarization) {   // both paths in the traced code, the one run chosen by an input
++                using Ret = dr::tuple<Spectrum, Bool>;
++                Ret rv = dr::if_stmt(dr::make_tuple(ray_, active, ref<Sampler>(sampler)), Bool(m_rt_unpolarized != 0u),
++                                     PathFn<true>{ this, scene, medium }, PathFn<false>{ this, scene, medium },
++                                     "path_nocaustics_polarization");
++                return { dr::get<0>(rv), dr::get<1>(rv) };
++            }
++        }
 +        if constexpr (is_polarized_v<Spectrum>) {
 +            if (m_unpolarized) {
 +                auto [value, valid] = sample_impl<UnpolarizedSpectrum>(scene, sampler, ray_, medium, aovs, active);
@@ -1289,6 +1464,71 @@ index 0000000..be037bc
 +            }
 +        }
 +        return sample_impl<Spectrum>(scene, sampler, ray_, medium, aovs, active);
++    }
++
++    /// runtime_settings: one branch of the polarization switch (a named type: dr::if_stmt on lambdas did not compile)
++    template <bool Unpolarized> struct PathFn {
++        const PathNoCausticsIntegrator *self;
++        const Scene *scene;
++        const Medium *medium;
++        dr::tuple<Spectrum, Bool> operator()(RayDifferential3f &r, Bool &a, ref<Sampler> &s) const {
++            if constexpr (Unpolarized) {
++                auto [value, valid] = self->template sample_impl<UnpolarizedSpectrum>(scene, s.get(), r, medium, nullptr, a);
++                return { mueller::depolarizer(value), valid };
++            } else {
++                auto [value, valid] = self->template sample_impl<Spectrum>(scene, s.get(), r, medium, nullptr, a);
++                return { value, valid };
++            }
++        }
++    };
++
++    /// glass_nee: one interface of thin glass crossed straight along ``d`` (world, from the shading point towards the light):
++    /// light arrives along d's reverse. Fresnel transmission as the dielectric BSDF has it (Mueller matrix in the world's
++    /// Stokes bases, polarized; the unpolarized share otherwise), times the radiance scale of the crossing.
++    template <typename S> S glass_transmission(const SurfaceInteraction3f &hsi, const Vector3f &d) const {
++        /* A pane's two faces are parallel: light leaves it at the angle it entered, and by reciprocity the glass-to-air
++           face transmits as the air-to-glass one at the air-side angle. Both faces are taken at that angle (the straight
++           line's angle inside the glass is the air-side one; used as is, past 41.8 degrees it read as total internal
++           reflection and a lit room behind a window came out 1.8% dark). The pair's radiance scales cancel. */
++        Vector3f wo_hat = hsi.to_local(d), wi_hat = hsi.wi;   // light arrives along -wo_hat, leaves along wi_hat
++        Float cos_air = dr::abs(Frame3f::cos_theta(wo_hat));
++        if constexpr (std::is_same_v<S, Spectrum> && is_polarized_v<Spectrum>) {
++            Spectrum T = mueller::specular_transmission(UnpolarizedSpectrum(cos_air), UnpolarizedSpectrum(m_glass_eta));
++            Vector3f n(0, 0, 1);
++            Vector3f s_in = dr::cross(n, -wo_hat), s_out = dr::cross(n, wi_hat);
++            Mask collinear = dr::all(s_in == Vector3f(0));
++            s_in = dr::select(collinear, Vector3f(1, 0, 0), dr::normalize(s_in));
++            s_out = dr::select(collinear, Vector3f(1, 0, 0), dr::normalize(s_out));
++            T = mueller::rotate_mueller_basis(T, -wo_hat, s_in, mueller::stokes_basis(-wo_hat),
++                                              wi_hat, s_out, mueller::stokes_basis(wi_hat));
++            return hsi.to_world_mueller(T, -wo_hat, wi_hat);
++        } else {
++            auto [r_i, cos_theta_t, eta_it, eta_ti] = fresnel(cos_air, Float(m_glass_eta));
++            return S(1.f - r_i);
++        }
++    }
++
++    /// far_albedo: an unpolarized value as a path of type ``S`` carries it (a depolarizer in polarized variants)
++    template <typename S> S unpolarized_as(const UnpolarizedSpectrum &v) const {
++        if constexpr (is_polarized_v<Spectrum> && std::is_same_v<S, Spectrum>)
++            return mueller::depolarizer(v);
++        else
++            return S(v);
++    }
++
++    /// far_albedo: the hit shape's albedo from albedo_tab (0.5 grey where the table has none)
++    UnpolarizedSpectrum shape_albedo(const ShapePtr &shape, Mask active) const {
++        if constexpr (!dr::is_jit_v<Float>) {
++            (void) shape; (void) active;
++            return UnpolarizedSpectrum(.5f);
++        } else {
++            UInt32 id = dr::reinterpret_array<UInt32>(shape);
++            Mask ok = active && (id != 0u) && (id * 4u + 3u < (uint32_t) dr::width(m_albedo_tab));
++            UnpolarizedSpectrum a;
++            for (size_t c = 0; c < dr::size_v<UnpolarizedSpectrum>; ++c)
++                a[c] = dr::gather<Float>(m_albedo_tab, id * 4u + (uint32_t) std::min<size_t>(c, 3), ok);
++            return dr::select(ok, a, UnpolarizedSpectrum(.5f));
++        }
 +    }
 +
 +    /// The value of a BSDF or an emitter as a path of type ``S`` carries it (the whole Mueller matrix, or its (0, 0) entry)
@@ -1316,7 +1556,7 @@ index 0000000..be037bc
 +                                   Bool active) const {
 +        MI_MASKED_FUNCTION(ProfilerPhase::SamplingIntegratorSample, active);
 +
-+        if (unlikely(m_max_depth == 0))
++        if (unlikely(!m_runtime && m_max_depth == 0))
 +            return { dr::zeros<S>(), false };
 +
 +        // --------------------- Configure loop state ----------------------
@@ -1399,12 +1639,17 @@ index 0000000..be037bc
 +           out of the way of what lies behind it (a ceiling patch above a softbox kept in its shadow: a dark blob).
 +           Shadow rays ignore them as well (``shadow_blocked``). Hitting the front still counts the emission. */
 +        std::vector<const Shape *> hidden_shapes, spec_shapes;  // spec_shapes (hidden_specular) are in both
++        std::vector<const Shape *> pass_shapes, gobo_shapes;    // shadow_pass; hidden_shadow (hidden as well)
 +        for (const auto &shape : scene->shapes()) {
 +            bool spec = !m_hidden_spec.empty() && string::starts_with(shape->id(), m_hidden_spec);
 +            if (spec || (!m_hidden.empty() && string::starts_with(shape->id(), m_hidden)))
 +                hidden_shapes.push_back(shape.get());
 +            if (spec)
 +                spec_shapes.push_back(shape.get());
++            if (!m_shadow_pass.empty() && string::starts_with(shape->id(), m_shadow_pass))
++                pass_shapes.push_back(shape.get());
++            if (!m_hidden_shadow.empty() && string::starts_with(shape->id(), m_hidden_shadow))
++                gobo_shapes.push_back(shape.get());
 +        }
 +        /* With ``hidden_tab`` (the server's: shape registry id -> 1 hidden, 2 hidden_specular too) the test is a lookup;
 +           the comparisons below wrote every hidden shape's registry id into the kernel, and those ids follow the order
@@ -1436,6 +1681,21 @@ index 0000000..be037bc
 +                hit |= (shape == ShapePtr(s));
 +            return hit;
 +        };
++        /* What a shadow ray goes through: hidden shapes but those that cast shadows (hidden_shadow), and shadow_pass ones */
++        auto is_shadow_skip = [&hidden_shapes, &pass_shapes, &gobo_shapes, use_tab, &tab_bits](const ShapePtr &shape) {
++            if (use_tab) {
++                UInt32 b = tab_bits(shape);
++                return Mask(((b & 1u) != 0u && (b & 8u) == 0u) || (b & 4u) != 0u);
++            }
++            Mask hid = false, gobo = false, pass = false;
++            for (const Shape *s : hidden_shapes)
++                hid |= (shape == ShapePtr(s));
++            for (const Shape *s : gobo_shapes)
++                gobo |= (shape == ShapePtr(s));
++            for (const Shape *s : pass_shapes)
++                pass |= (shape == ShapePtr(s));
++            return (hid && !gobo) || pass;
++        };
 +        /* ``nondiffuse``: lanes whose last bounce was not diffuse; hidden_specular shapes are skipped there from the
 +           front as well (a ray from the camera is such a lane too: it has no bounce). */
 +        auto skip_hidden = [&](Ray3f &ray, PreliminaryIntersection3f &pi, Mask active, bool back_only,
@@ -1466,7 +1726,7 @@ index 0000000..be037bc
 +            Mask pending = blocked && active;
 +            for (int k = 0; k < 3 && dr::any_or<true>(pending); ++k) {
 +                PreliminaryIntersection3f pi = scene->ray_intersect_preliminary(sray, false, false, 0, 0, pending);
-+                Mask hid = pending && pi.is_valid() && is_hidden(pi.shape);
++                Mask hid = pending && pi.is_valid() && is_shadow_skip(pi.shape);
 +                if (dr::none_or<false>(hid))
 +                    break;
 +                SurfaceInteraction3f hsi = pi.compute_surface_interaction(sray, +RayFlags::Minimal, hid);
@@ -1477,6 +1737,47 @@ index 0000000..be037bc
 +                pending = hid && still;
 +            }
 +            return blocked;
++        };
++        /* glass_nee: a light sample's shadow ray stepped through thin glass and hidden shapes (six surfaces at most):
++           (blocked, transmission from the light to the shading point, went through glass). A symbolic loop: traced once. */
++        auto glass_shadow = [&](const SurfaceInteraction3f &si, const DirectionSample3f &ds, Mask active) {
++            Mask glass_on = !m_glass_nee ? Mask(false) : m_runtime ? Mask(m_rt_glass != 0u) : Mask(true);
++            Ray3f sray = si.spawn_ray_to(ds.p);
++            S T(1.f);
++            Mask blocked = false, through = false, done = !active;
++            UInt32 k = dr::zeros<UInt32>(dr::width(si.p));
++            std::tie(sray, T, blocked, through, done, k) = dr::while_loop(
++                std::make_tuple(sray, T, blocked, through, done, k),
++                [](const Ray3f &, const S &, const Mask &, const Mask &, const Mask &done, const UInt32 &k) {
++                    return !done && (k < 8u);
++                },
++                [&](Ray3f &sray, S &T, Mask &blocked, Mask &through, Mask &done, UInt32 &k) {
++                    PreliminaryIntersection3f pi = scene->ray_intersect_preliminary(sray, false, false, 0, 0, true);
++                    Mask hit = pi.is_valid();
++                    SurfaceInteraction3f hsi = pi.compute_surface_interaction(sray, +RayFlags::All, hit);
++                    Mask hid = hit && is_shadow_skip(pi.shape);
++                    BSDFPtr hb = hsi.bsdf(RayDifferential3f(sray));
++                    UInt32 fl = hb->flags(hit && !hid);
++                    // an alpha cutout: its null transmission (0 where opaque: stopped)
++                    Mask nul = hit && !hid && has_flag(fl, BSDFFlags::Null);
++                    UnpolarizedSpectrum tn = 0.f;
++                    if (dr::any_or<true>(nul))
++                        tn = unpolarized_spectrum(hb->eval_null_transmission(hsi, nul));
++                    Mask opaque = nul && dr::all(tn <= 0.f);
++                    dr::masked(T, nul && !opaque) = T * unpolarized_as<S>(tn);
++                    Mask glass = hit && !hid && !nul && glass_on && has_flag(fl, BSDFFlags::DeltaTransmission) &&
++                                 !has_flag(fl, BSDFFlags::Smooth);
++                    Mask stop = hit && !hid && !glass && (!nul || opaque);
++                    dr::masked(T, glass) = T * glass_transmission<S>(hsi, sray.d);
++                    through |= glass;
++                    blocked |= stop;
++                    done |= !hit || stop;
++                    dr::masked(sray, hit && !stop) = hsi.spawn_ray_to(ds.p);
++                    k += 1u;
++                },
++                "path_nocaustics_glass_shadow");
++            blocked |= !done;   // still surfaces in the way after eight: blocked
++            return std::make_tuple(blocked, T, through);
 +        };
 +
 +        // If m_hide_emitters == false, the environment emitter will be visible
@@ -1510,12 +1811,14 @@ index 0000000..be037bc
 +            Bool prev_nondiffuse;
 +            Bool rough_seen;
 +            Bool prev_caustic;
++            Bool glass_chain;   // glass_nee: glass transmissions only since the last rough bounce
++            Float primary_dist; // far_albedo: the path's length to its first rough vertex
 +            Bool active;
 +            Sampler* sampler;
 +
 +            DRJIT_STRUCT(LoopState, ray, pi, throughput, result, eta, depth, \
 +                valid_ray, prev_si, prev_bsdf_pdf, prev_bsdf_delta,
-+                prev_nondiffuse, rough_seen, prev_caustic, active, sampler)
++                prev_nondiffuse, rough_seen, prev_caustic, glass_chain, primary_dist, active, sampler)
 +        } ls = {
 +            ray,
 +            pi,
@@ -1530,6 +1833,8 @@ index 0000000..be037bc
 +            /* prev_nondiffuse = */ Bool(false),
 +            /* rough_seen   = */ Bool(false),
 +            /* prev_caustic = */ Bool(false),
++            /* glass_chain  = */ Bool(false),
++            /* primary_dist = */ Float(0.f),
 +            active,
 +            sampler
 +        };
@@ -1576,7 +1881,7 @@ index 0000000..be037bc
 +        dr::tie(ls) = dr::while_loop(dr::make_tuple(ls),
 +            [](const LoopState& ls) { return ls.active; },
 +            [this, scene, bsdf_ctx, &skip_assist, &assist_hits, assist_emitter, &hidden_shapes,
-+             &skip_hidden, &shadow_blocked](LoopState& ls) {
++             &skip_hidden, &shadow_blocked, &glass_shadow, &pass_shapes](LoopState& ls) {
 +
 +            /* dr::while_loop implicitly masks all code in the loop using the
 +               'active' flag, so there is no need to pass it to every function */
@@ -1614,8 +1919,13 @@ index 0000000..be037bc
 +                // Accumulate, being careful with polarization (see spec_fma)
 +                // Reached through a near-specular bounce after a rough one: a caustic.
 +                Mask hit_active = (ls.prev_bsdf_pdf > 0.f) && counted;
-+                if (!m_caustics)
++                if (m_runtime)
++                    hit_active &= (m_rt_caustics != 0u) || !ls.prev_caustic;
++                else if (!m_caustics)
 +                    hit_active &= !ls.prev_caustic;
++                // glass_nee: light reached through glass alone after a rough bounce is the light samples' now
++                if (m_glass_nee)
++                    hit_active &= !(ls.glass_chain && (m_runtime ? Mask(m_rt_glass != 0u) : Mask(true)));
 +                // the environment: daylight's near-infrared share in the near-infrared lane (RGBN) or slot
 +                ls.result = spec_fma(
 +                    ls.throughput,
@@ -1624,7 +1934,8 @@ index 0000000..be037bc
 +            }
 +
 +            // Continue tracing the path at this point?
-+            Bool active_next = (ls.depth + 1 < m_max_depth) && si.is_valid();
++            Bool active_next = (m_runtime ? Bool(ls.depth + 1 < m_rt_max_depth) : Bool(ls.depth + 1 < m_max_depth))
++                               && si.is_valid();
 +
 +            if (dr::none_or<false>(active_next)) {
 +                ls.active = active_next;
@@ -1634,14 +1945,37 @@ index 0000000..be037bc
 +
 +            BSDFPtr bsdf = si.bsdf(ls.ray);
 +
++            // far_albedo: this vertex's BSDF left out (a diffuse bounce with the shape's albedo) for a far pixel's later
++            // vertices; its lanes call no BSDF (a null pointer)
++            Mask approx = false;
++            UnpolarizedSpectrum albedo(0.f);
++            if (m_far_albedo) {
++                // the path's first rough vertex is what the pixel shows (through glass or a mirror too): its distance
++                // along the path (summed over the glass and mirror segments before it) chooses, and it is exact
++                dr::masked(ls.primary_dist, !ls.rough_seen) = ls.primary_dist + si.t;
++                Float u_far = ls.sampler->next_1d();
++                Mask on = ls.rough_seen && si.is_valid() && (m_runtime ? Mask(m_rt_far_on != 0u) : Mask(true));
++                Float near = m_runtime ? m_rt_far_near : Float(1.f), far = m_runtime ? m_rt_far_far : Float(10.f);
++                Float p_exact = dr::clip((far - ls.primary_dist) / dr::maximum(far - near, 1e-4f), 0.f, 1.f);
++                approx = on && (u_far >= p_exact);
++                // only materials with a diffuse part and no transmission or delta lobe: glass stays glass (a shop
++                // window turned into a grey wall), metal stays metal (flags only: no texture evaluated)
++                UInt32 fl = bsdf->flags(approx);
++                approx &= has_flag(fl, BSDFFlags::DiffuseReflection) && !has_flag(fl, BSDFFlags::Transmission) &&
++                          !has_flag(fl, BSDFFlags::Delta) && !has_flag(fl, BSDFFlags::Null);   // Null: a cut-out (grating)
++                albedo = shape_albedo(si.shape, approx);
++                bsdf = dr::select(approx, BSDFPtr(nullptr), bsdf);
++            }
++
 +            // ---------------------- Emitter sampling ----------------------
 +
 +            // Perform emitter sampling?
-+            Mask active_em = active_next && has_flag(bsdf->flags(), BSDFFlags::Smooth);
++            Mask active_em = active_next && (approx || has_flag(bsdf->flags(), BSDFFlags::Smooth));
 +
 +            DirectionSample3f ds = dr::zeros<DirectionSample3f>();
 +            S em_weight = dr::zeros<S>();
 +            Vector3f wo = dr::zeros<Vector3f>();
++            Mask glass_through = false;   // glass_nee: this light sample went through glass (no BSDF sample competes)
 +
 +            if (dr::any_or<true>(active_em)) {
 +                // Sample the emitter
@@ -1658,14 +1992,26 @@ index 0000000..be037bc
 +                    }
 +                } else {
 +                    // with hidden shapes in the scene the visibility test is ours (shadow_blocked)
-+                    auto [ds_s, w_s] = m_grid_on
-+                        ? grid_sample_emitter(scene, si, ls.sampler->next_2d(), hidden_shapes.empty(), active_em)
-+                        : scene->sample_emitter_direction(si, ls.sampler->next_2d(), hidden_shapes.empty(), active_em);
++                    bool shadow_loop = m_glass_nee || m_shadow_loop;
++                    bool own_test = hidden_shapes.empty() && pass_shapes.empty() && !shadow_loop;   // else below
++                    auto [ds_s, w_s] = !m_grid_on
++                        ? scene->sample_emitter_direction(si, ls.sampler->next_2d(), own_test, active_em)
++                        : m_ris ? grid_sample_emitter_ris(scene, si, ls.sampler, own_test, active_em)
++                                : grid_sample_emitter(scene, si, ls.sampler->next_2d(), own_test, active_em);
 +                    ds = ds_s;
 +                    em_weight = lift<S>(w_s);
 +                    if (m_assist_mode == AssistMode::Exclude || m_assist_mode == AssistMode::Split)
 +                        active_em &= ds.emitter != EmitterPtr(assist_emitter);
-+                    if (!hidden_shapes.empty()) {
++                    if (shadow_loop) {
++                        Mask sampled = active_em && (ds.pdf != 0.f);
++                        if (dr::any_or<true>(sampled)) {
++                            auto [occluded, T, through] = glass_shadow(si, ds, sampled);
++                            dr::masked(em_weight, sampled) = T * em_weight;
++                            dr::masked(em_weight, occluded) = 0.f;
++                            dr::masked(ds.pdf, occluded) = 0.f;
++                            glass_through = sampled && through && !occluded;
++                        }
++                    } else if (!hidden_shapes.empty() || !pass_shapes.empty()) {
 +                        Mask sampled = active_em && (ds.pdf != 0.f);
 +                        if (dr::any_or<true>(sampled)) {
 +                            Mask occluded = shadow_blocked(si, ds, sampled);
@@ -1673,7 +2019,7 @@ index 0000000..be037bc
 +                            dr::masked(ds.pdf, occluded) = 0.f;
 +                        }
 +                    }
-+                    if (m_sky_nir != 1.f && scene->environment() != nullptr)
++                    if ((m_runtime || m_sky_nir != 1.f) && scene->environment() != nullptr)
 +                        em_weight = sky_nir(em_weight, ds.emitter == EmitterPtr(scene->environment()), si.time);
 +                }
 +                active_em &= (ds.pdf != 0.f);
@@ -1694,21 +2040,44 @@ index 0000000..be037bc
 +            Float sample_1 = ls.sampler->next_1d();
 +            Point2f sample_2 = ls.sampler->next_2d();
 +
++            // secondary_lod: after the path's first vertex the BSDF sees a marked copy (cyclestex: fewer noise octaves)
++            SurfaceInteraction3f si_b = si;
++            if (m_secondary_lod) {
++                Mask lod = (ls.depth > 0u) && (m_runtime ? Mask(m_rt_lod != 0u) : Mask(true));
++                dr::masked(si_b.time, lod) = si.time + 1e4f;
++            }
 +            auto [bsdf_val_m, bsdf_pdf, bsdf_sample, bsdf_weight_m]
-+                = bsdf->eval_pdf_sample(bsdf_ctx, si, wo, sample_1, sample_2);
++                = bsdf->eval_pdf_sample(bsdf_ctx, si_b, wo, sample_1, sample_2);
++            Float cos_far = 0.f;   // far_albedo: the light sample's cosine on the shading side
++            if (m_far_albedo) {
++                Float side = dr::mulsign(Float(1.f), Frame3f::cos_theta(si.wi));
++                Vector3f wo_d = warp::square_to_cosine_hemisphere(sample_2);
++                wo_d.z() *= side;
++                dr::masked(bsdf_sample.wo, approx) = wo_d;
++                dr::masked(bsdf_sample.pdf, approx) = dr::abs(wo_d.z()) * dr::InvPi<Float>;
++                dr::masked(bsdf_sample.eta, approx) = 1.f;
++                dr::masked(bsdf_sample.sampled_type, approx) = UInt32(+BSDFFlags::DiffuseReflection);
++                dr::masked(bsdf_sample.sampled_component, approx) = UInt32(0);
++                cos_far = dr::maximum(Frame3f::cos_theta(wo) * side, 0.f);
++                dr::masked(bsdf_pdf, approx) = cos_far * dr::InvPi<Float>;
++            }
 +
 +            // --------------- Emitter sampling contribution ----------------
 +
 +            // Emitter sample through a near-specular lobe after a rough bounce.
-+            if (!m_caustics)
++            if (m_runtime)
++                active_em &= (m_rt_caustics != 0u) || !(ls.rough_seen && (bsdf_pdf > m_specular_pdf_threshold));
++            else if (!m_caustics)
 +                active_em &= !(ls.rough_seen && (bsdf_pdf > m_specular_pdf_threshold));
 +
 +            if (dr::any_or<true>(active_em)) {
 +                S bsdf_val = world_bsdf<S>(si, bsdf_val_m, -wo);
++                if (m_far_albedo)
++                    dr::masked(bsdf_val, approx) = unpolarized_as<S>(albedo * (cos_far * dr::InvPi<Float>));
 +
 +                // Compute the MIS weight
 +                Float mis_em =
-+                    dr::select(ds.delta, 1.f, mis_weight(ds.pdf, bsdf_pdf));
++                    dr::select(ds.delta || glass_through, 1.f, mis_weight(ds.pdf, bsdf_pdf));
 +
 +                // Accumulate, being careful with polarization (see spec_fma)
 +                ls.result[active_em] = spec_fma(
@@ -1728,7 +2097,7 @@ index 0000000..be037bc
 +                    Mask occluded = scene->ray_test(si.spawn_ray_to(ds_f.p), active_f);
 +                    active_f &= !occluded;
 +                    Vector3f wo_f = si.to_local(ds_f.d);
-+                    auto [val_f_m, pdf_f] = bsdf->eval_pdf(bsdf_ctx, si, wo_f, active_f);
++                    auto [val_f_m, pdf_f] = bsdf->eval_pdf(bsdf_ctx, si_b, wo_f, active_f);
 +                    active_f &= !(ls.rough_seen && (pdf_f > m_specular_pdf_threshold));
 +                    S val_f = world_bsdf<S>(si, val_f_m, -wo_f);
 +                    Float mis_f = dr::select(ds_f.delta, 1.f, mis_weight(ds_f.pdf, pdf_f));
@@ -1739,6 +2108,8 @@ index 0000000..be037bc
 +            // ---------------------- BSDF sampling ----------------------
 +
 +            S bsdf_weight = world_bsdf<S>(si, bsdf_weight_m, -bsdf_sample.wo);
++            if (m_far_albedo)
++                dr::masked(bsdf_weight, approx) = unpolarized_as<S>(albedo);
 +
 +            ls.ray = si.spawn_ray(si.to_world(bsdf_sample.wo));
 +
@@ -1763,19 +2134,34 @@ index 0000000..be037bc
 +            ls.valid_ray |= ls.active && si.is_valid() &&
 +                         !has_flag(bsdf_sample.sampled_type, BSDFFlags::Null);
 +
++            /* A ray going straight on through a surface (a mask's or cutout's null transmission) is still the ray of
++               the vertex before it when the light samples go through such surfaces too: that vertex's pdf and state
++               stand. Taken as a delta bounce, the light behind came twice (its light sample and, at full weight, this
++               path: 1.13 to 1.43 times too bright), or not at all with caustics off. */
++            Mask passed = (m_glass_nee || m_shadow_loop) && has_flag(bsdf_sample.sampled_type, BSDFFlags::Null);
++            Mask moved = !passed;
++
++            if (m_glass_nee) {   // before prev_bsdf_delta moves on: was the vertex before this one rough?
++                UInt32 fl = bsdf->flags();
++                Mask glass_t = has_flag(bsdf_sample.sampled_type, BSDFFlags::DeltaTransmission) &&
++                               has_flag(fl, BSDFFlags::DeltaTransmission) && !has_flag(fl, BSDFFlags::Smooth);
++                dr::masked(ls.glass_chain, moved) = glass_t && (ls.glass_chain || !ls.prev_bsdf_delta);
++            }
++
 +            // Information about the current vertex needed by the next iteration
-+            ls.prev_si = Interaction3f(si);
-+            ls.prev_bsdf_pdf = bsdf_sample.pdf;
-+            ls.prev_bsdf_delta = has_flag(bsdf_sample.sampled_type, BSDFFlags::Delta);
-+            ls.prev_nondiffuse = !(has_flag(bsdf_sample.sampled_type, BSDFFlags::DiffuseReflection) ||
-+                                   has_flag(bsdf_sample.sampled_type, BSDFFlags::DiffuseTransmission));
++            dr::masked(ls.prev_si, moved) = Interaction3f(si);
++            dr::masked(ls.prev_bsdf_pdf, moved) = bsdf_sample.pdf;
++            dr::masked(ls.prev_bsdf_delta, moved) = has_flag(bsdf_sample.sampled_type, BSDFFlags::Delta);
++            dr::masked(ls.prev_nondiffuse, moved) =
++                !(has_flag(bsdf_sample.sampled_type, BSDFFlags::DiffuseReflection) ||
++                  has_flag(bsdf_sample.sampled_type, BSDFFlags::DiffuseTransmission));
 +
 +            Mask near_specular =
 +                has_flag(bsdf_sample.sampled_type, BSDFFlags::Delta) ||
 +                has_flag(bsdf_sample.sampled_type, BSDFFlags::Null) ||
 +                (bsdf_sample.pdf > m_specular_pdf_threshold);
-+            ls.prev_caustic = near_specular && ls.rough_seen;
-+            ls.rough_seen |= !near_specular;
++            dr::masked(ls.prev_caustic, moved) = near_specular && ls.rough_seen;
++            ls.rough_seen |= moved && !near_specular;
 +
 +            // -------------------- Stopping criterion ---------------------
 +
@@ -1784,7 +2170,7 @@ index 0000000..be037bc
 +            Float throughput_max = dr::max(unpolarized_spectrum(ls.throughput));
 +
 +            Float rr_prob = dr::minimum(throughput_max * dr::square(ls.eta), .95f);
-+            Mask rr_active = ls.depth >= m_rr_depth,
++            Mask rr_active = m_runtime ? Mask(ls.depth >= m_rt_rr_depth) : Mask(ls.depth >= m_rr_depth),
 +                 rr_continue = ls.sampler->next_1d() < rr_prob;
 +
 +            /* Differentiable variants of the renderer require the russian
@@ -1841,10 +2227,11 @@ index 0000000..be037bc
 +     * 0.5 or more).
 +     */
 +    template <typename S> S sky_nir(const S &value, Mask sky, Float time) const {
-+        if (m_sky_nir == 1.f)
++        if (!m_runtime && m_sky_nir == 1.f)
 +            return value;
++        Float share = m_runtime ? m_rt_sky_nir : Float(m_sky_nir);
 +        if constexpr (is_rgbn_v<Spectrum>) {
-+            UnpolarizedSpectrum f(1.f, 1.f, 1.f, dr::select(sky, m_sky_nir, 1.f));
++            UnpolarizedSpectrum f(1.f, 1.f, 1.f, dr::select(sky, share, 1.f));
 +            S out = value;
 +            if constexpr (is_polarized_v<S>) {
 +                for (size_t i = 0; i < 4; ++i)
@@ -1855,7 +2242,7 @@ index 0000000..be037bc
 +            }
 +            return out;
 +        } else {
-+            return value * dr::select(sky && (time > .5f), m_sky_nir, 1.f);
++            return value * dr::select(sky && (time > .5f), share, 1.f);
 +        }
 +    }
 +
@@ -1882,9 +2269,26 @@ index 0000000..be037bc
 +    bool m_caustics;
 +    ScalarFloat m_sky_nir;
 +    bool m_unpolarized;
++    bool m_runtime = false;
++    bool m_runtime_polarization = false;
++    uint32_t m_ris = 0;
++    UInt32 m_rt_ris;
++    bool m_glass_nee = false;
++    ScalarFloat m_glass_eta = 1.5f;
++    UInt32 m_rt_glass;
++    bool m_secondary_lod = false;
++    UInt32 m_rt_lod;
++    bool m_far_albedo = false;
++    UInt32 m_rt_far_on;
++    Float m_rt_far_near, m_rt_far_far;
++    Float m_albedo_tab;   // far_albedo: shape registry id -> 4 floats (R, G, B, N), the server's
++    UInt32 m_rt_max_depth, m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized;   // runtime_settings: the inputs
++    Float m_rt_sky_nir;
 +    std::string m_assist;
 +    std::string m_hidden;
 +    std::string m_hidden_spec;
++    std::string m_shadow_pass, m_hidden_shadow;   // shadow rays: through / stopped by (see the constructor)
++    bool m_shadow_loop = false;
 +    // spatial light selection (grid_sample_emitter); m_grid_on once the server set the tables
 +    Float m_grid_meta, m_grid_pdf, m_grid_prob;
 +    UInt32 m_grid_alias, m_grid_lut;
@@ -1897,7 +2301,9 @@ index 0000000..be037bc
 +    AssistMode m_assist_mode;
 +
 +    MI_DECLARE_CLASS(PathNoCausticsIntegrator)
-+    MI_TRAVERSE_CB(Base, m_grid_meta, m_grid_pdf, m_grid_prob, m_grid_alias, m_grid_lut, m_hidden_tab)
++    MI_TRAVERSE_CB(Base, m_grid_meta, m_grid_pdf, m_grid_prob, m_grid_alias, m_grid_lut, m_hidden_tab, m_rt_max_depth,
++                   m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized, m_rt_sky_nir, m_rt_ris, m_rt_glass, m_rt_lod,
++                   m_rt_far_on, m_rt_far_near, m_rt_far_far, m_albedo_tab)
 +};
 +
 +MI_EXPORT_PLUGIN(PathNoCausticsIntegrator)
@@ -2255,10 +2661,10 @@ index 972a6a9..725f99d 100644
  set(MI_PLUGIN_TARGETS "${MI_PLUGIN_TARGETS}" PARENT_SCOPE)
 diff --git a/src/textures/bandscale.cpp b/src/textures/bandscale.cpp
 new file mode 100755
-index 0000000..1c3a2ef
+index 0000000..2be4d81
 --- /dev/null
 +++ b/src/textures/bandscale.cpp
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,114 @@
 +#include <mitsuba/render/texture.h>
 +#include <mitsuba/render/interaction.h>
 +#include <mitsuba/core/properties.h>
@@ -2285,6 +2691,13 @@ index 0000000..1c3a2ef
 + * - band
 +   - |float| or |texture|
 +   - Above 0.5: every lookup is near-infrared (as :monosp:`rgb2nir`'s ``band``). (Default: 0)
++ * - sample_uniform
++   - |bool|
++   - Report the texture as not spatially varying, so an area emitter samples its shape by area and
++     looks the image up only where a sample lands, instead of sampling the image's own distribution
++     and mapping it to the surface (Mesh::eval_parameterization, a UV-space scene built lazily and
++     dropped whenever the mesh's vertices change: rebuilt inside a frozen replay it crashed). Unbiased,
++     noisier on a very uneven image. (Default: false)
 +
 +A lookup is near-infrared when ``band`` is set or the ray's time is 0.5 or more (a ``batch`` sensor
 +with ``slot_time``: its second slot), so one render holds both bands side by side, each light at its
@@ -2303,6 +2716,7 @@ index 0000000..1c3a2ef
 +        m_rgb = props.get_texture<Texture>("rgb", 1.f);
 +        m_nir = props.get_texture<Texture>("nir", 0.f);
 +        m_band = props.get_texture<Texture>("band", 0.f);
++        m_sample_uniform = props.get<bool>("sample_uniform", false);
 +    }
 +
 +    void traverse(TraversalCallback *cb) override {
@@ -2340,7 +2754,7 @@ index 0000000..1c3a2ef
 +
 +    Float mean() const override { return m_nested->mean(); }
 +    ScalarVector2i resolution() const override { return m_nested->resolution(); }
-+    bool is_spatially_varying() const override { return m_nested->is_spatially_varying(); }
++    bool is_spatially_varying() const override { return !m_sample_uniform && m_nested->is_spatially_varying(); }
 +
 +    std::string to_string() const override {
 +        std::ostringstream oss;
@@ -2358,6 +2772,7 @@ index 0000000..1c3a2ef
 +    ref<Texture> m_rgb;
 +    ref<Texture> m_nir;
 +    ref<Texture> m_band;
++    bool m_sample_uniform;
 +
 +    MI_TRAVERSE_CB(Texture, m_nested, m_rgb, m_nir, m_band)
 +};
@@ -2516,10 +2931,10 @@ index 2a666e1..20ea5ac 100644
                  }
 diff --git a/src/textures/cyclestex.cpp b/src/textures/cyclestex.cpp
 new file mode 100755
-index 0000000..bf6bb2a
+index 0000000..4cea2c4
 --- /dev/null
 +++ b/src/textures/cyclestex.cpp
-@@ -0,0 +1,581 @@
+@@ -0,0 +1,837 @@
 +#include <mitsuba/render/texture.h>
 +#include <mitsuba/render/interaction.h>
 +#include <mitsuba/render/shape.h>
@@ -2602,6 +3017,8 @@ index 0000000..bf6bb2a
 +        for (int k = 0; k < MaxImages; ++k)
 +            m_img[k] = props.get_texture<Texture>("img" + std::to_string(k), 0.f);
 +        m_preview = props.get_texture<Texture>("preview", .5f);
++        m_bump_strength = props.get<ScalarFloat>("bump_strength", 1.f);
++        m_bump_distance = props.get<ScalarFloat>("bump_distance", 1.f);
 +        // its mean read now, on the host: a BSDF may ask for it while a frozen render records (a read of a device
 +        // value there fails the recording)
 +        m_mean = dr::slice(m_preview->mean());
@@ -2866,6 +3283,153 @@ index 0000000..bf6bb2a
 +        Throw("cyclestex: mix blend %s", kind);
 +    }
 +
++    // ------------------------------------------------ more of Cycles' textures (kernel/svm/brick.h, checker.h, gradient.h,
++    // white_noise.h, wave.h, voronoi.h, magic.h; util/hash.h): straight-line arithmetic, no loops left in the kernel
++    static void mix_(UInt32 &a, UInt32 &b, UInt32 &c) {
++        a -= c; a ^= rot(c, 4);  c += b; b -= a; b ^= rot(a, 6);  a += c; c -= b; c ^= rot(b, 8);
++        b += a; a -= c; a ^= rot(c, 16); c += b; b -= a; b ^= rot(a, 19); a += c; c -= b; c ^= rot(b, 4); b += a;
++    }
++    static UInt32 hash4(const UInt32 &x, const UInt32 &y, const UInt32 &z, const UInt32 &w) {
++        UInt32 a(0xdeadbeefu + (4u << 2) + 13u), b = a, c = a;
++        a += x; b += y; c += z;
++        mix_(a, b, c);
++        a += w;
++        final_(a, b, c);
++        return c;
++    }
++    static Float to_unit(const UInt32 &h) { return Float(h) * (1.0f / (float) 0xFFFFFFFFu); }
++    static UInt32 bits(const Float &x) { return dr::reinterpret_array<UInt32>(x); }
++    static Float hash_f3(const V3 &k) { return to_unit(hash3(bits(k.x()), bits(k.y()), bits(k.z()))); }
++    static V3 hash_f3_3(const V3 &k) {
++        return V3(hash_f3(k), to_unit(hash4(bits(k.x()), bits(k.y()), bits(k.z()), bits(Float(1.f)))),
++                  to_unit(hash4(bits(k.x()), bits(k.y()), bits(k.z()), bits(Float(2.f)))));
++    }
++    static V3 hash_i3_3(const Int32 &x, const Int32 &y, const Int32 &z) {
++        UInt32 ux = dr::reinterpret_array<UInt32>(x), uy = dr::reinterpret_array<UInt32>(y), uz = dr::reinterpret_array<UInt32>(z);
++        return V3(to_unit(hash3(ux, uy, uz)), to_unit(hash4(ux, uy, uz, UInt32(1u))), to_unit(hash4(ux, uy, uz, UInt32(2u))));
++    }
++    static Int32 tmod(const Int32 &a, int b) { return a - (a / b) * b; }   // C's %, as Cycles' int arithmetic
++
++    static Float brick_noise(const UInt32 &n0) {
++        UInt32 n = (n0 + 1013u) & 0x7fffffffu;
++        n = (n >> 13) ^ n;
++        UInt32 nn = (n * (n * n * 60493u + 19990303u) + 1376312589u) & 0x7fffffffu;
++        return .5f * (Float(nn) / 1073741824.f);
++    }
++    /// svm_brick: (tint, mortar)
++    static std::pair<Float, Float> brick(const V3 &p, const Float &mortar_size, const Float &mortar_smooth, const Float &bias,
++                                         Float brick_width, const Float &row_height, float offset_amount, int offset_freq,
++                                         float squash_amount, int squash_freq) {
++        Int32 rownum = Int32(dr::floor(p.y() / row_height));
++        Float offset(0.f);
++        if (offset_freq && squash_freq) {
++            brick_width *= dr::select(tmod(rownum, squash_freq) != 0, 1.f, squash_amount);
++            offset = dr::select(tmod(rownum, offset_freq) != 0, 0.f, brick_width * offset_amount);
++        }
++        Int32 bricknum = Int32(dr::floor((p.x() + offset) / brick_width));
++        Float x = (p.x() + offset) - brick_width * Float(bricknum), y = p.y() - row_height * Float(rownum);
++        UInt32 seed = dr::reinterpret_array<UInt32>((rownum << 16) + (bricknum & 0xFFFF));
++        Float tint = dr::clip(brick_noise(seed) + bias, 0.f, 1.f);
++        Float min_dist = dr::minimum(dr::minimum(x, y), dr::minimum(brick_width - x, row_height - y));
++        Float md = 1.f - min_dist / dr::select(mortar_size != 0.f, mortar_size, 1.f);
++        Float t = md / dr::select(mortar_smooth != 0.f, mortar_smooth, 1.f);
++        Float smooth = dr::select(md < mortar_smooth, t * t * (3.f - 2.f * t), 1.f);
++        Float mortar = dr::select(min_dist >= mortar_size, 0.f, dr::select(mortar_smooth == 0.f, 1.f, smooth));
++        return { tint, mortar };
++    }
++    static Float checker(V3 p) {
++        p = (p + 1e-6f) * 0.999999f;
++        Int32 xi = dr::abs(Int32(dr::floor(p.x()))), yi = dr::abs(Int32(dr::floor(p.y()))), zi = dr::abs(Int32(dr::floor(p.z())));
++        Mask same = (xi & 1) == (yi & 1), odd_z = (zi & 1) != 0;
++        return dr::select(!(same ^ odd_z), 1.f, 0.f);
++    }
++    static Float gradient(const V3 &p, const std::string &type) {
++        Float x = p.x(), y = p.y(), len = dr::sqrt(p.x() * p.x() + p.y() * p.y() + p.z() * p.z());
++        Float r;
++        if (type == "LINEAR") r = x;
++        else if (type == "QUADRATIC") { Float q = dr::maximum(x, 0.f); r = q * q; }
++        else if (type == "EASING") { Float q = dr::clip(x, 0.f, 1.f), t = q * q; r = 3.f * t - 2.f * t * q; }
++        else if (type == "DIAGONAL") r = (x + y) * .5f;
++        else if (type == "RADIAL") r = dr::atan2(y, x) / (2.f * dr::Pi<float>) + .5f;
++        else if (type == "QUADRATIC_SPHERE") { Float q = dr::maximum(1.f - len, 0.f); r = q * q; }
++        else r = dr::maximum(1.f - len, 0.f);   // SPHERICAL
++        return dr::clip(r, 0.f, 1.f);
++    }
++    static Float wave(V3 p, const std::string &type, const std::string &dir, const std::string &profile, const Float &distortion,
++                      float detail, const Float &dscale, float droughness, const Float &phase) {
++        p = (p + 1e-6f) * 0.999999f;
++        Float n;
++        if (type == "BANDS") {
++            if (dir == "X") n = p.x() * 20.f;
++            else if (dir == "Y") n = p.y() * 20.f;
++            else if (dir == "Z") n = p.z() * 20.f;
++            else n = (p.x() + p.y() + p.z()) * 10.f;
++        } else {
++            V3 rp = p;
++            if (dir == "X") rp.x() = 0.f;
++            else if (dir == "Y") rp.y() = 0.f;
++            else if (dir == "Z") rp.z() = 0.f;
++            n = dr::sqrt(rp.x() * rp.x() + rp.y() * rp.y() + rp.z() * rp.z()) * 20.f;
++        }
++        n += phase;
++        n += distortion * (fbm(p * dscale, 3, detail, droughness, 2.f, true) * 2.f - 1.f);
++        if (profile == "SAW") { n /= 2.f * dr::Pi<float>; return n - dr::floor(n); }
++        if (profile == "TRI") { n /= 2.f * dr::Pi<float>; return dr::abs(n - dr::floor(n + .5f)) * 2.f; }
++        return .5f + .5f * dr::sin(n - .5f * dr::Pi<float>);
++    }
++    /// voronoi F1 (3D, or 2D with z = 0): (distance, colour, position)
++    static void voronoi(const V3 &coord, const Float &randomness, const std::string &metric, int dims,
++                        Float &dist, V3 &colour, V3 &pos) {
++        V3 cell = dr::floor(coord), local = coord - cell;
++        Int32 cx = Int32(cell.x()), cy = Int32(cell.y()), cz = Int32(cell.z());
++        Float best(1e30f);
++        V3 best_off(0.f), best_pt(0.f);
++        int kz0 = dims == 2 ? 0 : -1, kz1 = dims == 2 ? 0 : 1;
++        for (int k = kz0; k <= kz1; ++k)
++            for (int j = -1; j <= 1; ++j)
++                for (int i = -1; i <= 1; ++i) {
++                    V3 off((float) i, (float) j, (float) k);
++                    V3 h = hash_i3_3(cx + i, cy + j, cz + k);
++                    if (dims == 2) h.z() = 0.f;
++                    V3 pt = off + h * randomness;
++                    V3 d = pt - local;
++                    Float dd;
++                    if (metric == "MANHATTAN") dd = dr::abs(d.x()) + dr::abs(d.y()) + dr::abs(d.z());
++                    else if (metric == "CHEBYCHEV") dd = dr::maximum(dr::abs(d.x()), dr::maximum(dr::abs(d.y()), dr::abs(d.z())));
++                    else dd = dr::sqrt(d.x() * d.x() + d.y() * d.y() + d.z() * d.z());
++                    auto closer = dd < best;
++                    best = dr::select(closer, dd, best);
++                    best_off = dr::select(closer, off, best_off);
++                    best_pt = dr::select(closer, pt, best_pt);
++                }
++        dist = best;
++        colour = hash_i3_3(cx + Int32(best_off.x()), cy + Int32(best_off.y()), cz + Int32(best_off.z()));
++        if (dims == 2) colour.z() = to_unit(hash4(dr::reinterpret_array<UInt32>(cx + Int32(best_off.x())),
++                                                  dr::reinterpret_array<UInt32>(cy + Int32(best_off.y())), UInt32(0u), UInt32(2u)));
++        pos = best_pt + cell;
++    }
++    static V3 magic(V3 p, int n, const Float &distortion) {
++        float m = 4.f * dr::Pi<float>;
++        p = p - dr::trunc(p / m) * m;
++        Float x = dr::sin((p.x() + p.y() + p.z()) * 5.f), y = dr::cos((-p.x() + p.y() - p.z()) * 5.f),
++              z = -dr::cos((-p.x() - p.y() + p.z()) * 5.f);
++        if (n > 0) {
++            x *= distortion; y *= distortion; z *= distortion;
++            y = -dr::cos(x - y + z) * distortion;
++            if (n > 1) { x = dr::cos(x - y - z) * distortion;
++            if (n > 2) { z = dr::sin(-x - y - z) * distortion;
++            if (n > 3) { x = -dr::cos(-x + y - z) * distortion;
++            if (n > 4) { y = -dr::sin(-x + y + z) * distortion;
++            if (n > 5) { y = -dr::cos(-x + y + z) * distortion;
++            if (n > 6) { x = dr::cos(x + y + z) * distortion;
++            if (n > 7) { z = dr::sin(x + y - z) * distortion;
++            if (n > 8) { x = -dr::cos(-x - y + z) * distortion;
++            if (n > 9) { y = -dr::sin(x - y + z) * distortion; } } } } } } } } }
++        }
++        Float d2 = dr::select(distortion != 0.f, distortion * 2.f, 1.f);
++        return V3(.5f - x / d2, .5f - y / d2, .5f - z / d2);
++    }
++
 +    static Float smoothstep(float e0, float e1, const Float &x) {
 +        Float t = (x - e0) / (e1 - e0);
 +        return dr::select(x < e0, 0.f, dr::select(x >= e1, 1.f, (3.f - 2.f * t) * t * t));
@@ -2910,6 +3474,21 @@ index 0000000..bf6bb2a
 +        if (op == "SINE") return dr::sin(a);
 +        if (op == "COSINE") return dr::cos(a);
 +        if (op == "TANGENT") return dr::tan(a);
++        // Cycles' safe_asinf / safe_acosf: outside [-1, 1] the end values
++        if (op == "ARCSINE") return dr::asin(dr::clip(a, -1.f, 1.f));
++        if (op == "ARCCOSINE") return dr::acos(dr::clip(a, -1.f, 1.f));
++        if (op == "ARCTANGENT") return dr::atan(a);
++        if (op == "ARCTAN2") return dr::atan2(a, b);
++        if (op == "SINH") return (dr::exp(a) - dr::exp(-a)) * .5f;
++        if (op == "COSH") return (dr::exp(a) + dr::exp(-a)) * .5f;
++        if (op == "TANH") return dr::tanh(a);
++        if (op == "SMOOTH_MIN" || op == "SMOOTH_MAX") {   // smoothminf; smooth max = -smoothmin(-a, -b, c)
++            V3 s = op == "SMOOTH_MIN" ? V3(1.f) : V3(-1.f), x = a * s, y = b * s;
++            V3 h = dr::maximum(c - dr::abs(x - y), 0.f) / dr::select(c != 0.f, c, 1.f);
++            V3 m = dr::select(c != 0.f, dr::minimum(x, y) - h * h * h * c * (1.f / 6.f), dr::minimum(x, y));
++            return m * s;
++        }
++        if (op == "WRAP") { V3 r = b - c; return dr::select(r != 0.f, a - r * dr::floor((a - c) / safe(r)), c); }
 +        if (op == "RADIANS") return a * (dr::Pi<float> / 180.f);
 +        if (op == "DEGREES") return a * (180.f / dr::Pi<float>);
 +        Throw("cyclestex: math %s", op);
@@ -3030,6 +3609,19 @@ index 0000000..bf6bb2a
 +                    out = V3(v[0]);
 +                else
 +                    out = V3(v);
++            } else if (op == "imgat") {    // x k: image k at the uv (x, y) of a computed vector (a triplanar or projected lookup)
++                SurfaceInteraction3f si2(si);
++                V3 x = a(0);
++                si2.uv = Point2f(x.x(), x.y());
++                UnpolarizedSpectrum v = m_img[(int) n(1)]->eval(si2, active);
++                if constexpr (is_rgbn_v<Spectrum>)
++                    out = V3(v[0], v[1], v[2]);
++                else if constexpr (is_monochromatic_v<Spectrum>)
++                    out = V3(v[0]);
++                else
++                    out = V3(v);
++            } else if (op == "nrm") {      // the shading normal (Mitsuba world; the converter turns it into Blender's)
++                out = V3(si.sh_frame.n);
 +            } else if (op == "invert") {   // fac colour
 +                V3 c = a(1);
 +                out = interp(c, V3(1.f) - c, f(0));
@@ -3045,6 +3637,28 @@ index 0000000..bf6bb2a
 +            } else if (op == "vscale") { out = a(0) * f(1);
 +            } else if (op == "vlength") { V3 c = a(0); out = V3(dr::sqrt(c.x() * c.x() + c.y() * c.y() + c.z() * c.z()));
 +            } else if (op == "vdot") { V3 c = a(0), d = a(1); out = V3(c.x() * d.x() + c.y() * d.y() + c.z() * d.z());
++            } else if (op == "brick") {    // x c1 c2 mortar scale msize msmooth bias bwidth rheight offset offfreq squash sqfreq fac
++                auto [tint, mortar] = brick(a(0) * f(4), f(5), f(6), f(7), f(8), f(9), n(10), (int) n(11), n(12), (int) n(13));
++                V3 c1 = dr::select(mortar != 1.f, (1.f - tint) * a(1) + tint * a(2), a(1));
++                out = n(14) != 0.f ? V3(mortar) : (1.f - mortar) * c1 + mortar * a(3);
++            } else if (op == "checker") {  // x c1 c2 scale fac
++                Float fc = checker(a(0) * f(3));
++                out = n(4) != 0.f ? V3(fc) : dr::select(fc == 1.f, a(1), a(2));
++            } else if (op == "gradient") { // x TYPE
++                out = V3(gradient(a(0), t.at(1).s));
++            } else if (op == "whitenoise") { // x colour
++                out = n(1) != 0.f ? hash_f3_3(a(0)) : V3(hash_f3(a(0)));
++            } else if (op == "wave") {     // x scale distortion detail dscale droughness phase TYPE DIR PROFILE
++                out = V3(wave(a(0) * f(1), t.at(7).s, t.at(8).s, t.at(9).s, f(2), dr::clip(n(3), 0.f, 15.f), f(4),
++                              std::max(n(5), 0.f), f(6)));
++            } else if (op == "voronoi") {  // x scale randomness METRIC OUT dims
++                Float dist; V3 col, pos;
++                voronoi(a(0) * f(1), dr::clip(f(2), 0.f, 1.f), t.at(3).s, (int) n(5), dist, col, pos);
++                const std::string &which = t.at(4).s;
++                out = which == "dist" ? V3(dist) : which == "color" ? col : pos;
++            } else if (op == "magic") {    // x scale depth distortion fac
++                V3 c = magic(a(0) * f(1), (int) n(2), f(3));
++                out = n(4) != 0.f ? V3((c.x() + c.y() + c.z()) * (1.f / 3.f)) : c;
 +            } else {
 +                Throw("cyclestex: unknown instruction %s", op);
 +            }
@@ -3076,7 +3690,33 @@ index 0000000..bf6bb2a
 +        return run(si, active).x();   // a float socket's program ends broadcast (the converter adds gray / avg)
 +    }
 +
++    /// The height's gradient over (u, v) for Mitsuba's ``bumpmap``: the program again 1 cm along dp_du and along dp_dv
++    /// (its position and uv moved together: a world-position, Object or uv pattern all follow), as Cycles' bump takes the
++    /// height's differentials. Three runs of the program, for a bump's height only.
++    Vector2f eval_1_grad(const SurfaceInteraction3f &si, Mask active) const override {
++        MI_MASKED_FUNCTION(ProfilerPhase::TextureEvaluate, active);
++        Float h0 = run(si, active).x();
++        // a step near a pixel's footprint on a wall a few metres away (1.5 mm made a brick edge's slope near vertical: black)
++        Float eu = 1e-2f / dr::maximum(dr::norm(si.dp_du), 1e-6f), ev = 1e-2f / dr::maximum(dr::norm(si.dp_dv), 1e-6f);
++        SurfaceInteraction3f su(si), sv(si);
++        su.p = dr::fmadd(si.dp_du, eu, si.p);
++        su.uv.x() += eu;
++        sv.p = dr::fmadd(si.dp_dv, ev, si.p);
++        sv.uv.y() += ev;
++        Float hu = run(su, active).x(), hv = run(sv, active).x();
++        Float gu = (hu - h0) / eu * m_bump_distance, gv = (hv - h0) / ev * m_bump_distance;   // metres of height per uv
++        if (m_bump_strength >= 1.f)
++            return Vector2f(gu, gv);
++        // Cycles' Bump: the bumped normal mixed with the surface's by Strength, n' = normalize(s n_b + (1 - s) n); as a
++        // slope: tan' = s g / ((1 - s) sqrt(1 + g^2) + s), g the slope per metre (a strength under 1 caps how far it tilts)
++        Float mu = gu / dr::maximum(dr::norm(si.dp_du), 1e-6f), mv = gv / dr::maximum(dr::norm(si.dp_dv), 1e-6f);
++        float st = std::max(m_bump_strength, 0.f);
++        Float k = st / ((1.f - st) * dr::sqrt(1.f + mu * mu + mv * mv) + st);
++        return Vector2f(k * gu, k * gv);
++    }
++
 +    Float mean() const override { return Float(m_mean); }
++    ScalarFloat m_bump_strength = 1.f, m_bump_distance = 1.f;   // a Bump node's Strength and Distance (eval_1_grad)
 +    bool is_spatially_varying() const override { return true; }
 +
 +    std::string to_string() const override {
@@ -3095,8 +3735,39 @@ index 0000000..bf6bb2a
 +    int m_n_ramps = 0;
 +    ScalarFloat m_mean = .5f;
 +
-+    MI_TRAVERSE_CB(Texture, m_img[0], m_img[1], m_img[2], m_img[3], m_img[4], m_img[5], m_img[6], m_img[7], m_preview,
-+                   m_ramps)
++    /// A named texture is one of the scene's own (a top-level ``ctex_img_k``, a preview by ``<ref>``): the scene traverses
++    /// it already, and a frozen function's input reached again by another path is copied. Every program sharing an image
++    /// copied it once more (PH56: past 20 GB of GPU memory at its first recording); only inline textures are traversed here.
++    static bool scene_level(const Texture *t) {
++        if (!t)
++            return true;
++        std::string_view id = t->id();
++        return !id.empty() && !string::starts_with(id, "_unnamed_");
++    }
++
++    void traverse_1_cb_ro(void *payload, drjit::detail::traverse_callback_ro fn) const override {
++        if (!jit_flag(JitFlag::EnableObjectTraversal))
++            return;
++        Texture::traverse_1_cb_ro(payload, fn);
++        for (size_t k = 0; k < MaxImages; ++k)
++            if (!scene_level(m_img[k].get()))
++                drjit::traverse_1_fn_ro(m_img[k], payload, fn);
++        if (!scene_level(m_preview.get()))
++            drjit::traverse_1_fn_ro(m_preview, payload, fn);
++        drjit::traverse_1_fn_ro(m_ramps, payload, fn);
++    }
++
++    void traverse_1_cb_rw(void *payload, drjit::detail::traverse_callback_rw fn) override {
++        if (!jit_flag(JitFlag::EnableObjectTraversal))
++            return;
++        Texture::traverse_1_cb_rw(payload, fn);
++        for (size_t k = 0; k < MaxImages; ++k)
++            if (!scene_level(m_img[k].get()))
++                drjit::traverse_1_fn_rw(m_img[k], payload, fn);
++        if (!scene_level(m_preview.get()))
++            drjit::traverse_1_fn_rw(m_preview, payload, fn);
++        drjit::traverse_1_fn_rw(m_ramps, payload, fn);
++    }
 +};
 +
 +MI_EXPORT_PLUGIN(CyclesTexture)

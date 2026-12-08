@@ -2311,6 +2311,19 @@ def make_handler(session: Session, token: str | None = None, robot=None):
                     if st.get("done") and st.get("has_frame") and st.get("frame_id") is not None and st.get("render_mode") not in ONE_IMAGE:
                         session.maybe_thumb(st["scene"], st["frame_id"])
                     return self._json(200, st)
+                if parts == ["api", "server_last"]:   # the render server's last view (Model state, read only): what and its doing
+                    out = session._client()._json("/v1/last")
+                    try:   # what the server holds now, and how far its current job is (a recording's percent)
+                        st = session._client().status()
+                        out["resident"] = st.get("resident")
+                        out["converting"] = st.get("converting")
+                        out["activity"] = st.get("activity") or out.get("activity")
+                    except Exception:  # noqa: BLE001 - the last view alone
+                        pass
+                    return self._json(200, out)
+                if parts == ["api", "server_last.jpg"]:
+                    body, _ = session._client()._request("GET", "/v1/last.jpg")
+                    return self._send(200, body, "image/jpeg", {"Cache-Control": "no-store"})
                 if parts == ["api", "thumb"]:  # the gallery's picture of a scene (404: the page draws initials)
                     pic = session.thumb(q["scene"])
                     if pic is None:

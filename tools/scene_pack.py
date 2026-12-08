@@ -102,6 +102,27 @@ def is_flat(P, N, F) -> bool:
     return all(float(np.einsum("ij,ij->i", N[F[ok, c]], fn).min()) > 0.999999 for c in range(3))
 
 
+_BSDF_TAG = re.compile(r'<(/?)bsdf\b[^>]*?(/?)>')
+_TOP_BSDF = re.compile(r'\n  <bsdf (?:id="([^"]+)" type="\w+"|type="\w+" id="([^"]+)")>')
+
+
+def top_level_bsdfs(text: str) -> dict[str, str]:
+    """The scene's named top-level BSDFs, id -> text, each to its matching </bsdf> (by nesting, not indentation: the
+    converter's program BSDFs close at deeper indents, and a match to the next two-space </bsdf> swallowed the BSDFs after
+    it, so their meshes lost the UVs their programs read: GEN_cafeP_minimal's leaf card came out uniform)."""
+    out = {}
+    for m in _TOP_BSDF.finditer(text):
+        depth, pos = 0, m.start() + 1
+        for tag in _BSDF_TAG.finditer(text, pos):
+            if tag.group(2):        # <bsdf ... />
+                continue
+            depth += -1 if tag.group(1) else 1
+            if depth == 0:
+                out[m.group(1) or m.group(2)] = text[m.start():tag.end()]
+                break
+    return out
+
+
 def uses_uv(bsdf_text: str) -> bool:
     return ('type="bitmap"' in bsdf_text or 'type="packtex"' in bsdf_text or '<ref name="img' in bsdf_text
             or bool(re.search(r'name="program" value="[^"]*(?:^|;|")(?:uv|img)\b', bsdf_text))
@@ -117,8 +138,7 @@ def pack_scene(scene_dir: Path, level: int = 3, remove: bool = False) -> dict:
     texts = [f.read_text() for f in sorted(scene_dir.glob("*.xml"))]
     top_bsdf = {}
     for t in texts:
-        for m in re.finditer(r'\n  <bsdf (?:id="([^"]+)" type="\w+"|type="\w+" id="([^"]+)")>.*?\n  </bsdf>', t, re.S):
-            top_bsdf[m.group(1) or m.group(2)] = m.group(0)
+        top_bsdf.update(top_level_bsdfs(t))
     mesh_ok: dict[str, bool] = {}
     mesh_uv: dict[str, bool] = {}
     images: set[str] = set()
@@ -139,64 +159,76 @@ def pack_scene(scene_dir: Path, level: int = 3, remove: bool = False) -> dict:
     entries, stats = {}, {"meshes": 0, "mesh_files_skipped": 0, "flat": 0, "no_uv": 0, "images": 0, "jpeg": 0, "bytes_before": 0}
     cctx = zstandard.ZstdCompressor(level=level, threads=-1)
     tmp = scene_dir / (scenepack.PACK + ".tmp")
-    with open(tmp, "wb") as out:
-        out.write(scenepack.MAGIC)
+    try:
+        with open(tmp, "wb") as out:
+            out.write(scenepack.MAGIC)
 
-        def put(key: str, blob: bytes, raw: int, **meta) -> None:
-            entries[key] = {"offset": out.tell(), "size": len(blob), "raw": raw, **meta}
-            out.write(blob)
+            def put(key: str, blob: bytes, raw: int, **meta) -> None:
+                entries[key] = {"offset": out.tell(), "size": len(blob), "raw": raw, **meta}
+                out.write(blob)
 
-        for f in sorted(mesh_ok):
-            path = scene_dir / f
-            arrays = read_ply(path) if mesh_ok[f] and path.is_file() else None
-            attrs = []
-            if arrays is None and mesh_ok[f] and path.is_file():   # further vertex attributes: through Mitsuba's loader
-                full = read_ply_mitsuba(path)
-                if full is not None:
-                    arrays, attrs = full[:4], full[4]
-                    stats["with_attributes"] = stats.get("with_attributes", 0) + 1
-            if arrays is None:
-                stats["mesh_files_skipped"] += 1
-                continue
-            P, N, UV, F = arrays
-            flat = N is not None and is_flat(P, N, F)
-            if flat:
-                N = None
-                stats["flat"] += 1
-            if UV is not None and not mesh_uv[f]:
-                UV = None
-                stats["no_uv"] += 1
-            raw = b"".join(np.ascontiguousarray(a, dtype=d).tobytes() for a, d in ((P, "<f4"), (N, "<f4"), (UV, "<f4"), (F, "<u4")) if a is not None)
-            raw += b"".join(np.ascontiguousarray(a, dtype="<f4").tobytes() for _, _, a in attrs)
-            put(f, cctx.compress(raw), len(raw), kind="mesh", vertices=len(P), faces=len(F), normals=N is not None,
-                uvs=UV is not None, flat=bool(flat), attrs=[[k, int(n)] for k, n, _ in attrs])
-            stats["meshes"] += 1
-            stats["bytes_before"] += path.stat().st_size
-        for f in sorted(images):
-            path = scene_dir / f
-            ext = path.suffix.lower()
-            if not path.is_file() or ext not in (".png", ".jpg", ".jpeg"):
-                continue
-            if ext == ".png":
-                im = Image.open(path)
-                if im.mode not in ("L", "LA", "RGB", "RGBA", "I;16", "I"):
+            for f in sorted(mesh_ok):
+                path = scene_dir / f
+                arrays = read_ply(path) if mesh_ok[f] and path.is_file() else None
+                attrs = []
+                if arrays is None and mesh_ok[f] and path.is_file():   # further vertex attributes: through Mitsuba's loader
+                    full = read_ply_mitsuba(path)
+                    if full is not None:
+                        arrays, attrs = full[:4], full[4]
+                        stats["with_attributes"] = stats.get("with_attributes", 0) + 1
+                if arrays is None:
+                    stats["mesh_files_skipped"] += 1
                     continue
-                a = np.asarray(im)
-                if im.mode in ("I", "I;16"):
-                    if a.min() < 0 or a.max() > 65535:
+                P, N, UV, F = arrays
+                flat = N is not None and is_flat(P, N, F)
+                if flat:
+                    N = None
+                    stats["flat"] += 1
+                if UV is not None and not mesh_uv[f]:
+                    UV = None
+                    stats["no_uv"] += 1
+                raw = b"".join(np.ascontiguousarray(a, dtype=d).tobytes() for a, d in ((P, "<f4"), (N, "<f4"), (UV, "<f4"), (F, "<u4")) if a is not None)
+                raw += b"".join(np.ascontiguousarray(a, dtype="<f4").tobytes() for _, _, a in attrs)
+                put(f, cctx.compress(raw), len(raw), kind="mesh", vertices=len(P), faces=len(F), normals=N is not None,
+                    uvs=UV is not None, flat=bool(flat), attrs=[[k, int(n)] for k, n, _ in attrs])
+                stats["meshes"] += 1
+                stats["bytes_before"] += path.stat().st_size
+            for f in sorted(images):
+                path = scene_dir / f
+                ext = path.suffix.lower()
+                if not path.is_file() or ext not in (".png", ".jpg", ".jpeg"):
+                    continue
+                if ext == ".png":
+                    try:
+                        im = Image.open(path)
+                    except (OSError, ValueError):   # not a PNG inside (the converter's EXR under .png: PH24): left as a file
+                        stats["unreadable_images"] = stats.get("unreadable_images", 0) + 1
                         continue
-                    a = a.astype("<u2")
-                raw = np.ascontiguousarray(a).tobytes()
-                put(f, cctx.compress(raw), len(raw), kind="image", dtype=a.dtype.str, shape=list(a.shape), srgb=True)
-                stats["images"] += 1
-            else:
-                blob = path.read_bytes()
-                with Image.open(path) as im:
-                    w, h, bands = im.size[0], im.size[1], len(im.getbands())
-                put(f, blob, w * h * bands, kind="jpeg", srgb=True)
-                stats["jpeg"] += 1
-            stats["bytes_before"] += path.stat().st_size
-        size = out.tell()
+                    if im.mode not in ("L", "LA", "RGB", "RGBA", "I;16", "I"):
+                        continue
+                    a = np.asarray(im)
+                    if im.mode in ("I", "I;16"):
+                        if a.min() < 0 or a.max() > 65535:
+                            continue
+                        a = a.astype("<u2")
+                    raw = np.ascontiguousarray(a).tobytes()
+                    put(f, cctx.compress(raw), len(raw), kind="image", dtype=a.dtype.str, shape=list(a.shape), srgb=True)
+                    stats["images"] += 1
+                else:
+                    blob = path.read_bytes()
+                    try:
+                        with Image.open(path) as im:
+                            w, h, bands = im.size[0], im.size[1], len(im.getbands())
+                    except (OSError, ValueError):
+                        stats["unreadable_images"] = stats.get("unreadable_images", 0) + 1
+                        continue
+                    put(f, blob, w * h * bands, kind="jpeg", srgb=True)
+                    stats["jpeg"] += 1
+                stats["bytes_before"] += path.stat().st_size
+            size = out.tell()
+    except BaseException:   # no half-written pack left behind (nine stale scene.pack.tmp on 12-05)
+        tmp.unlink(missing_ok=True)
+        raise
     tmp.replace(scene_dir / scenepack.PACK)
     (scene_dir / scenepack.INDEX).write_text(json.dumps({"version": 1, "size": size, "entries": entries}, separators=(",", ":")))
     stats.update(pack_bytes=size, seconds=round(time.time() - t0, 1))

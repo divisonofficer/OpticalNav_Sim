@@ -83,7 +83,8 @@ BODY_ATTRIBUTE = "vertex_body"
 MERGED_FILE = re.compile(r"merged_[0-9a-f]{20}\.ply$")
 # ids the server finds shapes by (lights and their groups, the flash, the dataset's mirrors and glass walls, robot bodies)
 PROTECTED_PREFIXES = ("light_", server.HIDDEN_LIGHT_PREFIX, server.HIDDEN_SPEC_PREFIX, server.FILL_PREFIX,
-                      server.ASSIST_PREFIX, "mirror_auto_", "glass_auto_", body_models.BODY_PREFIX)
+                      server.ASSIST_PREFIX, "mirror_auto_", "glass_auto_", body_models.BODY_PREFIX,
+                      server.SHADOW_PASS_PREFIX)
 MESH_TYPES = ("ply", "obj")
 FLAGS = ("face_normals", "flip_normals")  # shape properties a merged shape keeps as they are
 STANDARD_KEYS = ("faces", "vertex_positions", "vertex_normals", "vertex_texcoords", "silhouette_sampling_weight")

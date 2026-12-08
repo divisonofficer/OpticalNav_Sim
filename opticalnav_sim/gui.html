@@ -439,6 +439,7 @@ dialog#help::backdrop { background: rgba(5, 8, 10, .62); }
     <div class="tabsets"><div class="tabs" role="group" aria-label="왼쪽 화면 대역" data-pane="a" data-kind="band"></div><div class="tabs" role="group" aria-label="왼쪽 화면 보기" data-pane="a" data-kind="view"></div><div class="tabs" role="group" aria-label="왼쪽 화면 채널 무관 (AOV)" data-pane="a" data-kind="aov"></div></div>
     <div class="frame-wrap"><div class="frame" id="frame-a">
       <img id="img-a" alt="현재 시점">
+      <div id="watch-note" class="place-hint" hidden></div>
       <img class="overlay" id="filtmask-a" alt="" hidden>
       <img class="overlay" id="selmask-a" alt="" hidden>
       <svg class="overlay" id="place-a" preserveAspectRatio="xMidYMid meet" hidden></svg>
@@ -906,7 +907,7 @@ function connect() {
   ws.onopen = () => {
     showError("");
     subscribe();
-    if (!S.started) send("/api/start", { scene: startScene() }, "첫 프레임");
+    if (!S.started) watchServer();   // a page that connects only reads: the render server's state, no scene started
   };
   ws.onmessage = (ev) => {
     if (typeof ev.data !== "string") return showPane(ev.data);
@@ -929,6 +930,34 @@ function connect() {
 }
 // after a restart, start where the render server already has a scene loaded (a load costs 1–2 min), not
 // with whatever an old tab's menu still shows
+// Model -> view, read only: until someone here starts a scene, the pane shows the render server's last picture (whoever
+// asked for it: a batch test, a script) and what the server is doing. Connecting or reloading never loads a scene.
+let watchTimer = null;
+async function watchServer() {
+  if (watchTimer) return;
+  const tick = async () => {
+    if (S && S.started) { clearInterval(watchTimer); watchTimer = null; $("watch-note").hidden = true; return; }
+    try {
+      const st = await api("/api/server_last");
+      const act = st.activity || {};
+      const L = st.last;
+      const pr = act.progress || {};
+      const held = (st.resident || []).map(r => r[0]).filter((v, i, a) => a.indexOf(v) === i).join(", ") || "없음";
+      const doing = act.what ? `서버: ${act.what} ${Math.round(act.elapsed_s || 0)} s${pr.percent != null ? " (" + pr.percent + "%)" : ""}` : "서버: 대기";
+      const conv = Object.keys(st.converting || {}).length ? ` · 변환 중: ${Object.keys(st.converting).join(", ")}` : "";
+      const shown = L ? `${L.scan} · ${L.width}x${L.height} · ${L.spp} spp${L.denoise ? " · 디노이즈" : ""} · ${Math.round(Date.now() / 1000 - L.time)} s 전` : "아직 렌더 없음";
+      $("watch-note").textContent = `관찰 중 · 서버 장면: ${held}${conv} · ${doing} · 마지막 렌더: ${shown}`;
+      // the scene menu shows what the server holds (set, not chosen: no change event, nothing is started)
+      const first = (st.resident || [])[0];
+      if (first && $("scene").value !== first[0] && [...$("scene").options].some(o => o.value === first[0])) $("scene").value = first[0];
+      if (first) $("scene-open-name").textContent = sceneLabel(first[0]) + " (서버)";
+      $("watch-note").hidden = false;
+      if (L && L.seq !== watchServer.seq) { watchServer.seq = L.seq; $("img-a").src = "/api/server_last.jpg?seq=" + L.seq; }
+    } catch (e) { $("watch-note").textContent = "관찰 중 — 렌더 서버 응답 없음"; $("watch-note").hidden = false; }
+  };
+  watchTimer = setInterval(tick, 1000);
+  tick();
+}
 function startScene() {
   const sc = (S && S.default_scene) || $("scene").value;
   if ($("scene").value !== sc) $("scene").value = sc;
@@ -1161,7 +1190,7 @@ function apply(st) {
   if (document.activeElement !== $("showsel")) $("showsel").checked = S.show_selection !== false;
   if (document.activeElement !== $("filtop")) { $("filtop").value = Math.round(100 * (S.filter_opacity ?? 0.45)); $("filtop-v").textContent = `${$("filtop").value}%`; }
   if (expCam() === "editor" && document.activeElement !== $("ev-auto")) $("ev-auto").checked = !!S.auto_exposure;
-  if (!S.started) { if (!pending && ws && ws.readyState === WebSocket.OPEN) send("/api/start", { scene: startScene() }, "첫 프레임"); return; }  // GUI server restarted
+  if (!S.started) { watchServer(); return; }  // nothing started here (a restart): show what the render server does, start nothing
   showOpening();
   syncSceneButton();
   // a render's error, else a .blend that failed to open (showOpening said so; this line used to clear it at once)
