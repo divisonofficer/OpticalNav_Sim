@@ -5969,9 +5969,16 @@ def main() -> int:
                          "synchronises the GPU every view, so views no longer overlap; use it for measurements")
     ap.add_argument("--token", default=os.environ.get("OPTICALNAV_SIM_TOKEN"),
                     help="require 'Authorization: Bearer <token>' (default $OPTICALNAV_SIM_TOKEN)")
+    ap.add_argument("--allow-no-token", action="store_true",
+                    default=os.environ.get("OPTICALNAV_SIM_ALLOW_NO_TOKEN") == "1",
+                    help="listen beyond localhost without a token: anyone who can reach the port can render, convert a .blend "
+                         "by path and free the GPU. Only on a network you trust (default $OPTICALNAV_SIM_ALLOW_NO_TOKEN=1)")
     args = ap.parse_args()
     if args.host not in ("127.0.0.1", "localhost", "::1") and not args.token:
-        raise SystemExit("refusing to listen beyond localhost without --token (HTTP has no other access control)")
+        if not args.allow_no_token:
+            raise SystemExit("refusing to listen beyond localhost without --token (HTTP has no other access control); "
+                             "--allow-no-token on a network you trust")
+        print(f"[server] WARNING: listening on {args.host} with no token: every host that reaches the port may use the server", flush=True)
     modes = tuple(m.strip() for m in args.modes.split(",") if m.strip())
     if not modes or any(m not in MODE_VARIANTS for m in modes):
         raise SystemExit(f"--modes must name polar and/or rgb, got {args.modes!r}")
