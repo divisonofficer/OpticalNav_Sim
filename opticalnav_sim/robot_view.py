@@ -124,9 +124,9 @@ def _jpeg(image: np.ndarray, quality: int = 82) -> bytes:
 
 class RobotSession:
     def __init__(self, server_url: str | None = None, calibration: str | None = None, client=None, config: str | None = None,
-                 remember: bool = False):
+                 remember: bool = False, token: str | None = None):
         from .hw import config as robot_config
-        self.server_url, self.client = server_url, client
+        self.server_url, self.client, self.token = server_url, client, token
         self.remember = bool(remember)   # PREFS read and written (the viewer's robot; not a script's or a test's)
         self.calibration = calibration or os.environ.get("OPTICALNAV_RIG_CALIBRATION")
         # the robot as the viewer last had it (PREFS: its configuration, rig and sensors' settings), unless one is named
@@ -243,6 +243,34 @@ class RobotSession:
         eye = tuple(float(v) for v in eye)
         return self._start(scene, lambda run, sc: self._build(run, sc, eye, float(heading), float(elevation)))
 
+    def place_free(self, scene: str, x: float, y: float, yaw_deg: float, floor_z: float | None = None,
+                   eye_z: float | None = None) -> dict:
+        """``place`` where the floor height is not known (a script's request: x, y and a yaw). The floor under (x, y) is found
+        on the robot's own thread from the scene's files, seen from a camera's height: ``eye_z`` (a camera standing there), else
+        the scene's first start pose's height and then higher in steps of half a metre (a floor above that start pose's);
+        failing that, by a ray down through the render server."""
+        if floor_z is not None:
+            return self.place(scene, x, y, floor_z, yaw_deg)
+        from .hw.transform import pose2d
+
+        def build(run: int, sc: str) -> None:
+            from . import groundmap
+            self._say("바닥 높이 찾는 중")
+            world = self._world(sc)
+            folder = Path(str(world.meta.get("scene_dir") or ""))
+            spawn = (world.meta.get("spawn") or [{"position": [0.0, 0.0, 1.5]}])[0]["position"][2]
+            z = None
+            if (folder / "base.xml").is_file():
+                for h in ([float(eye_z)] if eye_z is not None else [float(spawn) + 0.5 * k for k in range(9)]):
+                    gm = groundmap.floor_probe(folder, (float(x), float(y), h), (0.0, 0.0))
+                    z = None if gm is None else groundmap.floor_under(gm, float(x), float(y))
+                    if z is not None:
+                        break
+            if z is None:
+                z = float(world.on_floor(float(x), float(y), float(yaw_deg)).xyz[2])
+            self._build_at(run, sc, pose2d(float(x), float(y), float(z), float(yaw_deg)), self.PLACE_SHIFT_M)
+        return self._start(scene, build)
+
     PLACE_SHIFT_M = 0.75   # a placed robot is nudged at most this far to a clear spot (a spawn in front of the camera: 6 m)
 
     def place(self, scene: str, x: float, y: float, floor_z: float, yaw_deg: float) -> dict:
@@ -334,8 +362,10 @@ class RobotSession:
     def _world(self, scene: str):
         from . import hw
         self._say("렌더 서버에 연결하는 중")
-        return hw.SimWorld(self.server_url, scene=scene, spp=16) if self.client is None else \
-            hw.SimWorld(scene=scene, spp=16, client=self.client)
+        if self.client is not None:
+            return hw.SimWorld(scene=scene, spp=16, client=self.client)
+        from .client import RenderClient
+        return hw.SimWorld(scene=scene, spp=16, client=RenderClient(self.server_url, token=self.token))
 
     def _build_at(self, run: int, scene: str, pose, shift: float = 6.0) -> None:
         """The robot at a pose another stood at (or a click put it)."""
@@ -592,6 +622,27 @@ class RobotSession:
                 raise ValueError(f"no sensor {name!r} on this robot")
             return self._settings_of(name, actor, mode)
 
+    def _render_size(self, name: str) -> list | None:   # (under the lock)
+        """The size the render server records a freeze for: the pinhole image that holds the camera's lens (hw.optics.render_plan),
+        larger than the picture the camera makes (a 720 x 464 picture of the HDR camera renders at 844 x 530)."""
+        actor = self.sensors.get(name)
+        spec = getattr(actor, "spec", None)
+        size = getattr(spec, "image_size", None)
+        try:
+            if not callable(size):
+                return None
+            picture = tuple(int(v) for v in size())
+            if not hasattr(spec, "intrinsics"):
+                return list(picture)
+            plans = self.__dict__.setdefault("_plan_sizes", {})
+            if (name, picture) not in plans:
+                from .hw import optics
+                plan = optics.render_plan(spec.intrinsics())
+                plans[(name, picture)] = [int(plan.width), int(plan.height)]
+            return plans[(name, picture)]
+        except Exception:  # noqa: BLE001 - a sensor without a camera's picture size
+            return None
+
     def _settings_of(self, name: str, actor, mode: str | None) -> dict:   # (under the lock)
         spec = actor.spec
         default = {"pass_spp": 16, "target_spp": (1024 if mode == "rgb" and not spec.polarized else 256), "accumulate": True,
@@ -838,7 +889,7 @@ class RobotSession:
             if self.client is not None:
                 return None   # the world's own (in-process) client
             if getattr(local, "client", None) is None:
-                local.client = RenderClient(self.server_url)
+                local.client = RenderClient(self.server_url, token=self.token)
             return local.client
         try:
             while self._alive(run):
@@ -1074,7 +1125,9 @@ class RobotSession:
                                               self.camera_mode(bool(getattr(self.sensors[listed["name"]].spec, "polarized", False))))
                                 if listed["name"] in self.sensors else {},
                                 **{k: v for k, v in self.frames.get(listed["name"], {}).items() if k not in ("jpeg", "look", "at", "cloud", "pose", "xyz", "size")},
-                                "points": bool(self.frames.get(listed["name"], {}).get("cloud"))}
+                                "points": bool(self.frames.get(listed["name"], {}).get("cloud")),
+                                # the picture's size the sensor asks the server for: which freeze recording is its own
+                                "render_size": self._render_size(listed["name"])}
                                for listed in self.config.sensors()] if self.robot is not None else []}
             robot = self.robot
             if robot is None:

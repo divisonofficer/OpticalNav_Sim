@@ -1,0 +1,135 @@
+# VLN 에이전트 서버에서 OpticalNav 시뮬레이터 호출하기
+
+에이전트 서버가 시뮬레이터에 요청하는 데 필요한 것만 적었습니다. 에피소드, 지시문, 성공 판정은 시뮬레이터가 아니라 에이전트 서버 쪽 일입니다. 시뮬레이터는 "이 장면에서 이 카메라로 찍은 이미지"만 돌려줍니다.
+
+## 1. 접속
+
+- 렌더 서버는 HTTP이고 기본 포트는 `18770`입니다. 한 GPU에 서버 하나이고, 요청은 **한 번에 하나씩** 처리됩니다. 에이전트가 여러 개여도 한 요청에 `views`를 묶어 보내거나 순서대로 보내야 합니다.
+- 서버는 기본적으로 `127.0.0.1`에서만 받습니다. 다른 기계(같은 공유기 안의 에이전트 서버)에서 부르려면 `--host 0.0.0.0`으로 띄웁니다. 두 가지 방식이 있습니다.
+
+  ```bash
+  # 신뢰하는 망(집, 연구실)에서 토큰 없이: 그 망의 누구나 이 서버를 쓸 수 있음
+  python -m opticalnav_sim.server ... --host 0.0.0.0 --port 18770 --allow-no-token
+  # 토큰을 걸기: 호출하는 쪽이 Authorization: Bearer <비밀값> 헤더를 붙임
+  OPTICALNAV_SIM_TOKEN=<비밀값> python -m opticalnav_sim.server ... --host 0.0.0.0 --port 18770
+  ```
+
+  토큰 없이 열면 렌더뿐 아니라 `/v1/blend`(경로를 준 `.blend` 변환), `/v1/gpu/free`, `/v1/physics/refresh`도 열립니다. 토큰은 암호화되지 않으니 믿을 수 없는 망에서는 SSH 터널(`ssh -L 18770:127.0.0.1:18770 <gpu-host>`)을 쓰세요.
+- **서버가 WSL2의 NAT 모드에서 돌면 `--host 0.0.0.0`만으로는 다른 PC가 닿지 못합니다.** Windows 쪽에서 `.wslconfig`의 `[wsl2]`에 `networkingMode=mirrored`를 넣고 WSL을 재시작하거나, `netsh interface portproxy`로 18770 포트를 WSL 주소로 넘기고 방화벽을 열어야 합니다.
+- **Tailscale을 쓰면 서버 설정을 건드리지 않아도 됩니다.** 서버는 `127.0.0.1` 그대로 두고, 서버가 있는 Windows PC에서 Tailscale이 18770 포트를 tailnet으로 내보내게 합니다. WSL의 localhost 전달 기능이 서버까지 이어 주고, tailnet 구간은 WireGuard로 암호화되어 토큰이 필요 없습니다.
+
+  ```powershell
+  tailscale serve --bg --tcp 18770 tcp://localhost:18770
+  ```
+
+  이 서버(PC `desktop-00cl6bd`)는 이미 이렇게 설정되어 있어, 같은 tailnet의 에이전트 PC는 아래 주소로 부릅니다(이 PC에서 응답 확인, 2026-12-08).
+
+  ```
+  http://100.97.123.73:18770          # 또는 http://desktop-00cl6bd.tail4a062a.ts.net:18770
+  ```
+
+  주소를 코드에 박지 말고 환경변수로 받으세요: `OPTICALNAV_SIM_URL=http://100.97.123.73:18770` (`RenderClient()`가 이 변수를 읽습니다). 서버 PC가 바뀌면 이 주소도 바뀝니다. 같은 tailnet의 다른 기기도 접근할 수 있으니 막으려면 Tailscale ACL로 제한하세요. 확인: `curl $OPTICALNAV_SIM_URL/v1/status`.
+- 호출하는 쪽에 필요한 것은 Python과 numpy뿐입니다. [`opticalnav_sim/client.py`](../opticalnav_sim/client.py)(표준 라이브러리 + numpy)의 `RenderClient`를 복사하거나 `pip install -e .`로 쓰면 됩니다.
+
+## 2. 엔드포인트
+
+| 엔드포인트 | 용도 |
+|---|---|
+| `GET /v1/status` | 서버가 지금 하는 일(장면 로드, 커널 녹화, 렌더). 첫 요청이 오래 걸릴 때 확인 |
+| `GET /v1/scans` | 쓸 수 있는 장면 id (`blend_GEN_…`, `blend_REF_…` 등) |
+| `GET /v1/blends` | 변환 가능한 `.blend` 목록 (`id`, `path`, `ready`) |
+| `POST /v1/blend` | `{"id": …}`: 변환을 한 번 하고 장면을 연다. `{"scan", "variants"}`를 돌려줌 |
+| `GET /v1/scans/<scan>/meta` | 카메라 장비, 시작 위치(`spawn`), 좌표 변환(`blend.origin_offset`), 사용 가능한 `variants_available` |
+| `GET /v1/scans/<scan>/connectivity` | 이동 그래프. **`.blend`에서 온 장면에는 없고 오류를 돌려줍니다** |
+| `POST /v1/render` | 이미지를 렌더 (아래) |
+| `POST /v1/denoise` | 이미 찍은 이미지를 서버의 OptiX 디노이저로 처리 |
+| `/v1/robot/*` | 서버가 가진 로봇 하나: 스폰, 센서와 카메라 화면, 주행 (6절) |
+
+오류는 `{"error": "…"}`와 HTTP 오류 코드로 옵니다.
+
+## 3. 렌더 요청
+
+`POST /v1/render`, 본문 `{"views": [...], "stokes_dtype": "float16", "format": "raw"}`. 보통은 `RenderClient.render(views)`를 쓰면 됩니다.
+
+```python
+from opticalnav_sim import RenderClient
+import numpy as np
+
+c = RenderClient("http://<서버>:18770", timeout=3 * 3600, token="<비밀값>")
+view = dict(
+    scan="blend_GEN_whA2_packing_46200002", variant="base",
+    camera_to_world=np.eye(4).tolist(),      # 4x4, 아래 4절의 좌표계
+    width=640, height=480, hfov_deg=75.0,
+    spp=128, seed=1, mode="rgb", denoise=True,
+)
+out = c.render([view])[0]
+img = out["radiance"]                        # float, H x W x 3, 선형 RGB
+```
+
+| 필드 | 뜻 |
+|---|---|
+| `scan`, `variant` | 장면 id와 광학 변형 (`base` 또는 `active_polar`, 카메라 플래시) |
+| `camera_to_world` | 4x4, 열 벡터 규약, 카메라는 **−z 방향을 봄**(OpenGL식) |
+| `width`, `height`, `hfov_deg` | 해상도와 가로 시야각 |
+| `spp`, `seed` | 샘플 수와 시드. 128 spp면 한 장이 약 0.5초 |
+| `mode` | `"rgb"`는 `radiance`(선형 RGB), `"polar"`는 `s0`~`s3`(스토크스)를 돌려줌 |
+| `denoise` | OptiX 디노이저 |
+
+여러 `views`를 한 요청에 담으면 결과가 같은 순서로 옵니다. 응답은 NPZ가 아니라 `application/x-opticalnav-arrays`(8바이트 헤더 길이 + JSON 헤더 + 원시 바이트)일 수 있으니 `RenderClient`를 쓰는 편이 안전합니다.
+
+## 4. 좌표계 (가장 틀리기 쉬운 부분)
+
+- **`camera_to_world`는 변환된 장면의 Mitsuba 좌표계**(y가 위)로 줍니다. Blender 좌표 `b`에서 `p = L·b + T`이고 `L = [[1,0,0],[0,0,1],[0,-1,0]]`, `T = (ox, oz, oy)`입니다(`o`는 `meta.blend.origin_offset`). 변환 함수 예: `to_mitsuba` ([views.py](/mnt/d/opticalnav_goldpass/views.py)).
+- **변환기를 고치면 `origin_offset`이 바뀝니다**(이번 주에 장면 틀의 원점을 카메라 기준으로 다시 잡았습니다). 장면 좌표를 에이전트 서버에 저장해 두지 말고, 장면을 열 때마다 `meta`의 `origin_offset`이나 `spawn`을 읽어 쓰세요.
+- `meta.spawn`의 위치와 연결성 그래프는 "상태 좌표계" `(x, −y_dataset, 높이)`, z가 위, heading은 `π − yaw`입니다. 이 좌표계에서 카메라 행렬을 만드는 함수는 [`opticalnav_sim/frames.py`](../opticalnav_sim/frames.py)(`camera_at_position` 등)에 있습니다.
+- `MatterSim` 호환 API(`opticalnav_sim.MatterSim.Simulator`)는 R2R 코드를 그대로 돌리기 위한 것이고 연결성 그래프를 씁니다. `.blend`에서 온 장면에는 그래프가 없으니 이동은 에이전트 서버가 정하고 **카메라 행렬을 직접 보내는 방식**(`RenderClient.render`, 또는 `Simulator.renderCamera`)이 맞습니다. `.blend` 장면에서 `MatterSim`의 `teleport`가 동작하는지는 확인하지 않았습니다.
+
+## 5. 시간과 주의
+
+- **새 장면의 첫 요청은 몇 분 걸립니다**: 장면 로드와 커널 녹화(해상도·spp 조합마다 한 번)로 3~6분, 아직 변환 안 된 `.blend`는 변환에 수 분~30분 이상입니다. 한 번 열린 뒤에는 한 장이 0.5~3초입니다. `timeout`을 길게(수 시간) 주고 `GET /v1/status`로 진행을 확인하세요.
+- **한 장면에서는 해상도와 spp를 고정**하세요. 새 조합을 처음 쓸 때마다 커널을 다시 녹화합니다(수 분).
+- 서버는 장면을 하나만 올려 둡니다(`--max-resident 1`). 장면을 바꿀 때마다 로드를 다시 합니다. 에피소드를 장면별로 묶어서 돌리세요.
+- 뷰어(GUI)는 서버가 올려 둔 장면만 그리고(`resident_only`), 다른 장면이 올라오면 렌더를 멈춥니다. 뷰어가 GPU 장면을 되찾으려 경쟁하지 않지만, 에이전트의 요청은 여전히 올려 둔 장면을 교체합니다. 그래서 에피소드는 장면별로 묶으세요.
+- 에이전트가 여럿이면 요청이 줄을 서서 처리됩니다. 병렬로 부르면 빨라지는 것이 아니라 대기만 늘어납니다.
+- 깊이(depth) 이미지는 이 API로 받을 수 없습니다.
+- 같은 서버의 뷰어(`:18780`)가 같은 장면을 쓰고 있으면 그쪽 화면도 함께 영향을 받습니다. 시험용 요청이 뷰어를 흔들 수 있습니다.
+
+## 6. 로봇 (같은 18770 포트)
+
+로봇은 **렌더 서버가 하나** 가지고 있습니다. 뷰어와 에이전트와 스크립트가 같은 로봇을 보고 조작하는 클라이언트입니다(뷰어 없이도 동작). 로봇의 센서(카메라, LiDAR)는 서버가 직접 렌더합니다.
+
+| 요청 | 뜻 |
+|---|---|
+| `POST /v1/robot/spawn` | `{"scene", "x", "y", "yaw_deg"}` (상태 좌표계, 바닥 높이는 서버가 찾음)와 선택 `"z"`, `"config"`, `"rig"`. 기존 로봇은 치워집니다 |
+| `GET /v1/robot/state` | 센서 목록(`sensors`: 이름, 켜짐, 편광 여부, `render_size`, 마지막 프레임 번호 `seq`)과 로봇(`robot`: 위치, yaw, 속도, 충돌, 바퀴) |
+| `GET /v1/robot/pose?since=<pose_seq>&wait=<s>` | 로봇이 바뀔 때까지 기다리는 long-poll |
+| `POST /v1/robot/sensors` | `{"hdr": true, ...}` 센서를 켜고 끔. **켠 센서만 렌더됩니다** |
+| `GET /v1/robot/frame/<센서>.jpg` | 그 센서의 마지막 화면 (JPEG, 톤·ISP 적용) |
+| `GET /v1/robot/points/<LiDAR>.bin` | LiDAR의 마지막 스캔 |
+| `POST /v1/robot/control` | `{"mode": "ackermann", "linear": 0.5, "steering_deg": 10}`, `{"mode": "twist", "vx", "vy", "wz"}`, `spin`, `lateral`. 약 0.5초 안에 다시 보내지 않으면 멈춥니다 |
+| `POST /v1/robot/sensor_settings` | `{"name", "pass_spp", "target_spp", "scale", ...}` 센서별 렌더 설정 |
+| `POST /v1/robot/despawn` | 로봇을 치움 |
+
+```python
+import json, time, urllib.request
+base = "http://100.97.123.73:18770"
+def call(path, body=None):
+    req = urllib.request.Request(base + path, data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req, timeout=3600).read())
+
+call("/v1/robot/spawn", {"scene": "blend_GEN_brickS_resto_47312901", "x": 2.0, "y": 1.0, "yaw_deg": 0.0})
+call("/v1/robot/sensors", {"hdr": True, "12bit": True})
+while not all(s.get("seq") for s in call("/v1/robot/state")["sensors"] if s["enabled"]):
+    time.sleep(2)                      # 처음에는 장면 로드와 센서 크기마다 커널 녹화로 수 분
+call("/v1/robot/control", {"mode": "twist", "vx": 0.3, "wz": 0.0})   # 계속 보내야 움직입니다
+time.sleep(2)
+jpg = urllib.request.urlopen(base + "/v1/robot/frame/hdr.jpg").read()
+print(call("/v1/robot/state")["robot"])
+```
+
+주의:
+- 로봇은 하나입니다. 다른 클라이언트(뷰어)가 보는 로봇과 같은 것이고, 센서 이름은 `GET /v1/robot/state`의 `sensors[].name`입니다.
+- 로봇의 센서 렌더도 서버의 렌더 줄에 들어가고, 다른 장면에서 스폰하면 서버가 올려 둔 장면이 바뀝니다. 뷰어는 그때 렌더를 멈추고 "이 씬으로 돌아가기"를 보여 줍니다.
+- 센서 프레임은 JPEG입니다. 편광(Stokes)이나 float 원본이 필요하면 `/v1/render`에 카메라 포즈를 직접 보내세요.
+- 주행 녹화(`record`)는 뷰어 쪽 기능이라 이 API에 없습니다.

@@ -45,6 +45,7 @@ from pathlib import Path
 import numpy as np
 
 from . import bodies as body_models, frames, progress, solid_filters, stokes
+from .session_state import SessionError, SessionRecord
 
 MAX_PIXELS = 2048 * 2048
 
@@ -5160,9 +5161,12 @@ class Renderer:
                 far_albedo, far_albedo_m)
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
-    def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None):
+    def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None,
+               only_resident: bool = False):
         """Main-thread half one: queue the views on the GPU. Returns the second half (see submit_pipelined).
-        ``hfovs``: each camera's field of view (several cameras in one batch call); default the key's."""
+        ``hfovs``: each camera's field of view (several cameras in one batch call); default the key's.
+        ``only_resident``: render only if the scene is loaded now (checked here, on the thread that loads and evicts, so
+        no request queued before this one can have swapped it unseen): a viewer asks so, and never takes the GPU back."""
         started = time.perf_counter()
         scan, variant, mode, width, height, hfov, spp, seed, denoise, (lights, env, env_scale, env_rot, bands,
                                                                         flash_band, nir, lighting, mirrors, lamps,
@@ -5173,6 +5177,8 @@ class Renderer:
                                                                         secondary_lod, far_albedo, far_albedo_m) = key
         if renderer == "cycles":  # a Blender process, not a Mitsuba scene: nothing of the path tracer is loaded for it
             return self._cycles_start(key, cams, started - submitted)
+        if only_resident and not any(k[0] == scan for k in self.cache):
+            raise SceneNotResident(scan, [k[0] for k in self.cache])
         if self.mi.variant() != self.variant_of[mode]:
             self.mi.set_variant(self.variant_of[mode])
         unpolarized = mode == "rgb" and self.shared_rgb   # the polarized scene, its integrators without Mueller matrices
@@ -5518,7 +5524,8 @@ class Renderer:
             hfovs = [k[5] for k, _ in checked[i:j]]
             done = self.executor.submit_pipelined(self._start, key, [c for _, c in checked[i:j]],
                                                   time.perf_counter(),
-                                                  any(bool(v.get("depth")) for v in views[i:j]), hfovs).result()
+                                                  any(bool(v.get("depth")) for v in views[i:j]), hfovs,
+                                                  any(bool(v.get("resident_only")) for v in views[i:j])).result()
             outs, kernels, render_s, denoise_s = done() if callable(done) else done  # (see _start: assemble)
             self._keep_last(key, checked[i][1], outs[0] if outs else None, views[i])
             t0 = time.perf_counter()
@@ -5565,7 +5572,17 @@ class Renderer:
         return results[0], timing
 
 
-def make_handler(renderer: Renderer, token: str | None = None):
+class SceneNotResident(RuntimeError):
+    """A render asked ``resident_only`` for a scene the server does not hold (HTTP 409): nothing was loaded."""
+
+    def __init__(self, scan: str, resident: list):
+        super().__init__(f"scene {scan!r} is not resident (resident: {resident}); not loaded because resident_only was set")
+        self.scan, self.resident = scan, resident
+
+
+def make_handler(renderer: Renderer, token: str | None = None, robot=None):
+    """``robot``: a robot_host.RobotHost, the one robot of this server (None: no /v1/robot routes)."""
+    session = SessionRecord()   # the viewer's scene, pose and settings (session_state.py): a record, it loads and renders nothing
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -5613,6 +5630,15 @@ def make_handler(renderer: Renderer, token: str | None = None):
                 if parts == ["v1", "last"]:   # the last view rendered: what it shows (a watching viewer)
                     lv = getattr(renderer, "last_view", None)
                     return self._json(200, {"last": lv["meta"] if lv else None, "activity": ACTIVITY.snapshot()})
+                if parts == ["v1", "session"]:   # ?since=<version>&wait=<s>: the record, once newer than ``since`` (long-poll)
+                    q = dict(urllib.parse.parse_qsl(self.path.partition("?")[2]))
+                    rec = session.get(int(q["since"]) if "since" in q else None, min(float(q.get("wait", "0")), 55.0))
+                    resident = sorted({k[0] for k, _, _ in renderer.served()})
+                    rec["resident"] = resident
+                    # the scene is in the record and the server holds another (or none): a viewer renders nothing then, it
+                    # shows /v1/last and offers to open the scene again
+                    rec["diverged"] = bool(rec["scene"]) and rec["scene"] not in resident
+                    return self._json(200, rec)
                 if parts == ["v1", "last.jpg"]:
                     lv = getattr(renderer, "last_view", None)
                     if not lv:
@@ -5655,8 +5681,17 @@ def make_handler(renderer: Renderer, token: str | None = None):
                     if scene is None:
                         return self._json(404, {"error": "no Solid frame yet"})
                     return self._json(200, scene.pick(int(q["x"]), int(q["y"])))
+                if parts[:2] == ["v1", "robot"] and robot is not None:   # the robot this server owns (robot_host.py)
+                    q = dict(urllib.parse.parse_qsl(self.path.partition("?")[2]))
+                    try:
+                        return robot.get(self, parts[2:], q)
+                    except (KeyError, ValueError, TypeError) as exc:
+                        return self._json(400, {"error": f"{type(exc).__name__}: {exc}"})
+                    except Exception as exc:  # noqa: BLE001
+                        return self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
                 if parts == ["v1", "info"]:
                     return self._json(200, {
+                        "robot": robot is not None,
                         "server": "opticalnav_sim", "mitsuba_variant": renderer.variant,
                         "mitsuba_version": getattr(getattr(renderer, "mi", None), "__version__", None),
                         "modes": renderer.variant_of, "path_nocaustics": renderer.has_nocaustics,
@@ -5747,6 +5782,21 @@ def make_handler(renderer: Renderer, token: str | None = None):
             route = self.path.split("?")[0].rstrip("/")
             if route == "/v1/denoise":
                 return self._denoise_post()
+            if route.startswith("/v1/robot/") and robot is not None:
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length) or b"{}")
+                    return robot.post(self, [p for p in route.split("/") if p][2:], body, renderer.meta)
+                except (KeyError, ValueError, TypeError) as exc:   # (json errors are ValueErrors)
+                    return self._json(400, {"error": f"{type(exc).__name__}: {exc}"})
+                except Exception as exc:  # noqa: BLE001
+                    return self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
+            if route == "/v1/session":   # {"cmd": "open" | "set" | "close", ...}: an explicit command of a viewer (never a render)
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+                    return self._json(200, session.apply(body))
+                except (SessionError, ValueError) as exc:
+                    return self._json(400, {"error": str(exc)})
             if route == "/v1/blend":  # {"id": listed id | "path": file}: convert once, serve, answer the scene id
                 try:
                     body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
@@ -5781,7 +5831,10 @@ def make_handler(renderer: Renderer, token: str | None = None):
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                     body = json.loads(self.rfile.read(length) or b"{}")
-                    return self._json(200, renderer.refresh_physics(str(body["scan"])))
+                    out = renderer.refresh_physics(str(body["scan"]))
+                    if robot is not None:   # the robot standing in it builds its push world again
+                        robot.rebuild_physics(str(body["scan"]))
+                    return self._json(200, out)
                 except Exception as exc:  # noqa: BLE001
                     return self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
             if route != "/v1/render":
@@ -5819,6 +5872,8 @@ def make_handler(renderer: Renderer, token: str | None = None):
                 self._send(200, buf.getvalue(), "application/octet-stream",
                            {"X-Render-Seconds": f"{time.monotonic() - started:.4f}",
                             "X-Render-Timing": json.dumps({k: round(v, 4) for k, v in total.items()})})
+            except SceneNotResident as exc:   # a viewer asked for a scene another client's request has since replaced
+                self._json(409, {"error": str(exc), "scan": exc.scan, "resident": exc.resident})
             except (KeyError, ValueError, TypeError) as exc:
                 self._json(400, {"error": f"{type(exc).__name__}: {exc}"})
             except (BrokenPipeError, ConnectionResetError):  # the client left mid-reply (a viewer restarted)
@@ -5969,6 +6024,13 @@ def main() -> int:
                          "synchronises the GPU every view, so views no longer overlap; use it for measurements")
     ap.add_argument("--token", default=os.environ.get("OPTICALNAV_SIM_TOKEN"),
                     help="require 'Authorization: Bearer <token>' (default $OPTICALNAV_SIM_TOKEN)")
+    ap.add_argument("--robot", default=None,
+                    help="the robot of /v1/robot/*: a registered configuration's name or the path of its robot.yaml (default: "
+                         "$OPTICALNAV_ROBOT or ranger_mini)")
+    ap.add_argument("--rig-calibration", default=os.environ.get("OPTICALNAV_RIG_CALIBRATION"),
+                    help="an OpenCV multi-camera YAML: the robot's cameras' measured intrinsics and mounts "
+                         "(default $OPTICALNAV_RIG_CALIBRATION; without it the datasheet mounts)")
+    ap.add_argument("--no-robot", action="store_true", help="serve no /v1/robot routes")
     ap.add_argument("--allow-no-token", action="store_true",
                     default=os.environ.get("OPTICALNAV_SIM_ALLOW_NO_TOKEN") == "1",
                     help="listen beyond localhost without a token: anyone who can reach the port can render, convert a .blend "
@@ -6019,7 +6081,12 @@ def main() -> int:
         from . import blend_paths
         renderer.blend_moves.update(blend_paths.moves(root))
     # listen first: while --preload loads, /v1/status reports the load's progress and renders wait in the queue
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(renderer, args.token))
+    robot = None
+    if not args.no_robot:
+        from .robot_host import RobotHost
+        host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host   # the robot asks this server as a script would
+        robot = RobotHost(f"http://{host}:{args.port}", args.token, args.rig_calibration, args.robot, modes=sorted(renderer.variant_of))
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(renderer, args.token, robot))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"[serve] http://{args.host}:{args.port}  modes={renderer.variant_of}  shared_rgb={renderer.shared_rgb}  scans={len(renderer.meta)}  "
           f"path_nocaustics={renderer.has_nocaustics}  freeze={renderer.freeze}  "

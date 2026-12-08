@@ -237,6 +237,8 @@ main .pane.drop { outline: 2px dashed var(--accent); outline-offset: -3px; }
 .frame.placing img { cursor: copy; }
 .place-hint { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); background: rgba(14, 19, 22, .82); color: var(--ink);
   font: 12px var(--mono); padding: 5px 10px; border-radius: 6px; pointer-events: none; white-space: nowrap; }
+.session-bar { top: 44px; display: flex; gap: 10px; align-items: center; pointer-events: auto; }
+.session-bar button { font: inherit; padding: 2px 10px; cursor: pointer; }
 .place-hint.bad { color: var(--bad, #ff6b6b); }
 .frame.grid::after { content: ""; position: absolute; inset: 0; pointer-events: none;
   background: linear-gradient(90deg, transparent calc(33.33% - .5px), rgba(255,255,255,.28) calc(33.33% - .5px) calc(33.33% + .5px), transparent calc(33.33% + .5px) calc(66.67% - .5px), rgba(255,255,255,.28) calc(66.67% - .5px) calc(66.67% + .5px), transparent calc(66.67% + .5px)),
@@ -440,6 +442,11 @@ dialog#help::backdrop { background: rgba(5, 8, 10, .62); }
     <div class="frame-wrap"><div class="frame" id="frame-a">
       <img id="img-a" alt="현재 시점">
       <div id="watch-note" class="place-hint" hidden></div>
+      <div id="session-bar" class="place-hint session-bar" hidden>
+        <span id="session-text"></span>
+        <button id="session-resume" type="button" hidden>이 씬으로 돌아가기</button>
+        <button id="session-adopt" type="button" hidden>서버 세션 씬 열기</button>
+      </div>
       <img class="overlay" id="filtmask-a" alt="" hidden>
       <img class="overlay" id="selmask-a" alt="" hidden>
       <svg class="overlay" id="place-a" preserveAspectRatio="xMidYMid meet" hidden></svg>
@@ -907,7 +914,7 @@ function connect() {
   ws.onopen = () => {
     showError("");
     subscribe();
-    if (!S.started) watchServer();   // a page that connects only reads: the render server's state, no scene started
+    if (!S.started || S.diverged) watchServer();   // a page that connects only reads: the render server's state, no scene started
   };
   ws.onmessage = (ev) => {
     if (typeof ev.data !== "string") return showPane(ev.data);
@@ -936,7 +943,7 @@ let watchTimer = null;
 async function watchServer() {
   if (watchTimer) return;
   const tick = async () => {
-    if (S && S.started) { clearInterval(watchTimer); watchTimer = null; $("watch-note").hidden = true; return; }
+    if (S && S.started && !S.diverged) { clearInterval(watchTimer); watchTimer = null; $("watch-note").hidden = true; return; }
     try {
       const st = await api("/api/server_last");
       const act = st.activity || {};
@@ -1108,7 +1115,19 @@ function sensorWaitHtml(sn) {
   }
   if (R && R.message) lines.push(esc(R.message));
   if (R && R.error) lines.push(`<span style="color:var(--bad,#f66)">${esc(R.error)}</span>`);
-  lines.push(`<small>센서 크기마다 처음 한 번 freeze를 기록합니다 (보통 20–30초, 씬을 처음 열 때는 로드·병합이 먼저)</small>`);
+  // which sensor the server is recording for: the recording's picture size (its activity text) against each sensor's own
+  const rec = /^recording[^]*?(\d+)x(\d+)/.exec(act.what || "");
+  if (rec && sn.render_size) {
+    const size = [+rec[1], +rec[2]], same = (o) => o.render_size && o.render_size[0] === size[0] && o.render_size[1] === size[1];
+    const all = ((R && R.sensors) || []).filter((o) => o.enabled !== false);
+    const names = all.filter(same).map((o) => esc(o.label || o.name));
+    if (same(sn)) {
+      lines.unshift(`<b>▶ 지금 이 센서(${size[0]}×${size[1]})의 freeze를 굽는 중</b>` + (names.length > 1 ? ` · 같은 크기라 한 기록을 공유: ${names.join(", ")}` : ""));
+    } else {
+      lines.unshift(`<b>⏳ 이 센서(${sn.render_size[0]}×${sn.render_size[1]})는 차례를 기다리는 중</b> · 지금은 ${size[0]}×${size[1]} 센서를 굽는 중` + (names.length ? `: ${names.join(", ")}` : ""));
+    }
+  }
+  lines.push(`<small>센서 크기마다(그 씬에서 처음 한 번) 커널을 컴파일하며 freeze를 기록합니다: 진행률은 컴파일 중 움직이지 않고, 이 서버의 기록은 2~10분입니다. 서버를 다시 띄우지 않는 동안 같은 크기를 다시 열면 수 초입니다 (씬을 처음 열 때는 로드·병합이 먼저)</small>`);
   return lines.join("<br>");
 }
 function rendererText(r) {
@@ -1117,7 +1136,7 @@ function rendererText(r) {
   const t = `${(r.elapsed_s || 0).toFixed(0)} s`, p = progressText(r.progress);
   if (r.what.startsWith("preparing Cycles")) return `렌더 서버: Cycles GPU 준비 중 ${t} (커널 컴파일·장면 업로드; 커널은 기능 조합마다 처음 한 번 몇 분)`;
   if (r.what.startsWith("loading")) return `렌더 서버: 씬 로드 중 ${t} (${p || r.what.split(" ").slice(1).join(" · ")})`;
-  if (r.what.startsWith("recording")) return `렌더 서버: freeze 기록 중 ${t} (${r.what.replace("recording ", "")}${p ? ` · ${p}` : ""})`;
+  if (r.what.startsWith("recording")) return `렌더 서버: freeze 기록 중 ${t} (${r.what.replace("recording ", "")}${p ? ` · ${p}` : ""})${/codegen|코드/.test(p) || (r.progress && r.progress.stage === "codegen") ? " — 커널 컴파일 단계: 진행률이 안 움직여도 정상(수 분)" : ""}`;
   if (r.what && p) return `렌더 서버: freeze ${t} (${p}; 입력 구조가 바뀌어 다시 기록합니다)`;
   if (r.what) return `렌더 서버: 렌더 중 ${t}`;
   return "";
@@ -1179,6 +1198,19 @@ function showOpening() {  // a .blend being converted: the scene list is rebuilt
     if (openingSeen) { openingSeen = null; fillScenes(S.scene); }
   }
 }
+// the server's session (Model) against this view's scene: said in words, and the one way back is a button
+function showSession() {
+  const rec = S.server_session || {}, bar = $("session-bar");
+  const resume = !!(S.started && S.diverged);
+  const adopt = !!(rec.scene && rec.scene in (S.scans || {}) && (!S.started || rec.scene !== S.scene));
+  bar.hidden = !(resume || adopt);
+  $("session-resume").hidden = !resume;
+  $("session-adopt").hidden = !adopt;
+  if (resume) $("session-text").textContent = `렌더 서버가 다른 씬을 올려 두었습니다 — 이 뷰어(${sceneLabel(S.scene)})는 렌더를 멈추고 서버의 마지막 화면을 보여줍니다.`;
+  else if (adopt) $("session-text").textContent = `서버 세션: ${sceneLabel(rec.scene)}${rec.client ? ` (${rec.client})` : ""}`;
+}
+$("session-resume").onclick = () => api("/api/resume", {}).catch((e) => showError(String(e.message || e)));
+$("session-adopt").onclick = () => api("/api/adopt_session", {}).catch((e) => showError(String(e.message || e)));
 function showError(text) { $("error").hidden = !text; $("error").textContent = text || ""; }
 
 function apply(st) {
@@ -1190,7 +1222,9 @@ function apply(st) {
   if (document.activeElement !== $("showsel")) $("showsel").checked = S.show_selection !== false;
   if (document.activeElement !== $("filtop")) { $("filtop").value = Math.round(100 * (S.filter_opacity ?? 0.45)); $("filtop-v").textContent = `${$("filtop").value}%`; }
   if (expCam() === "editor" && document.activeElement !== $("ev-auto")) $("ev-auto").checked = !!S.auto_exposure;
-  if (!S.started) { watchServer(); return; }  // nothing started here (a restart): show what the render server does, start nothing
+  showSession();
+  if (!S.started || S.diverged) watchServer();  // nothing started here (a restart), or the server holds another scene: show what it does, start nothing
+  if (!S.started) return;
   showOpening();
   syncSceneButton();
   // a render's error, else a .blend that failed to open (showOpening said so; this line used to clear it at once)
@@ -2519,6 +2553,16 @@ function renderRobot() {
   }
   syncSensorList();
   syncExposure();
+  // a sensor window with no robot to show (kept from an earlier session, or the robot is gone): named by the sensor, not by
+  // the editor view's channel it was once (its title said "RGB DoLP"), and it says why it is empty
+  for (const sub of SUBS) {
+    if (sub.kind !== "sensor" || (on && (R.sensors || []).some((x) => x.name === sub.sensor))) continue;
+    $(`simg-${sub.id}`).hidden = true; $(`swait-${sub.id}`).hidden = false; sub.seq = 0;
+    $(`title-${sub.id}`).textContent = sensorLabel(sub.sensor);
+    $(`swait-${sub.id}`).textContent = busy ? "로봇을 준비하는 중…" : "로봇이 없습니다. 오른쪽 로봇 탭에서 스폰하세요.";
+  }
+  const optKey = JSON.stringify(SUBS.map((sub) => sourceOptions(sub)));   // the windows' source menus say the sensors' labels
+  if (optKey !== renderRobot.optKey) { renderRobot.optKey = optKey; syncSources(); }
   for (const sn of R.sensors || []) {
     const mine = SUBS.filter((x) => x.kind === "sensor" && x.sensor === sn.name), box = $(`sensor-on-${sn.name}`);
     if (box && box.checked !== mine.length > 0) box.checked = mine.length > 0;
@@ -2658,7 +2702,8 @@ $("robot-zoom").addEventListener("change", () => { renderRobot(); drawMap(); });
 // the editor's pane or the empty space: a new sub viewer opens with it).
 let SENSOR_LIST = [];   // [{name, label, model}], as the server last gave them
 const SENSOR_MIME = "application/x-opticalnav-sensor";
-const sensorLabel = (name) => (SENSOR_LIST.find((x) => x.name === name) || {}).label || name;
+// a sensor's label: the robot's list, else its configuration's (a sensor window kept from earlier, before a robot stands in the scene)
+const sensorLabel = (name) => (SENSOR_LIST.find((x) => x.name === name) || ((R && R.config && R.config.sensors) || []).find((x) => x.name === name) || {}).label || name;
 function sourceOptions(sub) {
   const have = SENSOR_LIST.map((x) => x.name);
   const names = sub.kind === "sensor" && !have.includes(sub.sensor) ? [...have, sub.sensor] : have;

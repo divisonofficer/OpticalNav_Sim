@@ -424,6 +424,14 @@ class Session:
         self.auto = True                  # accumulate while the camera stays put
         self.error = ""
         self.started = False
+        # The render server holds the scene (Model, /v1/session); this session only reads it. A scene is loaded for this view
+        # only on the user's say (start, resume): ``allow_load`` is that say, until the server has the scene. Without it a
+        # view renders only a scene the server holds ("resident_only"), and when it holds another (a script, the agent
+        # asked) the passes stop, ``denied`` remembers the scene the server refused, and the page offers to take it back.
+        self.allow_load = False
+        self.denied: str | None = None
+        self.server_session: dict = {}   # the server's session record, mirrored (_watch_session)
+        self._posted: dict | None = None  # what this session last told the server
         self.pose: dict = {}
         self.frame_meta: dict = {}
         self.frame_id = 0
@@ -459,6 +467,10 @@ class Session:
         self._loop_thread.start()
         self.renderer: dict = {}          # the render server's /v1/status, refreshed every second
         threading.Thread(target=self._watch_renderer, name="renderer-watch", daemon=True).start()
+        self._outbox: dict | None = None  # the newest thing to tell the server's session record (_post_session)
+        self._outbox_cv = threading.Condition()
+        threading.Thread(target=self._watch_session, name="session-watch", daemon=True).start()
+        threading.Thread(target=self._session_poster, name="session-post", daemon=True).start()
         # the Solid preview drawn here from the scene's files while the engine has nothing to show (_previewer)
         self.engine_live: tuple | None = None   # (scene, renderer) the engine has shown a frame of
         self.preview_gen = -1                    # the camera last previewed
@@ -553,8 +565,26 @@ class Session:
                       "base": ["perturbed", "active_polar"]}.get(self.sim.variant, [])
             self.sim.setVariant(next((v for v in nearer if v in have), have[0]))
         self.trail = []
+        self.allow_load, self.denied = True, None   # the user asked for this scene: the server may load it
         self.sim.newEpisode([scene], [viewpoint], [h], [0.0])
         self._moved()
+        self._post_session("open")
+
+    def resume(self) -> None:
+        """The user took the GPU back for this view's scene (the server held another): render it again, loading it."""
+        if self.view is None:
+            return
+        self.allow_load, self.denied = True, None
+        self._moved()
+
+    def _diverged_locked(self) -> bool:
+        """The render server does not hold this view's scene and nobody here asked it to load it (under ``cv``)."""
+        view, info = self.view, self.renderer or {}
+        if view is None or self.allow_load or view.get("renderer", "path") == "cycles" or not info.get("reachable"):
+            return False
+        if self.denied == view["scan"]:
+            return True
+        return not any(k[0] == view["scan"] for k in info.get("resident", []))
 
     def goto(self, x: float, y: float) -> None:
         """Jump to the graph viewpoint nearest to (x, y), keeping heading."""
@@ -612,6 +642,8 @@ class Session:
         robot.view_source = self._view_now
         robot.viewers = self.viewed_sensors
         robot.editor_pose = lambda: (self.cam_now, self.follow)
+        if getattr(robot, "remote", False):
+            robot.start()   # the server's robot: its pose by long poll, and what this viewer shows sent to it
         threading.Thread(target=self._watch_robot, name="robot-watch", daemon=True).start()
 
     def viewed_sensors(self) -> set:
@@ -673,6 +705,8 @@ class Session:
         robot, options = self.robot, dict(options or {})
         if robot is None:
             raise ValueError("this viewer has no robot")
+        if getattr(robot, "remote", False):
+            raise ValueError(robot.NO_RECORDING)
         if action == "start":
             return robot.log_start()
         if action == "cancel":
@@ -973,8 +1007,11 @@ class Session:
             view["solid_filter"] = sim.solid_filter
         if self.robot is not None:
             if self.robot.scene and self.robot.running and self.robot.scene != scene:  # another scene: the robot stays behind
-                self.robot.despawn()
-                self.follow = None
+                if getattr(self.robot, "remote", False):
+                    self.follow = None   # the server's robot is everyone's: it stays in its scene, this view does not draw it
+                else:
+                    self.robot.despawn()
+                    self.follow = None
             drawn = sim.renderer in ("path", "raster", "solid")   # Cycles draws no robot
             bodies = self.robot.bodies(scene) if drawn else []
             if drawn and not bodies and hasattr(self.robot, "parked_bodies"):   # not placed here (yet): its bodies parked
@@ -1021,6 +1058,7 @@ class Session:
             self.pose = pose
             self.version += 1
             self.cv.notify_all()
+        self._post_session("set")
 
     def render_mode_now(self) -> str:
         """The render server mode a frame asks for: polarization off is the path tracer's unpolarized variant (the preview
@@ -1052,6 +1090,8 @@ class Session:
 
     def _wants_pass(self) -> bool:
         if self.view is None or self.error or self.inflight >= self.depth or not self.render_on or self.editor_view == "solid":
+            return False
+        if self._diverged_locked():   # the server holds another scene: this view loads nothing by itself
             return False
         if self.issued == 0:
             return True
@@ -1104,10 +1144,17 @@ class Session:
             client = self._client()
             # float32: numpy's float32 -> float16 conversion on the server took 20-29 ms a pass (on the HTTP thread,
             # holding the GIL against the render thread); the bytes it saved cost ~3 ms to send on one machine
-            out = client.render([dict(view, seed=int(seed))], "float32")[0]
+            out = client.render([dict(view, seed=int(seed), **({} if self.allow_load else {"resident_only": True}))], "float32")[0]
             timing = dict(getattr(client, "last_timing", {}) or {})
             server_s = float(getattr(client, "last_render_seconds", 0.0) or 0.0)  # the request, on the server
         except Exception as exc:  # noqa: BLE001 - shown on the page; the next input retries
+            if "render server 409" in str(exc):   # resident_only: the server holds another scene now, nothing was loaded
+                with self.cv:
+                    self.inflight -= 1
+                    self.denied = view["scan"]
+                    self.version += 1
+                    self.cv.notify_all()
+                return
             with self.cv:
                 self.inflight -= 1
                 if gen == self.gen:
@@ -1487,7 +1534,7 @@ class Session:
                    "show_selection": getattr(self, "show_selection", True), "editor_view": self.editor_view, "caustics": sim.caustics, "nir_range": list(sim.nir_range), "server_info": self.server_info,
                    "active_split": sim.active_split, "polarization": self.polarization, "polar_cameras": self.polar_cameras, "modes": self.modes,
                    "editor_render": self.render_on, "auto_exposure": self.auto_tone, "physics_applying": getattr(self, "physics_applying", None),
-                   "has_frame": bool(self.frame_meta),
+                   "has_frame": bool(self.frame_meta), "diverged": self._diverged_locked(), "server_session": self.server_session,
                    "error": self.error, "version": self.version,
                    "turn_deg": round(math.degrees(self.turn), 3), "pitch_deg": round(math.degrees(self.pitch), 3),
                    "hfov_deg": sim._hfov_deg(sim.width, sim.height), "vfov_deg": math.degrees(sim.vfov),
@@ -1538,6 +1585,10 @@ class Session:
                 info = {"reachable": False, "error": f"{type(exc).__name__}"}
             elapsed = (info.get("activity") or {}).pop("elapsed_s", None)
             with self.cv:
+                view = self.view
+                if view is not None and any(k[0] == view["scan"] for k in info.get("resident", [])):
+                    self.denied = None
+                    self.allow_load = False   # the server has the scene: from here on this view only reads
                 changed = info != self.renderer
                 self.renderer = info
                 self.renderer_elapsed = elapsed
@@ -1545,6 +1596,94 @@ class Session:
                     self.version += 1
                     self.cv.notify_all()
             time.sleep(period)
+
+    # --- the render server's session record (Model): read here, written only for what the user did here ---
+    SESSION_CLIENT = "viewer"
+
+    def _session_client(self, timeout: float):
+        main = self.sim._client
+        if not isinstance(main, RenderClient):
+            return None   # a test double: no server to tell
+        return RenderClient(main.url, timeout=timeout, token=main.token)
+
+    def _session_state(self) -> dict:
+        """What this view tells the record: its pose and the settings that change what a frame shows."""
+        pose = {k: self.pose.get(k) for k in ("viewpoint", "heading_deg", "elevation_deg", "position", "height_m", "free")
+                if k in self.pose}
+        sim = self.sim
+        settings = {"render_mode": sim.renderer, "denoise": sim.denoise, "lights": sim.lights, "lighting": sim.lighting,
+                    "polarization": self.polarization, "pass_spp": self.pass_spp, "target_spp": self.target_spp}
+        return {"pose": pose, "settings": settings}
+
+    def _post_session(self, cmd: str) -> None:
+        """Queue a record update: "open" (the user chose this scene) or "set" (the camera or a setting changed). The newest
+        wins; a "set" never replaces an "open" not yet sent (its state is merged into it)."""
+        if self.view is None:
+            return
+        body = {"cmd": cmd, "client": self.SESSION_CLIENT, "scene": self.view["scan"], "variant": self.view["variant"],
+                **self._session_state()}
+        with self._outbox_cv:
+            if cmd == "set" and self._outbox and self._outbox["cmd"] == "open" and self._outbox["scene"] == body["scene"]:
+                body["cmd"] = "open"
+            self._outbox = body
+            self._outbox_cv.notify_all()
+
+    def _session_poster(self) -> None:
+        client = None
+        while True:
+            with self._outbox_cv:
+                while self._outbox is None:
+                    self._outbox_cv.wait()
+                body, self._outbox = self._outbox, None
+            if body == self._posted:
+                continue
+            try:
+                client = client or self._session_client(5.0)
+                if client is None:
+                    return
+                client._request("POST", "/v1/session", json.dumps(body).encode())
+                self._posted = body
+            except Exception as exc:  # noqa: BLE001 - an older server, or down: the record is only a record; the next change retries
+                if "render server 400" in str(exc):   # refused (a "set" for a scene the record does not hold): nothing to retry
+                    continue
+                client = None
+                time.sleep(1.0)
+
+    def _watch_session(self) -> None:
+        """Mirror the server's session record (long poll on its version): what the page shows of the Model's scene."""
+        client, since = None, None
+        while True:
+            try:
+                client = client or self._session_client(40.0)
+                if client is None:
+                    return
+                path = "/v1/session" + (f"?since={since}&wait=25" if since is not None else "")
+                rec = client._json(path)
+            except Exception:  # noqa: BLE001 - down, restarting or an older server: try again
+                client, since = None, None
+                with self.cv:
+                    if self.server_session:
+                        self.server_session = {}
+                        self.version += 1
+                        self.cv.notify_all()
+                time.sleep(2.0)
+                continue
+            since = rec.get("version")
+            with self.cv:
+                if rec != self.server_session:
+                    self.server_session = rec
+                    self.version += 1
+                    self.cv.notify_all()
+
+    def adopt_session(self) -> None:
+        """Open the scene the server's session record holds (the user asked: a viewer started after it, or another
+        viewer's choice), at its pose."""
+        rec = dict(self.server_session or {})
+        scene = rec.get("scene")
+        if not scene or scene not in self.scans:
+            raise ValueError("the server has no session scene this viewer can open")
+        pose = rec.get("pose") or {}
+        self.start(scene, pose.get("viewpoint"), math.radians(pose["heading_deg"]) if pose.get("heading_deg") is not None else None)
 
     def _renderer_status(self) -> dict:
         info = self.renderer or {}
@@ -2058,7 +2197,8 @@ class Session:
                 client = RenderClient(main.url, timeout=3600.0, token=main.token) if isinstance(main, RenderClient) else main
                 out = client.refresh_physics(scene)
                 rb = self.robot
-                if rb is not None and getattr(rb, "scene", None) == scene and getattr(rb, "world", None) is not None:
+                if rb is not None and not getattr(rb, "remote", False) and getattr(rb, "scene", None) == scene \
+                        and getattr(rb, "world", None) is not None:   # (the server's robot is rebuilt by the server)
                     with rb.lock:
                         rb.pushed, rb.push = {}, None
                     threading.Thread(target=rb._physics, args=(rb.run_id, rb.world), name="robot-physics-build", daemon=True).start()
@@ -2231,6 +2371,10 @@ def dispatch(session: Session, path: str, body: dict) -> dict:
     """One input, from POST /api/<path> or a socket message: changes the state and returns at once."""
     if path == "start":
         return session.run("start", session.start, body["scene"], body.get("viewpoint"), body.get("heading"))
+    if path == "resume":   # take the GPU back for this view's scene (the server held another one)
+        return session.run("resume", session.resume)
+    if path == "adopt_session":   # open the scene the server's session record holds
+        return session.run("adopt_session", session.adopt_session)
     if path == "action":
         return session.run(str(body["op"]), session.act, body["op"], body.get("value", 0.0))
     if path == "goto":
@@ -2246,6 +2390,61 @@ def dispatch(session: Session, path: str, body: dict) -> dict:
     if path == "physics/apply":  # {"scene"}: the decisions by hand put to use (the scene found and merged again, reloaded)
         return session.apply_physics(str(body["scene"]))
     raise KeyError(f"no route /api/{path}")
+
+
+def _remote_state(handler, robot) -> dict:
+    out = robot.state()
+    session = getattr(handler, "viewer_session", None)
+    if session is not None:
+        out["follow"] = session.follow is not None
+        out["follow_mode"] = None if session.follow is None else "track" if session.follow == "track" else "ride"
+    return out
+
+
+def remote_robot_get(handler, robot, parts: list, query: dict) -> None:
+    """GET /api/robot/*, with the robot the render server's: its answer as it is (the state with this viewer's follow)."""
+    tail = parts[2:]
+    if tail == ["state"]:
+        return handler._json(200, _remote_state(handler, robot))
+    status, ctype, data = robot.forward("GET", tail, query)
+    handler._send(status, data, ctype, {"Cache-Control": "no-store"} if tail[:1] in (["frame"], ["points"], ["overlay"]) else None)
+
+
+def remote_robot_post(handler, session: Session, robot, parts: list, body: dict) -> None:
+    """POST /api/robot/*, with the robot the render server's. What needs this viewer's camera is done here (spawning in front
+    of it, placing by a click on its view, following: the session asks the server for the place it works out); the rest is
+    the server's own."""
+    tail = parts[2:]
+    if tail == ["spawn"]:
+        if body.get("config") or body.get("rig") is not None:
+            status, _, data = robot.forward("POST", ["config"], None, {"config": body.get("config"), "rig": body.get("rig")})
+            if status != 200:
+                return handler._send(status, data, "application/json")
+        session.run("robot", session.spawn_robot)
+    elif tail == ["place"]:
+        if body.get("config") or body.get("rig") is not None:
+            status, _, data = robot.forward("POST", ["config"], None, {"config": body.get("config"), "rig": body.get("rig")})
+            if status != 200:
+                return handler._send(status, data, "application/json")
+        yaw = body.get("yaw_deg")
+        session.run("robot", session.place_robot, body.get("frame"), int(body["x"]), int(body["y"]), None if yaw is None else float(yaw))
+    elif tail == ["despawn"]:
+        session.run("robot", session.despawn_robot)
+    elif tail == ["follow"]:
+        session.run("robot", session.set_follow, bool(body.get("on")), str(body.get("mode") or "ride"))
+    elif tail == ["record"]:
+        session.record(str(body.get("action") or "start"), body)   # (raises: not while the robot is the server's)
+    else:
+        status, ctype, data = robot.forward("POST", tail, None, body)
+        if status == 200 and ctype.startswith("application/json"):
+            out = json.loads(data)
+            if isinstance(out, dict) and "spawned" in out:   # the robot's state: with this viewer's follow, as the page reads it
+                follow = getattr(session, "follow", None)
+                out["follow"] = follow is not None
+                out["follow_mode"] = None if follow is None else "track" if follow == "track" else "ride"
+                return handler._json(200, out)
+        return handler._send(status, data, ctype)
+    handler._json(200, _remote_state(handler, robot))
 
 
 def make_handler(session: Session, token: str | None = None, robot=None):
@@ -2295,6 +2494,8 @@ def make_handler(session: Session, token: str | None = None, robot=None):
                 return self._websocket()
             if robot is not None and robot_view.handles(parts):  # the robot in the scene: its state and sensors (robot_view.py)
                 try:
+                    if getattr(robot, "remote", False):
+                        return remote_robot_get(self, robot, parts, q)
                     return robot_view.get(self, robot, parts, q)
                 except Exception as exc:  # noqa: BLE001 - to the page
                     return self._json(502, {"error": f"{type(exc).__name__}: {exc}"})
@@ -2379,6 +2580,8 @@ def make_handler(session: Session, token: str | None = None, robot=None):
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
                 parts = [p for p in url.path.split("/") if p]
                 if robot is not None and robot_view.handles(parts):
+                    if getattr(robot, "remote", False):
+                        return remote_robot_post(self, session, robot, parts, body)
                     return robot_view.post(self, robot, parts, body)
                 if not url.path.startswith("/api/"):
                     return self._json(404, {"error": f"no route {url.path}"})
@@ -2580,6 +2783,9 @@ def main() -> int:
     ap.add_argument("--robot", default=os.environ.get("OPTICALNAV_ROBOT"),
                     help="the robot a page spawns: a registered configuration's name or the path of its robot.yaml "
                          "(hw/config.py; default ranger_mini). The page lists the registered ones")
+    ap.add_argument("--local-robot", action="store_true",
+                    help="keep the robot in this process (a render server without /v1/robot, or to work on the robot code); "
+                         "by default the render server's robot is used")
     ap.add_argument("--token", default=os.environ.get("OPTICALNAV_GUI_TOKEN"),
                     help="required to listen beyond localhost (default $OPTICALNAV_GUI_TOKEN); open /?token=<token>")
     args = ap.parse_args()
@@ -2619,8 +2825,14 @@ def main() -> int:
     session.modes = list(info.get("modes") or ["polar"])
     session.mode_bands = dict(info.get("mode_bands") or {m: (["rgb", "nir"] if m == "polar" else ["rgb"]) for m in session.modes})
     session.polarization = "rgb" not in session.modes   # off by default: unpolarized RGB+NIR, one scene, fast
-    from .robot_view import RobotSession
-    robot = RobotSession(sim._client.url, args.rig_calibration, config=args.robot, remember=True)  # the robot a page puts into the scene it shows
+    if info.get("robot") and not args.local_robot:
+        # one robot, the render server's: this viewer is a client of it, as a script is (robot_host.py, robot_remote.py)
+        from .robot_remote import RemoteRobot
+        robot = RemoteRobot(sim._client.url, token=sim._client.token)
+        print("[gui] the robot is the render server's (/v1/robot); --local-robot keeps one in this process", flush=True)
+    else:
+        from .robot_view import RobotSession
+        robot = RobotSession(sim._client.url, args.rig_calibration, config=args.robot, remember=True, token=sim._client.token)
     session.attach_robot(robot)
     httpd = ThreadingHTTPServer((args.host, args.port), make_handler(session, args.token, robot))
     resident = [r[0] for r in info.get("resident", [])]
