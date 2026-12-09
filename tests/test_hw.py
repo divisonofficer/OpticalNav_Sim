@@ -195,6 +195,33 @@ def test_render_plan_holds_every_ray_and_resamples_a_pinhole_into_the_lens():
     assert rgb.shape == (k.height, k.width, 3) and np.allclose(rgb[..., 1], got)
 
 
+def test_render_plan_on_a_common_canvas_gives_the_same_picture_and_one_size():
+    """Two lenses rendered at one size (the larger's): the smaller lens's pinhole sits in the middle of it with the
+    same pixels per unit, so resampling gives the same picture as at its own size."""
+    small, big = cameras.LucidTDR054S().intrinsics(0.125), cameras.LucidTDR054S().intrinsics(0.25)
+    own, big_plan = optics.render_plan(small), optics.render_plan(big)
+    shared = optics.render_plan(small, canvas=(big_plan.width, big_plan.height))
+    assert (shared.width, shared.height) == (max(own.width, big_plan.width), max(own.height, big_plan.height))
+    assert shared.width % 2 == 0 and shared.height % 2 == 0
+    f = shared.width / (2.0 * math.tan(math.radians(shared.hfov_deg) / 2.0))
+    assert math.isclose(f, max(small.fx, small.fy), rel_tol=1e-9)           # the same pixels per unit
+    assert np.allclose(shared.map_x - (shared.width - own.width) / 2.0, own.map_x, atol=1e-4)
+    assert np.allclose(shared.map_y - (shared.height - own.height) / 2.0, own.map_y, atol=1e-4)
+    # a canvas smaller than the lens needs changes nothing
+    assert optics.render_plan(small, canvas=(10, 10)).width == own.width
+
+
+def test_a_robots_cameras_share_one_render_size():
+    from types import SimpleNamespace
+    from opticalnav_sim.robot_view import RobotSession
+    cam = lambda scale: SimpleNamespace(spec=SimpleNamespace(kind="camera", intrinsics=lambda s=scale: cameras.LucidTDR054S().intrinsics(s)))
+    lidar = SimpleNamespace(spec=SimpleNamespace(kind="lidar"))
+    sizes = [optics.render_plan(cameras.LucidTDR054S().intrinsics(s)) for s in (0.125, 0.25)]
+    want = (max(p.width for p in sizes), max(p.height for p in sizes))
+    assert RobotSession._common_canvas({"a": cam(0.125), "b": cam(0.25), "ranger": lidar}) == want
+    assert RobotSession._common_canvas({"a": cam(0.25)}) is None            # one camera: its own size
+
+
 def test_body_models_become_shapegroups_and_instances(tmp_path):
     spec = robots.RangerMini2()
     links = {link: [{"shape": v.shape, "size": list(v.size), "origin": v.origin.matrix().tolist(),

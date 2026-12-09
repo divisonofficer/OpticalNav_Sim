@@ -183,9 +183,10 @@ class SimWorld(World):
              **options) -> tuple[dict, optics.RenderPlan, optics.Intrinsics]:
         """The render server view of a camera actor: the pinhole that holds its lens's rays, and the bodies."""
         k = camera.spec.intrinsics(scale)
-        key = (k, float(oversample))
+        canvas = getattr(self, "canvas", None)   # the robot's common render size (robot_view), or None: each camera its own
+        key = (k, float(oversample), canvas)
         if key not in self._plans:
-            self._plans[key] = optics.render_plan(k, oversample)
+            self._plans[key] = optics.render_plan(k, oversample, canvas=canvas)
         plan = self._plans[key]
         view = {"scan": self.scene, "variant": self.variant, "mode": "polar", "seed": self.seed,
                 "camera_to_world": camera_to_world(camera.link_matrix("camera")), "width": plan.width,

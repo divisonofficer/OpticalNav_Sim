@@ -99,7 +99,7 @@ class RobotHost:
                 if not (hasattr(spec, "intrinsics") and hasattr(spec, "image_size")) or getattr(spec, "kind", None) != "camera":
                     continue
                 k = spec.intrinsics()
-                plan = optics.render_plan(k)
+                plan = optics.render_plan(k, canvas=getattr(robot.world, "canvas", None))
                 polarized = bool(getattr(spec, "polarized", False))
                 view = {"scan": scene, "variant": "base", "mode": robot.camera_mode(polarized),
                         "camera_to_world": np.asarray(camera_to_world(actor.link_matrix("camera"))).round(6).tolist(),

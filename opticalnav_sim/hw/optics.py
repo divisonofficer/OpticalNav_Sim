@@ -116,14 +116,19 @@ class RenderPlan:
     map_y: np.ndarray
 
 
-def render_plan(k: Intrinsics, oversample: float = 1.0, margin_px: float = 2.0) -> RenderPlan:
-    """``oversample`` > 1 renders the pinhole denser than the sensor (less blur from the resampling, more pixels)."""
+def render_plan(k: Intrinsics, oversample: float = 1.0, margin_px: float = 2.0, canvas: tuple | None = None) -> RenderPlan:
+    """``oversample`` > 1 renders the pinhole denser than the sensor (less blur from the resampling, more pixels).
+    ``canvas`` (width, height): render at least this many pixels, the camera's pinhole centred in them with the same pixels
+    per unit, so cameras of one robot share one image size (one freeze recording on the render server, not one each) at the
+    price of the pixels beyond what the smaller lens needs."""
     u, v = np.meshgrid(np.arange(k.width, dtype=np.float64), np.arange(k.height, dtype=np.float64))
     rays = k.rays(np.stack([u.ravel(), v.ravel()], 1))
     f = max(k.fx, k.fy) * float(oversample)  # render pixels per unit of normalized coordinate at the centre
     half_w = float(np.max(np.abs(rays[:, 0]))) * f + margin_px
     half_h = float(np.max(np.abs(rays[:, 1]))) * f + margin_px
     width, height = 2 * int(math.ceil(half_w)), 2 * int(math.ceil(half_h))
+    if canvas is not None:
+        width, height = max(width, 2 * ((int(canvas[0]) + 1) // 2)), max(height, 2 * ((int(canvas[1]) + 1) // 2))
     map_x = (rays[:, 0] * f + width / 2.0 - 0.5).reshape(k.height, k.width).astype(np.float32)
     map_y = (rays[:, 1] * f + height / 2.0 - 0.5).reshape(k.height, k.width).astype(np.float32)
     return RenderPlan(width, height, math.degrees(2.0 * math.atan(width / (2.0 * f))), map_x, map_y)

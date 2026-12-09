@@ -426,6 +426,7 @@ class RobotSession:
         with self.lock:
             if self.run_id != run:
                 return
+            world.canvas = self._common_canvas(built.sensors)
             self.world, self.robot, self.sensors, self.start_pose = world, robot, dict(built.sensors), start
             for n, a in self.sensors.items():   # what was set on the robot's LiDARs before it was built again
                 self._apply_lidar_mode(n, a)
@@ -646,9 +647,10 @@ class RobotSession:
             if not hasattr(spec, "intrinsics"):
                 return list(picture)
             plans = self.__dict__.setdefault("_plan_sizes", {})
+            plans = plans.setdefault(getattr(self.world, "canvas", None), {})
             if (name, picture) not in plans:
                 from .hw import optics
-                plan = optics.render_plan(spec.intrinsics())
+                plan = optics.render_plan(spec.intrinsics(), canvas=getattr(self.world, "canvas", None))
                 plans[(name, picture)] = [int(plan.width), int(plan.height)]
             return plans[(name, picture)]
         except Exception:  # noqa: BLE001 - a sensor without a camera's picture size
@@ -860,6 +862,23 @@ class RobotSession:
 
     class Superseded(Exception):
         """A newer spawn (or a despawn) took this build's place: it stops where it is (no error to show)."""
+
+    @staticmethod
+    def _common_canvas(sensors: dict) -> tuple | None:
+        """The render size every camera of this robot shares: the largest pinhole any lens needs (hw.optics.render_plan).
+        One size is one freeze recording on the render server (minutes of kernel compile each) instead of one per camera;
+        a camera whose lens needs less renders the extra pixels."""
+        from .hw import optics
+        sizes = []
+        for actor in sensors.values():
+            spec = getattr(actor, "spec", None)
+            if getattr(spec, "kind", None) == "camera" and hasattr(spec, "intrinsics"):
+                with contextlib.suppress(Exception):
+                    plan = optics.render_plan(spec.intrinsics())
+                    sizes.append((int(plan.width), int(plan.height)))
+        if len(sizes) < 2:
+            return None
+        return max(w for w, _ in sizes), max(h for _, h in sizes)
 
     def _still(self, run: int) -> None:
         """Stop a build that was taken over: every spawn builds a ground map from the scene's files (gigabytes on a big scene)
