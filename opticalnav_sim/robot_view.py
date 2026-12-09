@@ -105,10 +105,17 @@ def _mean_of(client, outs: list, spp: float, denoise: bool) -> dict:
     mean = robust_mean(acc, [spp] * passes)
     if denoise and spp * passes >= SENSOR_DENOISE_MIN_SPP:   # (see SENSOR_DENOISE_MIN_SPP)
         try:
-            den = client.denoise({k: mean[k] for k in ("s0", "s1", "s2") if k in mean})
-            mean.update({k: den[k] for k in den if k in mean})
-        except (ConnectionError, OSError, RuntimeError):
-            pass   # the mean as it is rather than nothing
+            # an unpolarized render (``radiance``, the server's rgb mode) goes to the denoiser as ``radiance``: sent as ``s0`` alone
+            # the server wants s1 and s2 too, refused it (a 400), and the frame stayed as noisy as the mean
+            if "radiance" in outs[0]:
+                mean["s0"] = client.denoise({"radiance": mean["s0"]})["radiance"]
+            else:
+                den = client.denoise({k: mean[k] for k in ("s0", "s1", "s2") if k in mean})
+                mean.update({k: den[k] for k in den if k in mean})
+        except (ConnectionError, OSError, RuntimeError) as exc:
+            if not getattr(_mean_of, "said", False):   # the mean as it is rather than nothing, but said once
+                _mean_of.said = True
+                print(f"[robot] denoise failed, frames stay as the mean: {type(exc).__name__}: {exc}", flush=True)
     out = dict(outs[-1])
     for k in keys:
         out[k] = mean["s0" if k == "radiance" else k]

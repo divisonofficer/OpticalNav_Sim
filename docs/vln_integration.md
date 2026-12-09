@@ -133,3 +133,65 @@ print(call("/v1/robot/state")["robot"])
 - 로봇의 센서 렌더도 서버의 렌더 줄에 들어가고, 다른 장면에서 스폰하면 서버가 올려 둔 장면이 바뀝니다. 뷰어는 그때 렌더를 멈추고 "이 씬으로 돌아가기"를 보여 줍니다.
 - 센서 프레임은 JPEG입니다. 편광(Stokes)이나 float 원본이 필요하면 `/v1/render`에 카메라 포즈를 직접 보내세요.
 - 주행 녹화(`record`)는 뷰어 쪽 기능이라 이 API에 없습니다.
+
+### 6.1 로봇 센서 카메라 값과 `/v1/render` 요청 예시
+
+센서가 보는 화면을 `/v1/render`로 직접 받으려면 두 가지를 알아야 합니다: 카메라 값(크기, 시야각, 렌즈)과 카메라 포즈(`camera_to_world`).
+
+**카메라 값** (현재 `hdr_12bit_mast_ouster` 리그와 `multi_cam_calibration.yaml` 보정 기준)
+
+| | `hdr` (LUCID TDR054S) | `12bit` (LUCID TRI032S) |
+|---|---|---|
+| 센서 그림(picture) | 720 × 464 | 512 × 384 |
+| 핀홀 렌더 크기(`width`×`height`) | **844 × 530** | **594 × 442** |
+| 핀홀 `hfov_deg` | 78.522 | 66.248 |
+| fx, fy | 516.30, 516.06 | 455.18, 454.78 |
+| cx, cy | 348.19, 231.51 | 268.66, 200.48 |
+| 로봇 원점(yaw 0)에서의 `camera_to_world` | 아래 | 아래 |
+
+```
+hdr   [[-0.0034, 0.0049, -1.0, 0.0998], [0.0049, 1.0, 0.0048, 1.1874], [1.0, -0.0049, -0.0034, -0.0145], [0, 0, 0, 1]]
+12bit [[-0.0248, 0.0238, -0.9994, 0.0829], [0.0023, 0.9997, 0.0237, 1.176], [0.9997, -0.0017, -0.0248, -0.0998], [0, 0, 0, 1]]
+```
+
+- **핀홀 렌더 크기가 센서 그림보다 큽니다.** 센서는 렌즈 왜곡(OpenCV 12계수)을 담으려고 더 큰 핀홀 이미지를 렌더한 뒤 센서 그림으로 다시 샘플링합니다. 왜곡 없는 핀홀 이미지로 충분하면 위 크기와 `hfov_deg`로 그대로 렌더해 쓰면 됩니다(센서와 같은 조건이면 센서가 이미 기록한 freeze를 쓸 가능성이 큽니다).
+- **포즈 합성**: 로봇이 `GET /v1/robot/state`의 `robot`(`x`, `y`, `z`, `yaw_deg`)에 서 있으면 `camera_to_world = W · P · W⁻¹ · (원점의 camera_to_world)`입니다. `P`는 시뮬레이터 좌표계(z 위, x 앞, yaw는 반시계)에서의 로봇 4×4 포즈, `W = [[1,0,0,0],[0,0,1,0],[0,-1,0,0],[0,0,0,1]]`입니다. 서로 다른 포즈 두 개를 오프라인으로 만들어 이 식과 최대 오차 0.0으로 일치함을 확인했습니다. 롤·피치(`roll_deg`, `pitch_deg`)는 무시합니다.
+- **`GET /v1/robot/cameras`** 는 이 값들과 현재 포즈, 바로 보낼 수 있는 `view`(로봇 몸체 `bodies` 포함)를 센서마다 돌려줍니다. 서버를 재시작해야 생기는 경로라 아직 이 서버에는 없을 수 있습니다.
+
+```python
+import numpy as np
+from opticalnav_sim.client import RenderClient     # 또는 아래 HTTP 예시
+
+import json, urllib.request
+base = "http://100.97.123.73:18770"
+c = RenderClient(base)
+r = json.loads(urllib.request.urlopen(base + "/v1/robot/state").read())["robot"]
+x, y, z, yaw = r["x"], r["y"], r["z"], np.radians(r["yaw_deg"])
+W = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 0, 1]], float)
+P = np.eye(4); P[:2, :2] = [[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]]; P[:3, 3] = [x, y, z]
+c2w0 = np.array([[-0.0034, 0.0049, -1.0, 0.0998], [0.0049, 1.0, 0.0048, 1.1874],
+                 [1.0, -0.0049, -0.0034, -0.0145], [0, 0, 0, 1]])   # hdr, 로봇 원점
+view = dict(
+    scan="blend_GEN_brickS_resto_47312901", variant="base", mode="rgb",
+    camera_to_world=(W @ P @ np.linalg.inv(W) @ c2w0).tolist(),
+    width=844, height=530, hfov_deg=78.522,
+    spp=128, seed=1, denoise=True,
+)
+out = c.render([view])[0]
+img = out["radiance"]            # float, 530 x 844 x 3, 선형 RGB (mode="polar"면 s0~s3)
+```
+
+요청 본문만 직접 만들 때(`RenderClient` 없이)는 이렇게 보냅니다.
+
+```json
+POST /v1/render
+{"views": [{"scan": "blend_GEN_brickS_resto_47312901", "variant": "base", "mode": "rgb",
+            "camera_to_world": [[...], [...], [...], [0, 0, 0, 1]],
+            "width": 844, "height": 530, "hfov_deg": 78.522, "spp": 128, "seed": 1, "denoise": true}],
+ "stokes_dtype": "float16"}
+```
+
+응답은 NPZ이고 배열 이름이 `<키>_<뷰 번호>`입니다(`radiance_0`; 편광 모드는 `s0_0`…`s3_0`). 몇 가지 주의:
+- **크기와 spp를 로봇 센서와 같게 두면** 이미 기록된 freeze를 재사용해 빠릅니다(`mode`와 조명 설정도 같아야 합니다). 다른 조합은 처음 한 번 몇 분 컴파일합니다. `spp`는 16의 배수로 주세요.
+- 로봇 몸체를 같이 그리려면 `view["bodies"]`를 `GET /v1/robot/view?scene=<scene>`의 `bodies`로 채웁니다. 몸체 없이 요청하면 서버가 "몸체가 든 씬"을 쓰되 몸체를 씬 아래 1000 m에 치워 둡니다.
+- `scan`이 서버가 올려 둔 장면과 다르면 서버가 장면을 바꿉니다(뷰어는 멈추고 돌아가기 버튼을 보여 줍니다).

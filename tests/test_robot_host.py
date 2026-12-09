@@ -148,3 +148,29 @@ def test_remote_robot_has_what_the_viewer_uses():
     remote = RemoteRobot("http://127.0.0.1:1")
     missing = sorted(name for name in used if not hasattr(remote, name))
     assert not missing, f"RemoteRobot lacks {missing}"
+
+
+def test_cameras_before_a_spawn_are_empty(host_server):
+    base, _ = host_server
+    code, out = _json(base, "/v1/robot/cameras")
+    assert code == 200 and out["spawned"] is False and out["cameras"] == []
+
+
+def test_cameras_give_render_views_of_the_cameras():
+    """A robot built offline (no server): each camera's ready view is its render-plan pinhole at its pose, with the lens model."""
+    from opticalnav_sim.hw import config as robot_config
+    from opticalnav_sim.hw.sim import World
+    from opticalnav_sim.hw.transform import pose2d
+    host = robot_host.RobotHost("http://127.0.0.1:1", None, None, "ranger_mini", modes=["polar", "rgb"])
+    robot = host.robot
+    robot.use("ranger_mini", "hdr_12bit_mast_ouster")
+    built = robot_config.spawn(World(dt=0.05), robot.config, at=pose2d(1.0, 2.0, 0.0, 30.0), name="robot")
+    robot.scene, robot.robot, robot.sensors = "scene_a", built.base, dict(built.sensors)
+    out = host.cameras()
+    assert out["spawned"] is True and {c["name"] for c in out["cameras"]} == {"hdr", "12bit"}   # (the LiDAR is not a camera)
+    hdr = next(c for c in out["cameras"] if c["name"] == "hdr")
+    v = hdr["view"]
+    assert v["scan"] == "scene_a" and len(v["camera_to_world"]) == 4 and v["camera_to_world"][3] == [0.0, 0.0, 0.0, 1.0]
+    assert v["width"] > hdr["picture"][0] and v["height"] > hdr["picture"][1]          # the pinhole holds the distortion
+    assert 20.0 < v["hfov_deg"] < 140.0 and len(hdr["distortion"]) >= 4 and hdr["intrinsics"]["fx"] > 100
+    json.dumps(out)                                                                     # and is plain JSON

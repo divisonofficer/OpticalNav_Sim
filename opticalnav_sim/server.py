@@ -324,6 +324,31 @@ def start_memory_guard() -> None:
     threading.Thread(target=watch, name="memory-guard", daemon=True).start()
 
 
+TRIM_EVERY_S = float(os.environ.get("OPTICALNAV_TRIM_EVERY_S", "15"))   # 0: never
+
+
+def start_host_trimmer() -> None:
+    """Hand the C library's freed arena memory back to the system every TRIM_EVERY_S seconds. A server that answers
+    requests (one thread each, one malloc arena each: 74 arenas of 64 MB held 2.7 GB of a 6.7 GB server on liquorS_wine,
+    13.7 GB on convS_corner after a day of robot drives) kept what it had freed until the next recording, and the memory
+    guard then exited it while it idled. The trim is a few ms per arena and takes no GPU time."""
+    with contextlib.suppress(OSError, AttributeError):   # M_ARENA_MAX: a few arenas, not one per request thread
+        import ctypes
+        ctypes.CDLL("libc.so.6").mallopt(-8, int(os.environ.get("OPTICALNAV_MALLOC_ARENAS", "4")))
+    if TRIM_EVERY_S <= 0:
+        return
+
+    def run():
+        while True:
+            time.sleep(TRIM_EVERY_S)
+            before = host_rss_gb()
+            trim_host_memory()
+            freed = before - host_rss_gb()
+            if freed > 0.5:
+                print(f"[memory] trimmed {freed:.1f} GB of freed host memory, server {before:.1f} -> {before - freed:.1f} GB", flush=True)
+    threading.Thread(target=run, name="host-trimmer", daemon=True).start()
+
+
 def _descendants() -> set:
     """This process's descendants' pids (from /proc's parent links)."""
     parent: dict[int, int] = {}
@@ -4386,6 +4411,7 @@ class Renderer:
         # resident scenes by (scan, xml, flash_xml, mode); a variant renders on one of them (see plan)
         self.cache: OrderedDict[tuple, Resident] = OrderedDict()
         self.body_models: dict[str, dict] = {}  # name -> bodies.build_model (POST /v1/bodies)
+        self.on_scene_loaded = None   # called with (scan, None) when a scene becomes resident (make_handler: the session record follows)
         self.plans: dict[tuple[str, str, str], tuple] = {}
         self.merge_checked: set[str] = set()   # scans merge_if_needed has looked at in this process
         self.merge_lock = threading.Lock()
@@ -4873,6 +4899,9 @@ class Renderer:
         loaded.switch_scan = scan
         loaded.scene_dir, loaded.scene_xml = base, xml   # the Solid preview's object filters read the scene's parts
         self.cache[rkey] = loaded
+        if self.on_scene_loaded is not None:
+            with contextlib.suppress(Exception):   # a record that fails must not fail the load
+                self.on_scene_loaded(rkey[0], None)
         # the scenes let go before this load: freed by now? (the GPU loop's last job keeps one until the next is done)
         gc.collect()
         for name, gone in self.__dict__.pop("_evicted", []):
@@ -5583,6 +5612,7 @@ class SceneNotResident(RuntimeError):
 def make_handler(renderer: Renderer, token: str | None = None, robot=None):
     """``robot``: a robot_host.RobotHost, the one robot of this server (None: no /v1/robot routes)."""
     session = SessionRecord()   # the viewer's scene, pose and settings (session_state.py): a record, it loads and renders nothing
+    renderer.on_scene_loaded = lambda scan, variant: session.note_loaded(scan, variant)   # the scene the server holds is the session's
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -5667,7 +5697,8 @@ def make_handler(renderer: Renderer, token: str | None = None, robot=None):
                         "recordings": sum(getattr(f, "n_recordings", 0) for r in list(renderer.cache.values())
                                           for f in list(r.frozen.values())),
                         # the memory guard's last exit (start_memory_guard), while that scene is refused
-                        "memory_abort": last_abort(), "memory_used": round(machine_memory()[0], 3)})
+                        "memory_abort": last_abort(), "memory_used": round(machine_memory()[0], 3),
+                        "server_rss_gb": round(host_rss_gb(), 2)})
                 if parts == ["v1", "lights"]:  # ?scan=&x=&y=&z=&r=: the lights near a point of the scene (Resident.lights_near)
                     q = dict(urllib.parse.parse_qsl(self.path.partition("?")[2]))
                     res = next((r for k, r in reversed(list(renderer.cache.items())) if k[0] == q.get("scan")), None)
@@ -6070,6 +6101,7 @@ def main() -> int:
                         freeze_spp=args.freeze_spp, cycles_gpu=args.cycles_gpu, cycles_device=args.cycles_device, ser=args.ser == "on")
     renderer.blend_pack = blend_pack
     start_memory_guard()
+    start_host_trimmer()
     held = last_abort()
     if held:
         print(f"[memory] the last run exited at {100 * held['used']:.0f}% memory loading {held.get('scan')}: refused "

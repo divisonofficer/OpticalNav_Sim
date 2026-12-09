@@ -1075,7 +1075,7 @@ def test_clean_render_holds_fireflies_back_before_the_denoiser():
             return {k: v for k, v in images.items()}
     client = Client()
     out = robot_view.clean_render(client, {"scan": "s", "spp": 64, "seed": 7, "denoise": True}, passes=8)
-    assert len(set(client.seeds)) == 8 and client.denoised == ["s0"]
+    assert len(set(client.seeds)) == 8 and client.denoised == ["radiance"]   # (an unpolarized render goes to the denoiser as radiance: as s0 alone the server refuses it)
     assert set(out) >= {"radiance", "depth"} and out["radiance"].shape == (6, 8, 3)
     assert float(out["radiance"][2, 3].max()) < 1.0               # 4000 in one pass of eight: a plain mean would give 500
     assert np.allclose(out["radiance"][0, 0], 0.5)

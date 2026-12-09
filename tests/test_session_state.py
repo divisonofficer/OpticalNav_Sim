@@ -186,3 +186,48 @@ def test_viewer_server_refusal_stops_passes_without_an_error():
     st = session.status()
     assert session.denied == "scene" and st["diverged"] is True and not st["error"]
     assert len(calls) == n                                   # refused once, then no more passes
+
+
+# --- the server's scene is the session's scene: a viewer follows it ---
+
+def test_the_scene_the_server_loads_becomes_the_sessions():
+    rec = SessionRecord()
+    rec.note_loaded("blend_A")
+    st = rec.get()
+    assert st["scene"] == "blend_A" and st["client"] == "server" and st["version"] == 1 and st["pose"] == {}
+    rec.apply({"cmd": "set", "pose": {"viewpoint": "v1"}, "client": "viewer"})
+    v = rec.get()["version"]
+    rec.note_loaded("blend_A")                          # the same scene again (bodies reload it): nothing changes
+    assert rec.get()["version"] == v and rec.get()["pose"] == {"viewpoint": "v1"}
+    rec.note_loaded("blend_B")                          # another client's render swapped it
+    st = rec.get()
+    assert st["scene"] == "blend_B" and st["pose"] == {} and st["client"] == "server" and st["version"] == v + 1
+
+
+def test_http_record_follows_a_scene_load(http_server):
+    base, renderer = http_server
+    renderer.on_scene_loaded("blend_Z", None)           # make_handler wired the renderer's hook to the record
+    st = _call(base, "/v1/session")[1]
+    assert st["scene"] == "blend_Z" and st["client"] == "server"
+
+
+def test_viewer_follows_the_servers_scene_without_asking_it_to_load():
+    session, sim = _viewer([["other", "base", "polar"]])
+    session.run("start", session.start, "scene", "v0", 0.0)
+    session.wait_idle(10)
+    session.allow_load = False
+    session.server_session = {"scene": "other", "client": "server", "pose": {}}
+    session._follow_loop()
+    session.wait_idle(10)
+    st = session.status()
+    assert st["scene"] == "other" and not session.allow_load and st["diverged"] is False
+    assert sim._client.views[-1]["scan"] == "other" and sim._client.views[-1].get("resident_only") is True
+
+
+def test_viewer_does_not_follow_its_own_record():
+    session, sim = _viewer([["scene", "base", "polar"]])
+    session.run("start", session.start, "scene", "v0", 0.0)
+    session.wait_idle(10)
+    session.server_session = {"scene": "other", "client": "viewer", "pose": {}}   # what this viewer last posted
+    session._follow_loop()
+    assert session.status()["scene"] == "scene"

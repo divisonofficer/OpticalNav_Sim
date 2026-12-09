@@ -6,6 +6,7 @@ The render server (the Model) holds the robot: its scene, pose, sensors and thei
 
     GET  state | configs | preview.png | tree | rig | map.png | frame/<sensor>.jpg | points/<lidar>.bin | overlay/<camera>.bin
          pose?since=<pose_seq>&wait=<s>     long poll: the robot's pose sequence, scene, place and message
+         cameras                            each camera: size, intrinsics, distortion, pose now, and a ready ``/v1/render`` view
          view?scene=<scene>                 the robot's links and pushed objects as the ``bodies`` / ``objects`` of a view
          models                             the drawn models' descriptors (a viewer's own Solid drawing)
     POST spawn  {scene, x, y, yaw_deg[, z | eye_z]} | {scene, eye: [x, y, h], heading, elevation}   (+ config, rig)
@@ -81,6 +82,37 @@ class RobotHost:
             bodies, parked = robot.parked_bodies(scene), True
         return {"pose_seq": robot.pose_seq, "parked": parked, "bodies": _json_links(bodies), "objects": robot.objects(scene)}
 
+    def cameras(self) -> dict:
+        """Each camera of the robot as a ``/v1/render`` request would see it now. ``view``: a view of the camera's pinhole image
+        (``width`` x ``height``, ``hfov_deg``: larger than the picture, which holds the lens's distortion: hw.optics.render_plan),
+        at its pose in the converted scene's frame, with the robot's links; set ``spp``, ``seed``, ``denoise`` and send it.
+        ``picture``/``intrinsics``/``distortion``: the camera's own picture (OpenCV model) that the sensor resamples the pinhole
+        image into. Only the cameras (depth sensors and LiDARs are rendered by their own models)."""
+        from .hw import optics
+        from .hw.sim import camera_to_world
+        robot = self.robot
+        with robot.lock:
+            scene, sensors, spawned = robot.scene, dict(robot.sensors), robot.robot is not None
+            out = []
+            for name, actor in sensors.items():
+                spec = actor.spec
+                if not (hasattr(spec, "intrinsics") and hasattr(spec, "image_size")) or getattr(spec, "kind", None) != "camera":
+                    continue
+                k = spec.intrinsics()
+                plan = optics.render_plan(k)
+                polarized = bool(getattr(spec, "polarized", False))
+                view = {"scan": scene, "variant": "base", "mode": robot.camera_mode(polarized),
+                        "camera_to_world": np.asarray(camera_to_world(actor.link_matrix("camera"))).round(6).tolist(),
+                        "width": int(plan.width), "height": int(plan.height), "hfov_deg": round(float(plan.hfov_deg), 4), "spp": 128, "seed": 0}
+                bodies = _json_links(robot.bodies(scene))
+                if bodies:
+                    view["bodies"] = bodies
+                out.append({"name": name, "label": robot.labels().get(name, name), "polarized": polarized,
+                            "picture": [int(v) for v in spec.image_size()],
+                            "intrinsics": {"fx": k.fx, "fy": k.fy, "cx": k.cx, "cy": k.cy, "width": k.width, "height": k.height},
+                            "distortion": list(k.dist), "view": view})
+        return {"scene": scene, "spawned": spawned, "cameras": out}
+
     def models(self) -> dict:
         """The drawn models as the render server registered them: name -> {link: [visual dicts]} (for a viewer's Solid)."""
         robot = self.robot
@@ -102,6 +134,8 @@ class RobotHost:
             return handler._json(200, self.pose(int(query["since"]) if "since" in query else None, float(query.get("wait", 0.0))))
         if tail == ["view"]:
             return handler._json(200, self.view(str(query["scene"])))
+        if tail == ["cameras"]:
+            return handler._json(200, self.cameras())
         if tail == ["models"]:
             return handler._json(200, self.models())
         from . import robot_view

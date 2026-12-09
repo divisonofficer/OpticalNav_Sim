@@ -1,9 +1,12 @@
 """The render server's session record: the Model of the viewer (scene, variant, camera pose, settings).
 
+The scene of the record is the scene the server holds: a viewer's ``open`` names it, and so does every scene the server
+loads for any client (``note_loaded``), so a viewer follows the server and not the other way round.
+
 The viewer (gui.py) is a ViewModel and the page a View: neither keeps the scene on its own. A scene is chosen by an
 explicit command (POST /v1/session ``open``), and every viewer reads the record (GET /v1/session, long-polled on
 ``version``). The record is only a record: it never loads or renders a scene. ``/v1/render`` stays stateless for every
-other client (MatterSim, batch scripts, a VLN agent), and none of them touch the record. Nothing is saved to disk: a
+other client (MatterSim, batch scripts, a VLN agent), and none of them can edit the record (only the scene they load shows in it). Nothing is saved to disk: a
 restarted server has no session, so no restart reloads a scene by itself.
 
 Pose and settings are opaque to the server (the viewer defines them); it only checks they are JSON objects of a sane size.
@@ -49,6 +52,17 @@ class SessionRecord:
                     break
                 self._cv.wait(left)
             return json.loads(json.dumps(self._state))
+
+    def note_loaded(self, scene: str, variant: str | None = None) -> None:
+        """The server loaded ``scene`` (any client's render or a robot's spawn): the scene it holds now is the session's scene,
+        so every viewer follows it. The record keeps its pose and settings when it already names this scene; another
+        scene starts with an empty pose (the viewer that opens it picks the viewpoint) and keeps the settings."""
+        with self._cv:
+            if self._state["scene"] == scene:
+                return
+            self._state = dict(self._state, scene=scene, variant=variant or self._state["variant"], pose={},
+                               client="server", version=self._state["version"] + 1, changed_at=time.time())
+            self._cv.notify_all()
 
     def apply(self, command: dict) -> dict:
         """One explicit command: ``open`` (scene, optional variant, pose, settings: a scene chosen by a user), ``set``

@@ -431,6 +431,7 @@ class Session:
         self.allow_load = False
         self.denied: str | None = None
         self.server_session: dict = {}   # the server's session record, mirrored (_watch_session)
+        self._following = False          # a thread is opening the server's scene here (_follow_loop)
         self._posted: dict | None = None  # what this session last told the server
         self.pose: dict = {}
         self.frame_meta: dict = {}
@@ -552,7 +553,9 @@ class Session:
             self.version += 1
             self.cv.notify_all()
 
-    def start(self, scene: str, viewpoint: str | None = None, heading: float | None = None) -> None:
+    def start(self, scene: str, viewpoint: str | None = None, heading: float | None = None, follow: bool = False) -> None:
+        """Open ``scene`` here. ``follow``: the server holds it already (its session record names it): this view only reads it,
+        asks no load of the server and tells the record nothing."""
         graph = self.sim._graph(scene)
         if viewpoint is None:
             viewpoint = next(v for v, ok in zip(graph.ids, graph.included) if ok)
@@ -565,10 +568,11 @@ class Session:
                       "base": ["perturbed", "active_polar"]}.get(self.sim.variant, [])
             self.sim.setVariant(next((v for v in nearer if v in have), have[0]))
         self.trail = []
-        self.allow_load, self.denied = True, None   # the user asked for this scene: the server may load it
+        self.allow_load, self.denied = not follow, None   # the user asked for this scene: the server may load it
         self.sim.newEpisode([scene], [viewpoint], [h], [0.0])
         self._moved()
-        self._post_session("open")
+        if not follow:
+            self._post_session("open")
 
     def resume(self) -> None:
         """The user took the GPU back for this view's scene (the server held another): render it again, loading it."""
@@ -1674,6 +1678,38 @@ class Session:
                     self.server_session = rec
                     self.version += 1
                     self.cv.notify_all()
+            self._follow_server()
+
+    def _follow_server(self) -> None:
+        """The scene the server holds (its session record) is the scene shown here: when it changes, open it. A viewer
+        that follows asks the server for no load: the scene is the server's already, a render for any other is refused."""
+        if os.environ.get("OPTICALNAV_FOLLOW", "1") == "0":   # a big scene opened here beside the server's own use of the memory
+            return
+        with self.cv:
+            if self._following:
+                return
+            self._following = True
+        threading.Thread(target=self._follow_loop, name="session-follow", daemon=True).start()
+
+    def _follow_loop(self) -> None:
+        try:
+            for _ in range(3):   # the record may move again while the scene opens
+                with self.cv:
+                    rec = dict(self.server_session or {})
+                    scene = rec.get("scene")
+                    here = self.view["scan"] if self.started and self.view is not None else None
+                    wanted = scene if scene and scene in self.scans and scene != here and rec.get("client") != self.SESSION_CLIENT \
+                        and not (self.opening and not self.opening.get("error")) else None
+                if wanted is None:
+                    return
+                pose = rec.get("pose") or {}
+                self.start(wanted, pose.get("viewpoint"),
+                           math.radians(pose["heading_deg"]) if pose.get("heading_deg") is not None else None, follow=True)
+        except Exception as exc:  # noqa: BLE001 - the banner still offers the scene
+            print(f"[viewer] following the server's scene failed: {type(exc).__name__}: {exc}", flush=True)
+        finally:
+            with self.cv:
+                self._following = False
 
     def adopt_session(self) -> None:
         """Open the scene the server's session record holds (the user asked: a viewer started after it, or another
