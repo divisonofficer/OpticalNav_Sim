@@ -4837,7 +4837,14 @@ class Renderer:
     def served(self) -> list[tuple[tuple, Resident, tuple]]:
         """((scan, variant, mode), resident scene, passes) for every variant a resident scene renders."""
         cache, plans = dict(self.cache), list(self.plans.items())
-        return [(key, cache[plan[0]], plan[1]) for key, plan in plans if plan[0] in cache]
+        out = []
+        for key, plan in plans:
+            rkey = plan[0]
+            if rkey not in cache:   # the scene loaded with a robot's bodies (rkey + the bodies) serves its views as well
+                rkey = next((k for k in reversed(cache) if k[:4] == rkey and len(k) > 4), None)
+            if rkey is not None:
+                out.append((key, cache[rkey], plan[1]))
+        return out
 
     @staticmethod
     def recorded(resident: Resident, passes: tuple) -> list:

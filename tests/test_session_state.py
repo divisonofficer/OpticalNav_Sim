@@ -231,3 +231,18 @@ def test_viewer_does_not_follow_its_own_record():
     session.server_session = {"scene": "other", "client": "viewer", "pose": {}}   # what this viewer last posted
     session._follow_loop()
     assert session.status()["scene"] == "scene"
+
+
+def test_a_scene_loaded_with_a_robots_bodies_is_resident():
+    """The render server's resident list names the scene a robot's bodies were loaded into (the viewer called it absent)."""
+    from collections import OrderedDict
+    from opticalnav_sim import server
+    r = object.__new__(server.Renderer)
+    plain, bodied = ("s", "base.xml", None, "rgb"), ("s", "base.xml", None, "rgb", (("robot", "m", "h"),))
+    r.plans = {("s", "base", "polar"): (plain, ("passive",))}
+    r.cache = OrderedDict({bodied: "resident-with-bodies"})
+    assert [(k, res) for k, res, _ in r.served()] == [(("s", "base", "polar"), "resident-with-bodies")]
+    r.cache = OrderedDict({plain: "plain", bodied: "with-bodies"})
+    assert [res for _, res, _ in r.served()] == ["plain"]
+    r.cache = OrderedDict()
+    assert r.served() == []
