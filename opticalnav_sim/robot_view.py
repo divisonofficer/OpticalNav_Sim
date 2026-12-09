@@ -377,6 +377,7 @@ class RobotSession:
     def _build_at(self, run: int, scene: str, pose, shift: float = 6.0) -> None:
         """The robot at a pose another stood at (or a click put it)."""
         world = self._world(scene)
+        self._still(run)
         self._say("지면 지도 읽는 중")
         gm = world.load_ground(floor_z=pose.xyz[2], center=pose.xyz[:2], top=self._headroom())
         self._map(gm)
@@ -402,8 +403,10 @@ class RobotSession:
         there = groundmap.floor_under(probe, x, y, near=floor_z)   # (sloping ground)
         floor_z = floor_z if there is None else there
         yaw_deg = math.degrees(hw.transform.yaw_from_heading(heading))
+        self._still(run)
         self._say("지면 지도 만드는 중: 높이·장애물·마찰 (씬 파일의 재질에서, 처음 한 번)")
         gm = world.load_ground(floor_z=floor_z, center=(x, y), top=self._headroom())
+        self._still(run)
         self._map(gm)
         self._put(run, world, x, y, yaw_deg)
 
@@ -411,6 +414,7 @@ class RobotSession:
         from .hw import config as robot_config
         from .hw.tree import robot_tree
         cfg = self.config
+        self._still(run)
         x, y = self._free_spot(world, robot_config.base_spec(cfg), x, y, yaw_deg, shift)
         start = world.on_floor(x, y, yaw_deg)
         # the robot as its configuration lists it: the base, then its lights, masts and cameras on their links
@@ -854,9 +858,22 @@ class RobotSession:
                        {"model": actor.spec.model, "format": "센서·ISP 꺼짐 (렌더 그대로)",
                         "size": f"{picture.shape[1]}x{picture.shape[0]}"})
 
+    class Superseded(Exception):
+        """A newer spawn (or a despawn) took this build's place: it stops where it is (no error to show)."""
+
+    def _still(self, run: int) -> None:
+        """Stop a build that was taken over: every spawn builds a ground map from the scene's files (gigabytes on a big scene)
+        and loads the robot onto the render server, and a spawn sent while the server was stuck (a GPU the OS had blocked)
+        left its predecessors holding that memory until their calls returned."""
+        with self.lock:
+            if self.run_id != run:
+                raise self.Superseded()
+
     def _run(self, run: int, scene: str, build) -> None:
         try:
             build(run, scene)
+        except self.Superseded:
+            return
         except Exception as exc:  # noqa: BLE001 - shown on the page
             with self.lock:
                 if self.run_id == run:
