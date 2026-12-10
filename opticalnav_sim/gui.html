@@ -444,7 +444,6 @@ dialog#help::backdrop { background: rgba(5, 8, 10, .62); }
       <div id="watch-note" class="place-hint" hidden></div>
       <div id="session-bar" class="place-hint session-bar" hidden>
         <span id="session-text"></span>
-        <button id="session-resume" type="button" hidden>이 씬으로 돌아가기</button>
         <button id="session-adopt" type="button" hidden>서버 세션 씬 열기</button>
       </div>
       <img class="overlay" id="filtmask-a" alt="" hidden>
@@ -1198,18 +1197,21 @@ function showOpening() {  // a .blend being converted: the scene list is rebuilt
     if (openingSeen) { openingSeen = null; fillScenes(S.scene); }
   }
 }
-// the server's session (Model) against this view's scene: said in words, and the one way back is a button
+// the server's session (Model) against this view's scene: said in words. The viewer follows the server; it never takes the
+// GPU back for its own scene (picking a scene from the menu is the one way to load).
 function showSession() {
   const rec = S.server_session || {}, bar = $("session-bar");
-  const resume = !!(S.started && S.diverged);
+  const diverged = !!(S.started && S.diverged);
   const adopt = !!(rec.scene && rec.scene in (S.scans || {}) && (!S.started || rec.scene !== S.scene));
-  bar.hidden = !(resume || adopt);
-  $("session-resume").hidden = !resume;
+  bar.hidden = !(diverged || adopt);
   $("session-adopt").hidden = !adopt;
-  if (resume) $("session-text").textContent = `렌더 서버가 다른 씬을 올려 두었습니다 — 이 뷰어(${sceneLabel(S.scene)})는 렌더를 멈추고 서버의 마지막 화면을 보여줍니다.`;
-  else if (adopt) $("session-text").textContent = `서버 세션: ${sceneLabel(rec.scene)}${rec.client ? ` (${rec.client})` : ""}`;
+  if (diverged) {
+    const held = (rec.resident || []).map((r) => sceneLabel(Array.isArray(r) ? r[0] : r)).filter((v, i, a) => a.indexOf(v) === i).join(", ");
+    $("session-text").textContent = held
+      ? `렌더 서버 장면: ${held} — 이 뷰어(${sceneLabel(S.scene)})는 렌더를 멈추고 서버의 마지막 화면을 보여줍니다.`
+      : `렌더 서버에 올라간 씬이 없습니다 — 이 뷰어(${sceneLabel(S.scene)})는 렌더를 멈추고 서버의 마지막 화면을 보여줍니다.`;
+  } else if (adopt) $("session-text").textContent = `서버 세션: ${sceneLabel(rec.scene)}${rec.client ? ` (${rec.client})` : ""}`;
 }
-$("session-resume").onclick = () => api("/api/resume", {}).catch((e) => showError(String(e.message || e)));
 $("session-adopt").onclick = () => api("/api/adopt_session", {}).catch((e) => showError(String(e.message || e)));
 function showError(text) { $("error").hidden = !text; $("error").textContent = text || ""; }
 

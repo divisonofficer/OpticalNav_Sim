@@ -1599,6 +1599,8 @@ class Session:
                 if changed:
                     self.version += 1
                     self.cv.notify_all()
+            if changed:
+                self._follow_server()   # the server's resident scenes moved: this view shows what it holds
             time.sleep(period)
 
     # --- the render server's session record (Model): read here, written only for what the user did here ---
@@ -1698,6 +1700,9 @@ class Session:
                     rec = dict(self.server_session or {})
                     scene = rec.get("scene")
                     here = self.view["scan"] if self.started and self.view is not None else None
+                    held = [k[0] for k in (self.renderer or {}).get("resident", []) if k[0] in self.scans]
+                    if held and here not in held:   # the server holds a scene (whoever loaded it): that one is shown here
+                        scene, rec = held[0], {**rec, "client": "server", "pose": rec.get("pose") if rec.get("scene") == held[0] else {}}
                     wanted = scene if scene and scene in self.scans and scene != here and rec.get("client") != self.SESSION_CLIENT \
                         and not (self.opening and not self.opening.get("error")) else None
                 if wanted is None:

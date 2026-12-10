@@ -224,6 +224,20 @@ def test_viewer_follows_the_servers_scene_without_asking_it_to_load():
     assert sim._client.views[-1]["scan"] == "other" and sim._client.views[-1].get("resident_only") is True
 
 
+def test_viewer_follows_a_resident_scene_even_when_the_record_is_its_own():
+    """The server holds another scene (loaded by a script, no record change): the view shows it, with no button to take back."""
+    session, sim = _viewer([["scene", "base", "polar"]])
+    session.run("start", session.start, "scene", "v0", 0.0)
+    session.wait_idle(10)
+    session.allow_load = False
+    session.server_session = {"scene": "scene", "client": "viewer", "pose": {}}
+    session.renderer = {"reachable": True, "resident": [["other", "base", "polar"]]}
+    session._follow_loop()
+    session.wait_idle(10)
+    assert session.status()["scene"] == "other" and not session.allow_load
+    assert sim._client.views[-1]["scan"] == "other" and sim._client.views[-1].get("resident_only") is True
+
+
 def test_viewer_does_not_follow_its_own_record():
     session, sim = _viewer([["scene", "base", "polar"]])
     session.run("start", session.start, "scene", "v0", 0.0)
