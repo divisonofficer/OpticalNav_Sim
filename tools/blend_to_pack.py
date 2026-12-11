@@ -180,7 +180,19 @@ def run_inside(cfg: dict) -> None:
     # the decoded images kept for value_of (float32 RGBA: 268 MB a 4K image), least recently used dropped past this budget,
     # and Blender's own copy freed once read (PH55 and PH04_V2 took the converter past 20 GB)
     PX_BUDGET = float(os.environ.get("OPTICALNAV_B2M_IMAGE_CACHE_GB", "3")) * 1e9
-    hsv_cache: dict = {}   # (image array, hue, saturation, value, factor) -> the HSV node's result
+    # (image array, hue, saturation, value, factor) -> (the array, the HSV node's result), the least recently used dropped past a byte
+    # budget. It was unbounded: GYEONGGI14_01's 316 different 2K results (67 MB each, 619 HUE_SAT nodes) took the converter past
+    # 22 GB and the OOM killer, and every entry held its input array, which kept the images px_cache had let go.
+    hsv_cache: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()
+    HSV_BUDGET = float(os.environ.get("OPTICALNAV_B2M_HSV_CACHE_GB", "1")) * 1e9
+
+    def hsv_put(ck_, x_, out_):
+        hsv_cache[ck_] = (x_, out_)
+        hsv_cache.move_to_end(ck_)
+        held_ = sum(a_.nbytes + b_.nbytes for a_, b_ in hsv_cache.values())
+        while len(hsv_cache) > 1 and held_ > HSV_BUDGET:
+            a_, b_ = hsv_cache.popitem(last=False)[1]
+            held_ -= a_.nbytes + b_.nbytes
 
     def skip_reroute(sock):
         while sock.is_linked and sock.links[0].from_node.type == "REROUTE":
@@ -491,6 +503,7 @@ def run_inside(cfg: dict) -> None:
                 x = np.asarray(x, dtype=np.float32)
                 ck = (id(x), x.shape, hue, sat, val, fc)
                 if ck in hsv_cache and hsv_cache[ck][0] is x:   # the same image, the same change (materials share them)
+                    hsv_cache.move_to_end(ck)
                     return hsv_cache[ck][1]
                 if abs(hue - 0.5) < 1e-6:
                     # no hue shift (most of infinigen's: a value or saturation change): each channel keeps its place
@@ -504,7 +517,7 @@ def run_inside(cfg: dict) -> None:
                     out_ = lerp(fc, x[..., :3], res.astype(np.float32))
                     if x.shape[-1] > 3:
                         out_ = np.concatenate([out_, x[..., 3:]], -1)
-                    hsv_cache[ck] = (x, out_)
+                    hsv_put(ck, x, out_)
                     return out_
                 r, g, b = x[..., 0], x[..., 1], x[..., 2]
                 mx, mn = x.max(-1), x.min(-1)
@@ -518,7 +531,7 @@ def run_inside(cfg: dict) -> None:
                 fn = lambda nn: vv_ - vv_ * ss * np.clip(np.minimum(k(nn), 4 - k(nn)), 0, 1)
                 res = np.stack([fn(5), fn(3), fn(1)], axis=-1)
                 out_ = lerp(fc, x, res)
-                hsv_cache[ck] = (x, out_)
+                hsv_put(ck, x, out_)
                 return out_
             return combine(hsv, c)
         if t in ("MIX_RGB", "MIX"):
@@ -2155,8 +2168,14 @@ def run_inside(cfg: dict) -> None:
     # ``instance`` with its matrix; mirrored copies, emitters, alpha cutouts and world-space textures stay separate shapes. A small one
     # (a 300-polygon leaf card: 7,800 instances made Dr.Jit's frozen recording take over 450 s, its tracing grows with the shape
     # count) is expanded, and Mitsuba merges meshes of one material into a few
+    def has_mods(o_):   # its evaluated mesh is not its mesh data
+        return bool(o_.modifiers) or getattr(o_.data, "shape_keys", None) is not None
+
     def mesh_key(ev_, o_):
-        return (o_.data.name, tuple(s.material.name if s.material else None for s in o_.material_slots))
+        # (an object with modifiers: its own evaluated mesh, one for all its copies and for no other object's, even one sharing
+        # the mesh data: Infinigen's trees, grass and bushes are such objects, thousands of copies each, once written per copy)
+        base = (o_.data.name, tuple(s.material.name if s.material else None for s in o_.material_slots))
+        return base + (o_.name,) if has_mods(o_) else base
     use_counts: dict = collections.Counter()
     for inst_ in dg.object_instances:
         if inst_.object.type == "MESH" and ((inst_.is_instance and instancer_shown(inst_)) or (not inst_.object.original.hide_render and inst_.object.original.name in view_layer.objects)):
@@ -2245,6 +2264,9 @@ def run_inside(cfg: dict) -> None:
         return co2, cid[lv_], tl_.reshape(-1, 3)[keep].ravel(), tmat_[keep]
     if budget > 0:
         tris_of: dict = {}
+        polys_of: dict = {}
+        modded: set = set()   # keys of objects with modifiers
+        obj_of: dict = {}     # mesh key -> an object drawing it
         rep: dict = {}   # mesh data name -> an evaluated object showing it (one without modifiers or shape keys)
         for inst_ in dg.object_instances:
             ob_ = inst_.object
@@ -2256,25 +2278,66 @@ def run_inside(cfg: dict) -> None:
                 lt = np.empty(len(ob_.data.polygons), np.int32)
                 ob_.data.polygons.foreach_get("loop_total", lt)
                 tris_of[k_] = int((lt - 2).sum())
-                if not o_.modifiers and getattr(o_.data, "shape_keys", None) is None:
+                polys_of[k_] = len(lt)
+                obj_of[k_] = o_
+                if not has_mods(o_):
                     rep[k_] = (o_.data.name, o_.name, inst_.is_instance)
-        total_tris = sum(tris_of[k_] * n_ for k_, n_ in use_counts.items() if k_ in tris_of)
+                else:
+                    modded.add(k_)
+        # What the scene costs: a mesh that is written once as a shapegroup and placed by the ``instancer`` shape (the rule of
+        # ``grp`` below) costs its triangles once, its copies being transforms in a file (SEOULGEUN10_01: three tree meshes of
+        # 1-2 M triangles, 142,000 copies, 4,318 billion expanded; BUNDANG11_06 2.6 million million: the trees had been cut to
+        # the floor and the rest clustered to nothing, for a scene whose copies cost a few MB). Every other mesh costs one
+        # copy of its triangles per use. OPTICALNAV_B2M_BUDGET_UNIQUE=0 counts every copy again (the older budget).
+        by_copies = cfg.get("instancer") and os.environ.get("OPTICALNAV_B2M_BUDGET_UNIQUE", "1") == "1"
+        group_mats: dict = {}
+
+        def mats_ok(k_):   # the rule of ``grp`` for materials: an emitter, world-space coordinates or an alpha cut-out stay per object
+            if k_ not in group_mats:
+                ok_ = True
+                for sl_ in obj_of[k_].material_slots:
+                    if sl_.material is None:
+                        continue
+                    _, em_ = material(sl_.material)
+                    ms_ = report["materials"].get(sl_.material.name, {})
+                    if em_ is not None or ms_.get("coord") == "WORLD" or ms_.get("alpha_texture"):
+                        ok_ = False
+                        break
+                group_mats[k_] = ok_
+            return group_mats[k_]
+
+        def cost_copies(k_):
+            n_ = use_counts[k_]
+            if (by_copies and k_ in obj_of and n_ >= 3 and mats_ok(k_) and polys_of.get(k_, 0) >= int(cfg["instance_min_polys"])
+                    and polys_of.get(k_, 0) * n_ >= int(cfg.get("instance_min_total") or 0)):
+                return 1
+            return n_
+        expanded_tris = sum(tris_of[k_] * n_ for k_, n_ in use_counts.items() if k_ in tris_of)
+        total_tris = sum(tris_of[k_] * cost_copies(k_) for k_ in use_counts if k_ in tris_of)
+        report["triangle_budget"] = {"budget": budget, "counted": total_tris, "expanded": expanded_tris}
         # (a mesh drawn once is a candidate too)
         repeated = {k_: tris_of[k_] for k_, n_ in use_counts.items() if k_ in rep and tris_of.get(k_, 0) > min_tris}
-        fixed = total_tris - sum(t_ * use_counts[k_] for k_, t_ in repeated.items())
+        fixed = total_tris - sum(t_ * cost_copies(k_) for k_, t_ in repeated.items())
+        # The meshes made by modifiers (cut later, by clustering) and the repeated ones share what the rest of the scene leaves of
+        # the budget: before, the modifier meshes' triangles were all charged to the repeated ones, so a scene with 275 M of
+        # them left the trees nothing (cut to ``min_tris``) and was clustered flat after (SEOULGEUN10_01, BUNDANG11_06).
+        extra = {k_: tris_of[k_] for k_ in use_counts if k_ not in rep and tris_of.get(k_, 0) > min_tris}
+        g_ = sum(t_ * cost_copies(k_) for k_, t_ in extra.items())
+        room_ = max(0.0, budget - (fixed - g_))
+        fixed_eff = (fixed - g_) + min(g_, 0.5 * room_) if by_copies else fixed
         if total_tris > budget and repeated:
             # only the meshes that hold the triangles are cut: the fewest of the largest (triangles x copies) whose cut is at
             # most 20 % deeper than cutting every repeated mesh alike (PH56: the trees, 294 of 305 M; an air-conditioner of
             # 6k triangles x 12 had been cut to 7 % with the rest, its sharp edges smoothed into dark blotches)
-            order = sorted(repeated, key=lambda k_: -repeated[k_] * use_counts[k_])
-            all_ = sum(repeated[k_] * use_counts[k_] for k_ in order)
-            f_all = max(0.0, budget - fixed) / max(all_, 1)
+            order = sorted(repeated, key=lambda k_: -repeated[k_] * cost_copies(k_))
+            all_ = sum(repeated[k_] * cost_copies(k_) for k_ in order)
+            f_all = max(0.0, budget - fixed_eff) / max(all_, 1)
             big, s_ = [], 0
             for k_ in order:
-                big.append(k_); s_ += repeated[k_] * use_counts[k_]
-                if max(0.0, budget - fixed - (all_ - s_)) / s_ >= 0.8 * f_all:
+                big.append(k_); s_ += repeated[k_] * cost_copies(k_)
+                if max(0.0, budget - fixed_eff - (all_ - s_)) / s_ >= 0.8 * f_all:
                     break
-            f_ = max(0.0, budget - fixed - (all_ - s_)) / max(s_, 1)
+            f_ = max(0.0, budget - fixed_eff - (all_ - s_)) / max(s_, 1)
             plan = {k_: max(min_tris / repeated[k_], f_) for k_ in big if f_ < 1.0}
             for k_, ratio in plan.items():
                 data_name, obj_name, _ = rep[k_]
@@ -2301,16 +2364,14 @@ def run_inside(cfg: dict) -> None:
                     bpy.data.meshes.remove(old_mesh)
             dg.update()
             report["decimated"] = {"budget": budget, "scene_triangles": total_tris,
-                                   "meshes": {rep[k_][0]: {"triangles": tris_of[k_], "copies": use_counts[k_], "ratio": round(r_, 4)}
+                                   "meshes": {rep[k_][0]: {"triangles": tris_of[k_], "copies": use_counts[k_], "counted_copies": cost_copies(k_), "ratio": round(r_, 4)}
                                               for k_, r_ in plan.items()}}
-            print(f"[blend_to_pack] {total_tris / 1e6:.1f} M triangles over the budget of {budget / 1e6:.0f} M: "
+            print(f"[blend_to_pack] {total_tris / 1e6:.1f} M triangles ({expanded_tris / 1e6:.0f} M with every copy) over the budget of {budget / 1e6:.0f} M: "
                   f"{len(plan)} repeated meshes simplified (x{f_:.3f})", flush=True)
         # meshes Decimate cannot reach (made by modifiers, geometry nodes: PH04_V2's Infinigen branches, 4,025 copies of 57k
         # triangles, 228 M): each copy's evaluated mesh is clustered on a grid when it is written (cluster_mesh), if the scene
         # is still over the budget
-        est = total_tris - sum(tris_of[k_] * use_counts[k_] * (1.0 - r_) for k_, r_ in (report.get("decimated") and plan or {}).items())
-        extra = {k_: tris_of[k_] for k_ in use_counts if k_ not in rep and tris_of.get(k_, 0) > min_tris}
-        g_ = sum(t_ * use_counts[k_] for k_, t_ in extra.items())
+        est = total_tris - sum(tris_of[k_] * cost_copies(k_) * (1.0 - r_) for k_, r_ in (report.get("decimated") and plan or {}).items())
         if est > budget and g_ > 0:
             fc_ = max(0.0, budget - (est - g_)) / g_
             if fc_ < 1.0:
@@ -2568,8 +2629,9 @@ def run_inside(cfg: dict) -> None:
         W = np.array(inst.matrix_world, dtype=np.float64)
         W3 = W[:3, :3]
         flip = np.linalg.det(W3) < 0
-        plain = not o.modifiers and getattr(o.data, "shape_keys", None) is None   # its evaluated mesh is its mesh data
-        if key in groups and plain and not flip:
+        plain = not has_mods(o)   # its evaluated mesh is its mesh data
+        shared = plain or use_counts[key] >= 3   # (an object with modifiers: the evaluated mesh of one object, whatever the copy)
+        if key in groups and shared and not flip:
             # a further use of a mesh already made a shapegroup: its matrix alone (each one was evaluated, welded and written
             # again, the same file every time: PH56's 21,400 instances)
             report["objects"] += 1
@@ -2577,7 +2639,8 @@ def run_inside(cfg: dict) -> None:
             pending_inst.append((dist, groups[key], A4 @ W, o.name))
             continue
         # a mesh drawn more than once without modifiers: read from Blender once (to_mesh evaluated it for every copy)
-        mkey = o.data.name if plain and (use_counts[key] >= 2 or o.data.name in decimated_data) else None
+        mkey = (o.data.name if plain and (use_counts[key] >= 2 or o.data.name in decimated_data)
+                else ("obj:" + o.name if shared and not plain else None))
         got = mesh_cache.get(mkey) if mkey else None
         me = None
         try:
@@ -2623,12 +2686,11 @@ def run_inside(cfg: dict) -> None:
             # (and only when its copies hold many polygons: a dozen air-conditioners of 2,888 are cheaper written out, and as
             # instances --max-instances dropped them behind PH56's 8,000 tree copies)
             grp = (use_counts[key] >= 3 and npoly >= int(cfg["instance_min_polys"])
-                   and npoly * use_counts[key] >= int(cfg.get("instance_min_total") or 0) and not o.modifiers and not flip)
+                   and npoly * use_counts[key] >= int(cfg.get("instance_min_total") or 0) and shared and not flip)
             for k in parts if grp else ():
                 mat_ = slots[min(k, len(slots) - 1)]
-                if mat_ is None:
-                    grp = False
-                    break
+                if mat_ is None:   # the default plastic: nothing that differs from copy to copy (Infinigen's branches have no material)
+                    continue
                 _, em_ = material(mat_)
                 ms_ = report["materials"].get(mat_.name, {})
                 # (a program's Object / Generated coordinates and attributes are written into the group's mesh: the same
