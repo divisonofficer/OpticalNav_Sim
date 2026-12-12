@@ -47,6 +47,17 @@ IMPORTER_WATTS = 0.025  # the importer's light boxes glow at (1 + 0.025 W) x col
 
 
 # ---------------------------------------------------------------- inside Blender
+def write_asset(path: Path, data: bytes) -> None:
+    """Write a content-addressed asset (its name is a hash of ``data``) so that the name only ever holds all of ``data``: the bytes go
+    to a file of the process's own and are renamed over the name. A conversion killed mid-write (the OOM killer, a full disk) used to
+    leave a half-written ``mesh_<hash>.ply`` under its final name, and the next run skipped it for existing; the server then failed
+    on "incompatible contents -- is this a triangle mesh?" (BUNDANG11_07)."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
 def run_inside(cfg: dict) -> None:
     import bpy
     import numpy as np
@@ -159,8 +170,8 @@ def run_inside(cfg: dict) -> None:
         if ext not in (".png", ".jpg", ".jpeg", ".exr", ".bmp", ".tga"):
             ext = ".png"
         name = f"tex_{hashlib.sha1(data).hexdigest()[:20]}{ext}"
-        if not (assets / name).exists():
-            (assets / name).write_bytes(data)  # the driver shrinks what is over --max-texture
+        if not (assets / name).exists() or (assets / name).stat().st_size != len(data):
+            write_asset(assets / name, data)  # the driver shrinks what is over --max-texture
         saved[key] = f"assets/{name}"
         return saved[key]
 
@@ -2005,9 +2016,9 @@ def run_inside(cfg: dict) -> None:
         face["n"], face["i"] = 3, tris
         data = head + vert + face.tobytes()
         name = f"mesh_{hashlib.sha1(data).hexdigest()[:20]}.ply"
-        if name not in written and not (assets / name).exists():
+        if name not in written and (not (assets / name).exists() or (assets / name).stat().st_size != len(data)):
             written.add(name)   # written by a thread of its own: closing 1,700 files took 23 s of PH82's conversion
-            writes.append(writer.submit((assets / name).write_bytes, data))
+            writes.append(writer.submit(write_asset, assets / name, data))
         return f"assets/{name}"
 
     def mesh_extra_props(mstat: dict) -> list[str]:
@@ -2310,7 +2321,7 @@ def run_inside(cfg: dict) -> None:
             n_ = use_counts[k_]
             if (by_copies and k_ in obj_of and n_ >= 3 and mats_ok(k_) and polys_of.get(k_, 0) >= int(cfg["instance_min_polys"])
                     and polys_of.get(k_, 0) * n_ >= int(cfg.get("instance_min_total") or 0)):
-                return 1
+                return 2   # the group and its mirrored twin (Infinigen flips about half of its scattered copies)
             return n_
         expanded_tris = sum(tris_of[k_] * n_ for k_, n_ in use_counts.items() if k_ in tris_of)
         total_tris = sum(tris_of[k_] * cost_copies(k_) for k_ in use_counts if k_ in tris_of)
@@ -2339,6 +2350,7 @@ def run_inside(cfg: dict) -> None:
                     break
             f_ = max(0.0, budget - fixed_eff - (all_ - s_)) / max(s_, 1)
             plan = {k_: max(min_tris / repeated[k_], f_) for k_ in big if f_ < 1.0}
+            achieved_: dict = {}   # data name -> triangles left after the cut
             for k_, ratio in plan.items():
                 data_name, obj_name, _ = rep[k_]
                 src = bpy.data.objects.get(obj_name)
@@ -2356,7 +2368,16 @@ def run_inside(cfg: dict) -> None:
                     sh_ = src.data.attributes.get("sharp_edge")
                     if sh_ is not None and any(v_.value for v_ in sh_.data):   # Decimate smooths over the author's sharp edges
                         sharp_by_angle(m_t, 30.0)
-                    mesh_cache[data_name] = mesh_arrays(m_t)
+                    arr_ = mesh_arrays(m_t)
+                    want_ = ratio * repeated[k_]
+                    got_ = len(arr_[0]) // 3
+                    if got_ > 1.3 * want_:
+                        # Collapse stops short on leaf cards that touch nothing (PH66's trees: asked 0.105, left 0.249 of 29k
+                        # triangles, 44 M of the scene's 55.7 M): the rest by vertex clustering
+                        co_c, lv_c, tl_c, tm_c = cluster_mesh(arr_[2], arr_[3], arr_[0], arr_[1], want_ / got_)
+                        arr_ = (tl_c, tm_c, co_c, lv_c, arr_[4], arr_[5], arr_[6])
+                    achieved_[data_name] = len(arr_[0]) // 3
+                    mesh_cache[data_name] = arr_
                 finally:
                     ev_t.to_mesh_clear()
                     old_mesh = tmp.data
@@ -2364,7 +2385,7 @@ def run_inside(cfg: dict) -> None:
                     bpy.data.meshes.remove(old_mesh)
             dg.update()
             report["decimated"] = {"budget": budget, "scene_triangles": total_tris,
-                                   "meshes": {rep[k_][0]: {"triangles": tris_of[k_], "copies": use_counts[k_], "counted_copies": cost_copies(k_), "ratio": round(r_, 4)}
+                                   "meshes": {rep[k_][0]: {"triangles": tris_of[k_], "copies": use_counts[k_], "counted_copies": cost_copies(k_), "ratio": round(r_, 4), "left": achieved_.get(rep[k_][0])}
                                               for k_, r_ in plan.items()}}
             print(f"[blend_to_pack] {total_tris / 1e6:.1f} M triangles ({expanded_tris / 1e6:.0f} M with every copy) over the budget of {budget / 1e6:.0f} M: "
                   f"{len(plan)} repeated meshes simplified (x{f_:.3f})", flush=True)
@@ -2379,7 +2400,7 @@ def run_inside(cfg: dict) -> None:
                 report["clustered"] = {"meshes": len(cluster_plan), "copies": sum(use_counts[k_] for k_ in cluster_plan),
                                        "triangles": g_, "ratio": round(fc_, 4)}
                 print(f"[blend_to_pack] {g_ / 1e6:.1f} M triangles in modifier meshes: {len(cluster_plan)} clustered (x{fc_:.3f})", flush=True)
-    groups: dict = {}  # (mesh key, material slot) -> shapegroup id
+    groups: dict = {}  # (mesh key, mirrored) -> shapegroup id; a mirrored copy (negative determinant) has a group of its own, its winding reversed
     group_xml: dict = {}  # shapegroup id -> its xml, written only if one of its instances is kept
     pending_inst: list = []  # (distance to the nearest author camera, group id, matrix, object name)
     cam_pos = np.array([np.array(o_.matrix_world)[:3, 3] for o_ in scene.objects if o_.type == "CAMERA"]).reshape(-1, 3)
@@ -2612,6 +2633,7 @@ def run_inside(cfg: dict) -> None:
         vn2 /= np.maximum(np.linalg.norm(vn2, axis=1, keepdims=True), 1e-12)
         return co2, vn2[lv_]
 
+    written_by_key: dict = {}   # mesh key -> triangles written for it (against the budget's count, in the report)
     for inst in dg.object_instances:
         ev = inst.object
         o = ev.original
@@ -2631,12 +2653,12 @@ def run_inside(cfg: dict) -> None:
         flip = np.linalg.det(W3) < 0
         plain = not has_mods(o)   # its evaluated mesh is its mesh data
         shared = plain or use_counts[key] >= 3   # (an object with modifiers: the evaluated mesh of one object, whatever the copy)
-        if key in groups and shared and not flip:
+        if (key, bool(flip)) in groups and shared:
             # a further use of a mesh already made a shapegroup: its matrix alone (each one was evaluated, welded and written
             # again, the same file every time: PH56's 21,400 instances)
             report["objects"] += 1
             dist = float(np.linalg.norm(cam_pos - W[:3, 3], axis=1).min()) if len(cam_pos) else 0.0
-            pending_inst.append((dist, groups[key], A4 @ W, o.name))
+            pending_inst.append((dist, groups[key, bool(flip)], A4 @ W, o.name))
             continue
         # a mesh drawn more than once without modifiers: read from Blender once (to_mesh evaluated it for every copy)
         mkey = (o.data.name if plain and (use_counts[key] >= 2 or o.data.name in decimated_data)
@@ -2686,7 +2708,7 @@ def run_inside(cfg: dict) -> None:
             # (and only when its copies hold many polygons: a dozen air-conditioners of 2,888 are cheaper written out, and as
             # instances --max-instances dropped them behind PH56's 8,000 tree copies)
             grp = (use_counts[key] >= 3 and npoly >= int(cfg["instance_min_polys"])
-                   and npoly * use_counts[key] >= int(cfg.get("instance_min_total") or 0) and shared and not flip)
+                   and npoly * use_counts[key] >= int(cfg.get("instance_min_total") or 0) and shared)
             for k in parts if grp else ():
                 mat_ = slots[min(k, len(slots) - 1)]
                 if mat_ is None:   # the default plastic: nothing that differs from copy to copy (Infinigen's branches have no material)
@@ -2851,14 +2873,15 @@ def run_inside(cfg: dict) -> None:
                     report["two_sided_emitters"] = report.get("two_sided_emitters", 0) + 1
                 report["shapes"] += 1
                 report["triangles"] += len(tris)
+                written_by_key[key] = written_by_key.get(key, 0) + len(tris)
             if grp and obj_parts:
-                if key not in groups:
+                if (key, bool(flip)) not in groups:
                     gid = unique_id(f"group_{o.data.name}")
                     inner = "".join(f'    <shape type="ply">\n      <string name="filename" value="{gp}" />\n{gb}    </shape>\n' for gp, gb in obj_parts)
                     group_xml[gid] = f'\n  <shape type="shapegroup" id="{gid}">\n{inner}  </shape>'
-                    groups[key] = gid
+                    groups[key, bool(flip)] = gid
                 dist = float(np.linalg.norm(cam_pos - W[:3, 3], axis=1).min()) if len(cam_pos) else 0.0
-                pending_inst.append((dist, groups[key], A4 @ W, o.name))
+                pending_inst.append((dist, groups[key, bool(flip)], A4 @ W, o.name))
         finally:
             if me is not None:
                 ev.to_mesh_clear()
@@ -2882,7 +2905,7 @@ def run_inside(cfg: dict) -> None:
                 rows = np.asarray([m[:3, :4] for m in mats[part_:part_ + 65536]], dtype="<f4")
                 data = rows.tobytes()
                 name = f"inst_{hashlib.sha1(data).hexdigest()[:20]}.bin"
-                (assets / name).write_bytes(data)
+                write_asset(assets / name, data)
                 sid = unique_id(f"{gid}__copies")
                 shapes_xml.append(f'\n  <shape type="instancer" id="{sid}">\n    <ref id="{gid}" />\n'
                                   f'    <string name="filename" value="assets/{name}" />\n  </shape>')
@@ -3142,6 +3165,11 @@ def run_inside(cfg: dict) -> None:
         report["sky"] = "sky/world.exr"
     progress(0.86, "씬 파일 쓰는 중")
     report["seconds"] = round(time.perf_counter() - t_start, 1)
+    if budget > 0 and "triangle_budget" in report:   # what was counted for the meshes that wrote the most (the count and the files disagreed)
+        report["triangle_budget"]["written"] = sum(written_by_key.values())
+        report["triangle_budget"]["largest_written"] = [
+            {"mesh": str(k_)[:60], "written": w_, "counted": tris_of.get(k_), "uses": use_counts.get(k_)}
+            for k_, w_ in sorted(written_by_key.items(), key=lambda kv: -kv[1])[:12]]
     for w_ in writes:   # every mesh file on disk before the scene is
         w_.result()
     writer.shutdown()
