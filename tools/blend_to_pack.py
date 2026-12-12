@@ -133,6 +133,10 @@ def run_inside(cfg: dict) -> None:
         print(f"[progress] {frac:.3f} {stage}", flush=True)  # the driver forwards these lines (the render server's status, the viewer's bar)
 
     progress(0.04, ".blend 읽는 중")
+    if os.environ.get("OPTICALNAV_B2M_TRACE"):   # where the converter is, every N seconds (a stuck or growing run: py-spy cannot attach here)
+        import faulthandler
+        secs_, _, path_ = os.environ["OPTICALNAV_B2M_TRACE"].partition(":")   # "SECONDS:FILE" (the driver forwards only some of the output lines)
+        faulthandler.dump_traceback_later(float(secs_), repeat=True, file=open(path_ or "/tmp/b2m_trace.txt", "w"))
 
     def warn(msg: str) -> None:
         if msg not in report["warnings"]:
@@ -2187,10 +2191,12 @@ def run_inside(cfg: dict) -> None:
         # the mesh data: Infinigen's trees, grass and bushes are such objects, thousands of copies each, once written per copy)
         base = (o_.data.name, tuple(s.material.name if s.material else None for s in o_.material_slots))
         return base + (o_.name,) if has_mods(o_) else base
+    progress(0.045, "메시 사용 횟수 세는 중")
     use_counts: dict = collections.Counter()
     for inst_ in dg.object_instances:
         if inst_.object.type == "MESH" and ((inst_.is_instance and instancer_shown(inst_)) or (not inst_.object.original.hide_render and inst_.object.original.name in view_layer.objects)):
             use_counts[mesh_key(inst_.object, inst_.object.original)] += 1
+    progress(0.05, f"사용 횟수: 서로 다른 메시 {len(use_counts)}개")
     n_total, n_done = max(sum(use_counts.values()), 1), [0]
     mesh_cache: dict = {}   # mesh data name -> its arrays (local space), for meshes drawn more than once without modifiers
 
@@ -2273,6 +2279,7 @@ def run_inside(cfg: dict) -> None:
         co2 = np.zeros((nc, 3)); np.add.at(co2, cid, co_)
         co2 /= np.maximum(np.bincount(cid, minlength=nc), 1)[:, None]
         return co2, cid[lv_], tl_.reshape(-1, 3)[keep].ravel(), tmat_[keep]
+    progress(0.052, "삼각형 예산 계산")
     if budget > 0:
         tris_of: dict = {}
         polys_of: dict = {}
@@ -2351,17 +2358,22 @@ def run_inside(cfg: dict) -> None:
             f_ = max(0.0, budget - fixed_eff - (all_ - s_)) / max(s_, 1)
             plan = {k_: max(min_tris / repeated[k_], f_) for k_ in big if f_ < 1.0}
             achieved_: dict = {}   # data name -> triangles left after the cut
+            # the cuts are evaluated in a scene of their own: linking a temporary object into the real scene and updating its
+            # depsgraph re-evaluated every instance of it each time (SEOULGEUN10_01: 700,000 of them; minutes and GBs a mesh)
+            tmp_scene = bpy.data.scenes.new("__b2m_decimate")
+            with bpy.context.temp_override(scene=tmp_scene, view_layer=tmp_scene.view_layers[0]):
+                dg_t = bpy.context.evaluated_depsgraph_get()
             for k_, ratio in plan.items():
                 data_name, obj_name, _ = rep[k_]
                 src = bpy.data.objects.get(obj_name)
                 if src is None or data_name in mesh_cache:
                     continue
                 tmp = bpy.data.objects.new("__b2m_decimate", src.data.copy())
-                scene.collection.objects.link(tmp)
+                tmp_scene.collection.objects.link(tmp)
                 mod = tmp.modifiers.new("decimate", "DECIMATE")
                 mod.ratio = float(ratio)
-                dg.update()
-                ev_t = tmp.evaluated_get(dg)
+                dg_t.update()
+                ev_t = tmp.evaluated_get(dg_t)
                 m_t = ev_t.to_mesh()
                 decimated_data.add(data_name)
                 try:
@@ -2383,6 +2395,7 @@ def run_inside(cfg: dict) -> None:
                     old_mesh = tmp.data
                     bpy.data.objects.remove(tmp)
                     bpy.data.meshes.remove(old_mesh)
+            bpy.data.scenes.remove(tmp_scene)
             dg.update()
             report["decimated"] = {"budget": budget, "scene_triangles": total_tris,
                                    "meshes": {rep[k_][0]: {"triangles": tris_of[k_], "copies": use_counts[k_], "counted_copies": cost_copies(k_), "ratio": round(r_, 4), "left": achieved_.get(rep[k_][0])}
@@ -2412,6 +2425,7 @@ def run_inside(cfg: dict) -> None:
     # what a recording holds: PH51 (37,513 shapes) at 34,000 weighted instructions recorded past 22 GB, PH20 (6,109 shapes)
     # at 31,000 did not. All materials are converted once up front; past the budget the most expensive ones (cost x their
     # objects, up to the per-object cap) go back to their means until the rest fits.
+    progress(0.056, "재질 프로그램 예산")
     PROGRAM_BUDGET = float(os.environ.get("OPTICALNAV_B2M_PROGRAM_BUDGET", "25000"))
     OP_COST = {"noise": 8, "voronoi": 30, "brick": 4, "wave": 10, "magic": 4, "imgat": 2, "img": 2, "whitenoise": 2}
 
