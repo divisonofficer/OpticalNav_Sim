@@ -682,7 +682,10 @@ GLASS_NEE = os.environ.get("OPTICALNAV_GLASS_NEE", "0") != "0"
 FAR_ALBEDO = os.environ.get("OPTICALNAV_FAR_ALBEDO", "0") != "0"
 FAR_ALBEDO_M = tuple(float(v) for v in os.environ.get("OPTICALNAV_FAR_ALBEDO_M", "1,10").split(","))
 # a scene of more triangles than this records passes of 16 samples whatever --freeze-spp says (Renderer.scene_freeze_spp)
-FREEZE_SPP_HEAVY_TRIS = float(os.environ.get("OPTICALNAV_FREEZE_SPP_HEAVY_TRIS", "20e6"))
+# (a coarse guard: triangles say little about memory, GYEONGGI14_02's 27.8 M took 10 GB less than PH66's 30.5 M); what decides
+# is the GPU memory free once the scene is loaded (Resident: under FREEZE_SPP_MIN_FREE_GB, passes of 16)
+FREEZE_SPP_HEAVY_TRIS = float(os.environ.get("OPTICALNAV_FREEZE_SPP_HEAVY_TRIS", "40e6"))
+FREEZE_SPP_MIN_FREE_GB = float(os.environ.get("OPTICALNAV_FREEZE_SPP_MIN_FREE_GB", "16"))
 SECONDARY_LOD = os.environ.get("OPTICALNAV_SECONDARY_LOD", "0") != "0"   # off: its cyclestex side took recordings past 20 GB
 # Denoiser guides: a denoised view also gets its first surfaces' diffuse albedo and normals (one ray a pixel, noiseless;
 # Resident.guide_images) for the OptiX denoiser, which then tells texture and edges from noise the same way in every
@@ -1949,16 +1952,16 @@ def grid_visibility_cached(mi, scene, cells: np.ndarray, cell: float, centre: np
                                  GRID_VIS_FLOOR]).encode())
     for a in (cells, centre, radius):
         h.update(np.ascontiguousarray(a, np.float64).tobytes())
-    path = ABORT_FILE.parent / "grid_visibility" / f"{h.hexdigest()}.npy"
-    with contextlib.suppress(OSError, ValueError):
-        vis = np.load(path)
+    path = ABORT_FILE.parent / "grid_visibility" / f"{h.hexdigest()}.npz"   # compressed: a few distinct values (k / rays)
+    with contextlib.suppress(OSError, ValueError, KeyError):
+        vis = np.load(path)["vis"]
         if vis.shape == (len(cells), len(centre)):
             print(f"[resident] light grid visibility from the cache ({path.name})", flush=True)
             return vis
     vis = grid_visibility(mi, scene, cells, cell, centre, radius, rays)
     with contextlib.suppress(OSError):
         path.parent.mkdir(parents=True, exist_ok=True)
-        np.save(path, vis)
+        np.savez_compressed(path, vis=vis)
     return vis
 
 
@@ -2829,6 +2832,18 @@ class Resident:
         # a request whose spp is a multiple of this replays the recording at this spp that many times (new
         # seeds, averaged), so a new spp records nothing; 0 records every spp as asked
         self.freeze_spp = int(freeze_spp)
+        if self.freeze_spp > 16:
+            # a pass of 64 samples is a wavefront of four times the paths: only with GPU memory to spare once the scene is
+            # loaded (GYEONGGI14_02, 27.8 M triangles, ended at 19.9 of 32.6 GB in use with it; PH66, 30.5 M, at 29.8)
+            gpus = gpu_memory()
+            free = min((g["total_mb"] - g["used_mb"]) / 1024.0 for g in gpus) if gpus else None
+            if free is not None and free < FREEZE_SPP_MIN_FREE_GB:
+                print(f"[resident] {self.name}: {free:.1f} GB of GPU memory free after the load, passes of 16 samples "
+                      f"instead of {self.freeze_spp} (under {FREEZE_SPP_MIN_FREE_GB:g} GB)", flush=True)
+                self.freeze_spp = 16
+            elif free is not None:
+                print(f"[resident] {self.name}: {free:.1f} GB of GPU memory free after the load, passes of {self.freeze_spp} samples",
+                      flush=True)
         self.sensor_input = FREEZE_INPUT == "sensor" and self.k_flash is None
         self.frozen: dict[tuple, object] = {}
         self.batch_sensors: dict[tuple, object] = {}

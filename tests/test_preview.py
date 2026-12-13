@@ -69,7 +69,7 @@ def test_a_heavy_scene_records_passes_of_16_samples():
     r = server.Renderer.__new__(server.Renderer)
     r.freeze_spp = 64
     r.meta = {"light": {"converter": {"report": {"triangles": 4_000_000}}},
-              "heavy": {"converter": {"report": {"triangles": 30_000_000}}}, "plain": {}}
+              "heavy": {"converter": {"report": {"triangles": 50_000_000}}}, "plain": {}}
     assert [r.scene_freeze_spp(s) for s in ("light", "heavy", "plain", "unknown")] == [64, 16, 64, 64]
     r.freeze_spp = 16
     assert r.scene_freeze_spp("heavy") == 16
