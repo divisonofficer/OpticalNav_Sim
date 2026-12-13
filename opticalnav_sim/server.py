@@ -685,7 +685,9 @@ FAR_ALBEDO_M = tuple(float(v) for v in os.environ.get("OPTICALNAV_FAR_ALBEDO_M",
 # (a coarse guard: triangles say little about memory, GYEONGGI14_02's 27.8 M took 10 GB less than PH66's 30.5 M); what decides
 # is the GPU memory free once the scene is loaded (Resident: under FREEZE_SPP_MIN_FREE_GB, passes of 16)
 FREEZE_SPP_HEAVY_TRIS = float(os.environ.get("OPTICALNAV_FREEZE_SPP_HEAVY_TRIS", "40e6"))
-FREEZE_SPP_MIN_FREE_GB = float(os.environ.get("OPTICALNAV_FREEZE_SPP_MIN_FREE_GB", "16"))
+# (2 GB: GYEONGGI14_02 has 10.2 GB free after its load and ends at 19.9 GB in use with passes of 16 and of 64 alike, PH66
+# rendered at 64 with 2.8 GB left: the wavefront reuses what the load freed, so only a scene at the brink is held back)
+FREEZE_SPP_MIN_FREE_GB = float(os.environ.get("OPTICALNAV_FREEZE_SPP_MIN_FREE_GB", "2"))
 SECONDARY_LOD = os.environ.get("OPTICALNAV_SECONDARY_LOD", "0") != "0"   # off: its cyclestex side took recordings past 20 GB
 # Denoiser guides: a denoised view also gets its first surfaces' diffuse albedo and normals (one ray a pixel, noiseless;
 # Resident.guide_images) for the OptiX denoiser, which then tells texture and edges from noise the same way in every
