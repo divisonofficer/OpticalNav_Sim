@@ -88,21 +88,30 @@ def _despeckle(img: np.ndarray, iterations: int = 3) -> np.ndarray:
     h, w = out.shape[:2]
     for _ in range(iterations):
         lum = out @ LUMA
-        pad = np.pad(out, ((1, 1), (1, 1), (0, 0)), mode="edge")
+        dark = lum < 0.08
+        if not dark.any():   # (no candidate: the neighbour sums below are not needed; most frames end here)
+            break
         lpad = np.pad(lum, 1, mode="edge")
-        acc = np.zeros_like(out)
         lacc = np.zeros((h, w), np.float32)
         for dy in range(3):
             for dx in range(3):
                 if dx == 1 and dy == 1:
                     continue
-                acc += pad[dy:dy + h, dx:dx + w]
                 lacc += lpad[dy:dy + h, dx:dx + w]
         mean_lum = lacc / 8.0
-        speckle = (lum < 0.08) & (mean_lum > lum + 0.10) & (mean_lum > 0.12)
+        speckle = dark & (mean_lum > lum + 0.10) & (mean_lum > 0.12)
         if not speckle.any():
             break
-        out[speckle] = (acc / 8.0)[speckle]
+        # the colour of the eight neighbours at the speckles only, summed in the same order as over the whole image
+        ys, xs = np.nonzero(speckle)
+        pad = np.pad(out, ((1, 1), (1, 1), (0, 0)), mode="edge")
+        acc = np.zeros((len(ys), out.shape[2]), np.float32)
+        for dy in range(3):
+            for dx in range(3):
+                if dx == 1 and dy == 1:
+                    continue
+                acc += pad[ys + dy, xs + dx]
+        out[ys, xs] = acc / 8.0
     return np.clip(out, 0.0, 1.0)
 
 
@@ -111,19 +120,22 @@ def rgb_preview(rgb: np.ndarray, s0: np.ndarray, s1: np.ndarray, s2: np.ndarray,
     """Defaults are the polar preview recipe; production's plain RGB camera uses 0.995 and no blur."""
     from PIL import Image, ImageFilter
 
-    s0_l = s0 @ LUMA
-    finite = np.isfinite(s0_l) & np.isfinite(s1 @ LUMA) & np.isfinite(s2 @ LUMA)
-    pos = s0_l[finite & (s0_l > 0)]
-    ctx_scale = max(float(np.quantile(pos, 0.995)) if pos.size else 1.0, 1e-6)
-    ctx = np.clip(np.sqrt(np.clip(np.where(finite, s0_l, 0.0), 0.0, None) / ctx_scale), 0.0, 1.0)
-    context = np.repeat((0.12 + 0.88 * ctx)[:, :, None], 3, axis=2).astype(np.float32)
-    context[~finite] = 0.18
+    valid = np.all(np.isfinite(rgb), axis=2)
+    context = None
+    if not valid.all():   # the grey context is what invalid pixels are filled from: made only when there are any
+        s0_l = s0 @ LUMA
+        finite = np.isfinite(s0_l) & np.isfinite(s1 @ LUMA) & np.isfinite(s2 @ LUMA)
+        pos = s0_l[finite & (s0_l > 0)]
+        ctx_scale = max(float(np.quantile(pos, 0.995)) if pos.size else 1.0, 1e-6)
+        ctx = np.clip(np.sqrt(np.clip(np.where(finite, s0_l, 0.0), 0.0, None) / ctx_scale), 0.0, 1.0)
+        context = np.repeat((0.12 + 0.88 * ctx)[:, :, None], 3, axis=2).astype(np.float32)
+        context[~finite] = 0.18
 
     safe = np.where(np.isfinite(rgb), rgb, 0.0)
     positive = safe[safe > 0]
     scale = max(float(np.quantile(positive, percentile)) if positive.size else 1.0, 1e-6)
     preview = np.clip(_srgb(safe / scale), 0.0, 1.0).astype(np.float32)
-    preview = _fill_invalid(preview, np.all(np.isfinite(rgb), axis=2), context, iterations=8)
+    preview = _fill_invalid(preview, valid, context, iterations=8)
     preview = _despeckle(preview, iterations=3)
     u8 = np.clip(np.round(preview * 255.0), 0, 255).astype(np.uint8)
     if blur <= 0.0:
