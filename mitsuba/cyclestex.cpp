@@ -4,6 +4,7 @@
 #include <mitsuba/core/properties.h>
 #include <mitsuba/core/string.h>
 #include <cstring>
+#include <cstdlib>
 #include <sstream>
 
 NAMESPACE_BEGIN(mitsuba)
@@ -82,6 +83,9 @@ public:
         m_preview = props.get_texture<Texture>("preview", .5f);
         m_bump_strength = props.get<ScalarFloat>("bump_strength", 1.f);
         m_bump_distance = props.get<ScalarFloat>("bump_distance", 1.f);
+        // OPTICALNAV_CTEX_BUMP=0: a height's gradient is 0 (no relief), to measure what the three runs of a bump cost
+        if (const char *e = std::getenv("OPTICALNAV_CTEX_BUMP"))
+            m_bump_off = std::strcmp(e, "0") == 0;
         // its mean read now, on the host: a BSDF may ask for it while a frozen render records (a read of a device
         // value there fails the recording)
         m_mean = dr::slice(m_preview->mean());
@@ -764,6 +768,8 @@ public:
     /// height's differentials. Three runs of the program, for a bump's height only.
     Vector2f eval_1_grad(const SurfaceInteraction3f &si, Mask active) const override {
         MI_MASKED_FUNCTION(ProfilerPhase::TextureEvaluate, active);
+        if (m_bump_off)
+            return Vector2f(0.f);
         Float h0 = run(si, active).x();
         // a step near a pixel's footprint on a wall a few metres away (1.5 mm made a brick edge's slope near vertical: black)
         Float eu = 1e-2f / dr::maximum(dr::norm(si.dp_du), 1e-6f), ev = 1e-2f / dr::maximum(dr::norm(si.dp_dv), 1e-6f);
@@ -785,6 +791,7 @@ public:
     }
 
     Float mean() const override { return Float(m_mean); }
+    bool m_bump_off = false;   // OPTICALNAV_CTEX_BUMP=0 (a measurement)
     ScalarFloat m_bump_strength = 1.f, m_bump_distance = 1.f;   // a Bump node's Strength and Distance (eval_1_grad)
     bool is_spatially_varying() const override { return true; }
 
