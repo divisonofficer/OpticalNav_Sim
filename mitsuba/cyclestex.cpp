@@ -224,14 +224,20 @@ public:
         float fscale = 1.f, amp = 1.f, maxamp = 0.f;
         Float sum(0.f);
         auto sn = [&](float s) { return dims == 2 ? snoise2(p.x() * s, p.y() * s) : snoise3(p * s); };
+        // An octave whose amplitude is under 1e-4 of the amplitudes before it moves the value by less than a display step and
+        // is not evaluated (its share of the normalisation stays): GYEONGGI14_02's 13 bump heights of detail 14 at roughness
+        // 0.0078 are 2 Perlin lookups instead of 15, three times a shading point.
+        auto silent = [&](int i) { return i > 0 && amp < 1e-4f * maxamp; };
         for (int i = 0; i <= (int) detail; i++) {
-            Float t = sn(fscale);
-            sum += t * amp;
+            if (!silent(i))
+                sum += sn(fscale) * amp;
             maxamp += amp;
             amp *= roughness;
             fscale *= lacunarity;
         }
         float rmd = detail - std::floor(detail);
+        if (rmd != 0.f && silent(1))
+            rmd = 0.f;
         if (rmd != 0.f) {
             Float t = sn(fscale);
             Float sum2 = sum + t * amp;
