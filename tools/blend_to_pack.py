@@ -466,8 +466,8 @@ def run_inside(cfg: dict) -> None:
         if t in ("TEX_NOISE", "TEX_VORONOI", "TEX_MUSGRAVE", "TEX_WHITE_NOISE", "TEX_WAVE", "TEX_MAGIC", "TEX_GRADIENT", "TEX_CHECKER", "SEPXYZ",
                  "TEX_COORD", "NEW_GEOMETRY", "OBJECT_INFO", "AMBIENT_OCCLUSION", "LAYER_WEIGHT", "FRESNEL", "BEVEL"):
             return const(0.5)  # a procedural pattern: its mean
-        if t == "ATTRIBUTE":
-            mean = attr_mean(cur_mat[0], n.attribute_name)
+        if t in ("ATTRIBUTE", "VERTEX_COLOR"):   # (a Color Attribute node is an Attribute node of the geometry, by layer name)
+            mean = attr_mean(cur_mat[0], n.attribute_name if t == "ATTRIBUTE" else n.layer_name)
             if mean is None:
                 warn("attribute node read as 1.0 (no colour attribute of that name)")
                 return const(1.0)
@@ -682,7 +682,7 @@ def run_inside(cfg: dict) -> None:
     # value_of's path (and the report counts it under ``procedural_fallback``).
     # (Object Info alone does not make a program: its per-object value is worth a BSDF per object only beside a pattern;
     # PH02 with it had 112 of 126 materials as programs and its renders past 22 GB)
-    PROCEDURAL = ("TEX_NOISE", "ATTRIBUTE", "TEX_BRICK", "TEX_CHECKER", "TEX_GRADIENT", "TEX_WHITE_NOISE",
+    PROCEDURAL = ("TEX_NOISE", "ATTRIBUTE", "VERTEX_COLOR", "TEX_BRICK", "TEX_CHECKER", "TEX_GRADIENT", "TEX_WHITE_NOISE",
                   "TEX_WAVE", "TEX_VORONOI", "TEX_MAGIC")
     ctex_defs: list[str] = []      # top-level image textures the programs reference by id
     ctex_ids: dict[tuple, str] = {}
@@ -742,7 +742,7 @@ def run_inside(cfg: dict) -> None:
         return "[" + ",".join(fnum(x) for x in v[:3]) + "]"
 
     def attr_key(name: str) -> str:
-        """A colour attribute's name as a PLY property prefix (Mitsuba groups ``<prefix>_r/g/b`` as ``vertex_<prefix>``)."""
+        """A colour attribute's name as a PLY property prefix (written as ``<prefix>_x/y/z``, which Mitsuba groups as ``vertex_<prefix>``)."""
         return "c" + re.sub(r"[^0-9A-Za-z]", "", name)[:24] + hashlib.sha1(name.encode()).hexdigest()[:6]
 
     def compile_sock(P: Prog, sock, want: str, depth: int = 0) -> str:
@@ -894,7 +894,8 @@ def run_inside(cfg: dict) -> None:
             if co is None:
                 # a computed lookup (Geometry Position through math, a triplanar blend): the image at that vector's x, y
                 vs_ = skip_reroute(n.inputs["Vector"])
-                if not vs_.is_linked or getattr(n, "projection", "FLAT") != "FLAT":
+                proj_ = getattr(n, "projection", "FLAT")
+                if not vs_.is_linked or proj_ not in ("FLAT", "BOX"):
                     raise Unsupported("image coordinates")
                 x_ = c(vs_, "vector")
                 path_ = image_file(n.image)
@@ -912,6 +913,24 @@ def run_inside(cfg: dict) -> None:
                     if len(P.imgs) >= 8:
                         raise Unsupported("over 8 images")
                     P.imgs.append(tid_)
+                if proj_ == "BOX":
+                    # Box projection of a computed vector (BUNDANG11_10's walls: the plaster's image at Position x 0.55; the
+                    # program refused it and the wall fell back to one colour, white for coral over mint tiles): the image on
+                    # the plane the normal faces most, at (y, z), (x, z) or (y, x) as Cycles looks it up. The normal is the
+                    # world's (Cycles: the object's; the same for an unrotated object), the blend band between two planes is
+                    # not made (it is where a surface is oblique to all three).
+                    P.stat.setdefault("approx", []).append("box projection by the world normal, unblended")
+                    Li_ = np.asarray(L, float).T
+                    nb_ = P.emit("affine " + P.emit("nrm") + " " + " ".join(fnum(v) for v in Li_.ravel()) + " 0 0 0")
+                    zero_ = P.emit("const 0")
+                    an_ = [P.emit(f"math ABSOLUTE {P.emit(f'sep {nb_} {k_}')} {zero_} {zero_}") for k_ in range(3)]
+                    xc_ = [P.emit(f"sep {x_} {k_}") for k_ in range(3)]
+                    at_ = lambda a_, b_: P.emit(f"imgat {P.emit(f'comb {xc_[a_]} {xc_[b_]} {zero_}')} {P.imgs.index(tid_)}")
+                    cx_, cy_, cz_ = at_(1, 2), at_(0, 2), at_(1, 0)
+                    gt_ = lambda a_, b_: P.emit(f"math GREATER_THAN {an_[a_]} {an_[b_]} {zero_}")
+                    wx_ = P.emit(f"math MULTIPLY {gt_(0, 1)} {gt_(0, 2)} {zero_}")
+                    r_ = P.emit(f"lerp {gt_(1, 2)} {cz_} {cy_}")
+                    return P.emit(f"lerp {wx_} {r_} {cx_}"), "color"
                 return P.emit(f"imgat {x_} {P.imgs.index(tid_)}"), "color"
             if co[1] != "UV":   # projected into the mesh's uv by the material's first projection (the mesh writer below)
                 if P.stat.setdefault("coord", co[1]) != co[1]:
@@ -958,11 +977,16 @@ def run_inside(cfg: dict) -> None:
                     raise Unsupported("over 8 images")
                 P.imgs.append(tid)
             return P.emit(f"img {P.imgs.index(tid)}"), "color"
-        if t == "ATTRIBUTE":
-            if n.attribute_type != "GEOMETRY" or not n.attribute_name:
+        if t in ("ATTRIBUTE", "VERTEX_COLOR"):
+            # a Color Attribute node (BUNDANG11_07's parquet: a tint per board, "Board tint"; read as its mean the herringbone
+            # was one colour) is the geometry's attribute of its layer name
+            an_ = n.attribute_name if t == "ATTRIBUTE" else n.layer_name
+            if (t == "ATTRIBUTE" and n.attribute_type != "GEOMETRY") or not an_:
                 raise Unsupported("attribute type")
-            k = attr_key(n.attribute_name)
-            P.stat.setdefault("program_attrs", {})[n.attribute_name] = k
+            if name == "Alpha":
+                return P.emit("const 1"), "float"
+            k = attr_key(an_)
+            P.stat.setdefault("program_attrs", {})[an_] = k
             r = P.emit(f"attr {k}")
             if name == "Fac":
                 return P.emit(f"avg {r}"), "float"
@@ -1366,6 +1390,15 @@ def run_inside(cfg: dict) -> None:
             ior = min(1.0 / max(ior, 1e-6), 50.0)
         elif ior < 1.0005:
             ior = 1.0005
+        # Specular IOR Level scales F0 by twice its value (0.5: as the IOR says), the IOR then being the one of that F0 (Cycles'
+        # principled closure). HSSD's assets pair IOR 0 with a level near 0.13: F0 0.27, a glazed ceramic; read as F0 0.92
+        # GYEONGGI14_11's white vases and cups were chrome and its floors wet.
+        sl_ = node.inputs.get("Specular IOR Level")
+        level = float(sl_.default_value) if sl_ is not None and not sl_.is_linked else 0.5
+        if abs(level - 0.5) > 1e-3:
+            f0 = min(max(((ior - 1.0) / (ior + 1.0)) ** 2 * 2.0 * level, 0.0), 0.92)
+            stat["specular_level"] = round(level, 4)
+            ior = max((1.0 + math.sqrt(f0)) / (1.0 - math.sqrt(f0)), 1.0005)
         emission = None
         es = node.inputs["Emission Strength"]
         if not es.is_linked and float(es.default_value) > 0:
@@ -1441,7 +1474,12 @@ def run_inside(cfg: dict) -> None:
             if hs_.is_linked and has_procedural(hs_):
                 st_, _ = scalar_const(bn.inputs["Strength"], 1.0)
                 di_, _ = scalar_const(bn.inputs["Distance"], 1.0)
-                core = bump_wrap(core, hs_, di_ * (-1.0 if bn.invert else 1.0), stat, ind, strength=st_)
+                if st_ <= 0.0:
+                    # a strength that reads 0 (BUNDANG11_10's walls: a mask of the tiled band, 0 on the plaster) is no bump; the
+                    # bumpmap written for it left the one wall that has a UV map black
+                    stat["bump_ignored"] = "strength 0"
+                else:
+                    core = bump_wrap(core, hs_, di_ * (-1.0 if bn.invert else 1.0), stat, ind, strength=st_)
         if ns_.is_linked and not stat.get("normalmap") and not stat.get("bumpmap"):
             stat["bump_ignored"] = True
         return core, emission
@@ -2029,7 +2067,9 @@ def run_inside(cfg: dict) -> None:
         """The vertex attributes a material's cyclestex programs read (program_xml): PLY property names."""
         props = []   # (Object and Generated coordinates are folded into the program per object: place_program)
         for _, k in sorted((mstat.get("program_attrs") or {}).items()):
-            props += [f"{k}_r", f"{k}_g", f"{k}_b"]
+            # (_x/_y/_z, not _r/_g/_b: Mitsuba's PLY loader names an r, g, b triple vertex_<prefix>_color, and the programs' "attr"
+            # reads vertex_<prefix>: every colour attribute read 0, black wherever a program multiplied by one)
+            props += [f"{k}_x", f"{k}_y", f"{k}_z"]
         return props
 
     def mesh_extra_columns(mstat: dict, me, co, lv, flat) -> "np.ndarray":
@@ -2040,7 +2080,7 @@ def run_inside(cfg: dict) -> None:
         for name, _ in sorted((mstat.get("program_attrs") or {}).items(), key=lambda kv: kv[1]):
             a = me.attributes.get(name)
             vals = np.zeros((len(flat), 3))
-            if a is not None and a.domain in ("POINT", "CORNER") and len(a.data):
+            if a is not None and a.domain in ("POINT", "CORNER", "FACE") and len(a.data):
                 if a.data_type in ("FLOAT_COLOR", "BYTE_COLOR"):
                     arr = np.empty(len(a.data) * 4, np.float32)
                     a.data.foreach_get("color", arr)
@@ -2055,7 +2095,11 @@ def run_inside(cfg: dict) -> None:
                     arr = np.repeat(arr[:, None], 3, axis=1)
                 else:
                     arr = None
-                if arr is not None:
+                if arr is not None and a.domain == "FACE":   # a value per face (a tint per board): the face of each corner
+                    lt_ = np.empty(len(me.polygons), np.int32)
+                    me.polygons.foreach_get("loop_total", lt_)
+                    vals = arr[np.repeat(np.arange(len(lt_)), lt_)[flat]]
+                elif arr is not None:
                     vals = arr[flat] if a.domain == "CORNER" else arr[lv[flat]]
             cols.append(vals)
         return np.concatenate(cols, axis=1) if cols else np.zeros((len(flat), 0))
