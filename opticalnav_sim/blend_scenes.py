@@ -40,9 +40,11 @@ def parse_spec(spec: str) -> tuple[str, Path]:
     return scene_id(path), path
 
 
-def up_to_date(pack: Path, sid: str, blend: Path) -> bool:
+def up_to_date(pack: Path, sid: str, blend: Path, any_converter: bool = False) -> bool:
     """Whether the scene was converted from this file as it is (its size and time: a file moved since, as a scene library's
-    are, is the same file) by this converter."""
+    are, is the same file) by this converter; ``any_converter``: by whichever converter (the file is what must not have changed:
+    an edit to tools/blend_to_pack.py makes every pack's stamp stale, and a server that reconverted each scene it was asked
+    for on that account made a client wait half an hour for a scene it had been served the day before)."""
     stamp = pack / "scenes" / sid / ".source.json"
     if not (pack / "scenes" / sid / "base.xml").is_file() or not stamp.is_file():
         return False
@@ -51,17 +53,32 @@ def up_to_date(pack: Path, sid: str, blend: Path) -> bool:
         old = json.loads(stamp.read_text())
     except ValueError:
         return False
+    if any_converter:
+        return (old.get("size"), old.get("mtime_ns")) == (st.st_size, st.st_mtime_ns)
     return (old.get("size"), old.get("mtime_ns"), old.get("converter")) == (st.st_size, st.st_mtime_ns, converter_version())
 
 
-def ensure(pack: Path, sid: str, blend: Path, force: bool = False, moved: dict | None = None) -> float:
+def stale(pack: Path) -> list[str]:
+    """The scenes of ``pack`` converted by another converter than the present one (served as they are; tools/preconvert-style
+    runs of ``ensure`` upgrade them)."""
+    out = []
+    for stamp in sorted((Path(pack) / "scenes").glob("*/.source.json")):
+        try:
+            if json.loads(stamp.read_text()).get("converter") != converter_version():
+                out.append(stamp.parent.name)
+        except ValueError:
+            out.append(stamp.parent.name)
+    return out
+
+
+def ensure(pack: Path, sid: str, blend: Path, force: bool = False, moved: dict | None = None, any_converter: bool = False) -> float:
     """Convert ``blend`` into the scene ``sid`` of ``pack`` unless it is already (seconds spent; 0 if nothing to do). The file
     itself is never opened: a working copy is (blend_paths.working_copy), its relative paths read from where the file was
     made (``moved``: a scene library's manifests, old path -> new path)."""
     from . import blend_paths
     if not blend.is_file():
         raise SystemExit(f"--blend: {blend} is not a file")
-    if not force and up_to_date(pack, sid, blend):
+    if not force and up_to_date(pack, sid, blend, any_converter):
         return 0.0
     pack.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()

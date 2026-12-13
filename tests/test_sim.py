@@ -1468,8 +1468,15 @@ def test_blend_scenes_ids_lists_and_cache_stamp(tmp_path):
     (scene / ".source.json").write_text(json.dumps({"blend": str(f.resolve()), "size": st.st_size, "mtime_ns": st.st_mtime_ns,
                                                     "converter": blend_scenes.converter_version()}))
     assert blend_scenes.up_to_date(pack, "s1", f.resolve())
-    f.write_bytes(b"BLENDER2")  # the file changed: converted again
+    assert blend_scenes.stale(pack) == []
+    (scene / ".source.json").write_text(json.dumps({"blend": str(f.resolve()), "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                                                    "converter": "an older converter"}))
+    assert not blend_scenes.up_to_date(pack, "s1", f.resolve())               # another converter: converted again by a tool
+    assert blend_scenes.up_to_date(pack, "s1", f.resolve(), any_converter=True)   # ... but a server serves it as it is
+    assert blend_scenes.stale(pack) == ["s1"]
+    f.write_bytes(b"BLENDER2")  # the file changed: converted again, whichever converter
     assert not blend_scenes.up_to_date(pack, "s1", f.resolve())
+    assert not blend_scenes.up_to_date(pack, "s1", f.resolve(), any_converter=True)
 
 
 def test_one_server_with_shader_reordering_per_gpu(tmp_path):

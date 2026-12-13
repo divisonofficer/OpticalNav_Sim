@@ -4520,7 +4520,8 @@ class Renderer:
         with self.__dict__.setdefault("_blend_locks_lock", threading.Lock()):
             lock = self.__dict__.setdefault("_blend_locks", {}).setdefault(sid, threading.Lock())
         with lock, ACTIVITY.doing(f"converting {sid} in Blender"):
-            blend_scenes.ensure(self.blend_pack, sid, blend, moved=getattr(self, "blend_moves", {}))
+            blend_scenes.ensure(self.blend_pack, sid, blend, moved=getattr(self, "blend_moves", {}),
+                               any_converter=True)   # a converter edit alone does not reconvert a served scene (stale() lists them)
         self.register_scene(self.blend_pack, sid)  # also when it was converted again: its scene.json is read anew
         return sid
 
