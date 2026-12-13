@@ -681,6 +681,8 @@ GLASS_NEE = os.environ.get("OPTICALNAV_GLASS_NEE", "0") != "0"
 # cache: first view 480 s with it, 211 s without; a 640 x 480 view then 2.3 s against 2.6 s). OPTICALNAV_FAR_ALBEDO=1.
 FAR_ALBEDO = os.environ.get("OPTICALNAV_FAR_ALBEDO", "0") != "0"
 FAR_ALBEDO_M = tuple(float(v) for v in os.environ.get("OPTICALNAV_FAR_ALBEDO_M", "1,10").split(","))
+# a scene of more triangles than this records passes of 16 samples whatever --freeze-spp says (Renderer.scene_freeze_spp)
+FREEZE_SPP_HEAVY_TRIS = float(os.environ.get("OPTICALNAV_FREEZE_SPP_HEAVY_TRIS", "20e6"))
 SECONDARY_LOD = os.environ.get("OPTICALNAV_SECONDARY_LOD", "0") != "0"   # off: its cyclestex side took recordings past 20 GB
 # Denoiser guides: a denoised view also gets its first surfaces' diffuse albedo and normals (one ray a pixel, noiseless;
 # Resident.guide_images) for the OptiX denoiser, which then tells texture and edges from noise the same way in every
@@ -1935,7 +1937,32 @@ def grid_visibility(mi, scene, cells: np.ndarray, cell: float, centre: np.ndarra
     return vis
 
 
-def build_light_grid(mi, scene) -> dict | None:
+def grid_visibility_cached(mi, scene, cells: np.ndarray, cell: float, centre: np.ndarray, radius: np.ndarray, rays: int,
+                            stamp) -> np.ndarray:
+    """grid_visibility, kept on disk per scene: keyed by the scene's files (``stamp``: its name and merge_stamp, None for no
+    cache), its shape count, the grid's cells and the lights' places. 124 s of PH66's every load otherwise (6 s on a cafe)."""
+    import hashlib
+
+    if stamp is None:
+        return grid_visibility(mi, scene, cells, cell, centre, radius, rays)
+    h = hashlib.sha1(json.dumps(["grid visibility v1", stamp, len(scene.shapes()), float(cell), int(rays),
+                                 GRID_VIS_FLOOR]).encode())
+    for a in (cells, centre, radius):
+        h.update(np.ascontiguousarray(a, np.float64).tobytes())
+    path = ABORT_FILE.parent / "grid_visibility" / f"{h.hexdigest()}.npy"
+    with contextlib.suppress(OSError, ValueError):
+        vis = np.load(path)
+        if vis.shape == (len(cells), len(centre)):
+            print(f"[resident] light grid visibility from the cache ({path.name})", flush=True)
+            return vis
+    vis = grid_visibility(mi, scene, cells, cell, centre, radius, rays)
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(path, vis)
+    return vis
+
+
+def build_light_grid(mi, scene, stamp=None) -> dict | None:
     """path_nocaustics' spatial light selection (its grid_* parameters; Mitsuba build b7 and later): the scene's box
     in cells, each cell a pmf over the scene's emitters, their sampling weight (the power weights:
     emitter_power_weights; the flash's 0.001) over the squared distance from the cell's centre (at least the light's
@@ -1995,7 +2022,7 @@ def build_light_grid(mi, scene) -> dict | None:
         reach = cut + np.arcsin(np.minimum(1.0, 0.87 * cell / dist))
         w[:, i] *= np.where(ang <= reach, 1.0, 0.02)
     if GRID_VIS_RAYS > 0:
-        w *= grid_visibility(mi, scene, cells, cell, centre, radius, GRID_VIS_RAYS)
+        w *= grid_visibility_cached(mi, scene, cells, cell, centre, radius, GRID_VIS_RAYS, stamp)
     w = w / np.maximum(w.sum(1, keepdims=True), 1e-30)
     w = (1.0 - GRID_MIX) * w + GRID_MIX * (base / max(base.sum(), 1e-30))[None]
     pdf = w.astype(np.float64)
@@ -2665,7 +2692,8 @@ class Resident:
         self.emitter_weights = {} if os.environ.get("OPTICALNAV_UNIFORM_EMITTERS") else \
             emitter_power_weights(mi, self.scene, radiance)
         self.weights_eye = None   # where the emitter weights were last aimed from (aim_emitter_weights)
-        self.light_grid = build_light_grid(mi, self.scene) if LIGHT_GRID and self.emitter_weights else None
+        self.light_grid = build_light_grid(mi, self.scene, [self.name, merge_stamp(xml.parent)]) \
+            if LIGHT_GRID and self.emitter_weights else None
         if self.light_grid:
             g = self.light_grid
             print(f"[resident] light grid: {g['cells']} cells of {g['cell_m']:.2f} m over {g['emitters']} emitters "
@@ -4497,6 +4525,16 @@ class Renderer:
         synthesize_variants(self.meta[scan], (pack / "scenes" / scan / "perturbation_pool.json").is_file(), self.has_nocaustics)
         self.register_sky(scan)
 
+    def scene_freeze_spp(self, scan: str) -> int:
+        """The samples one recorded pass holds for ``scan``: the server's --freeze-spp, 16 at most for a scene of over
+        FREEZE_SPP_HEAVY_TRIS triangles. A pass of 64 samples is a wavefront of four times the paths: PH66 (30 M triangles)
+        rendered with 29.8 of the GPU's 32.6 GB in use, a cafe of 4 M with 19.9."""
+        tris = ((self.meta.get(scan) or {}).get("converter") or {}).get("report", {}).get("triangles") or 0
+        if self.freeze_spp > 16 and tris > FREEZE_SPP_HEAVY_TRIS:
+            print(f"[serve] {scan}: {tris / 1e6:.1f} M triangles, passes of 16 samples instead of {self.freeze_spp}", flush=True)
+            return 16
+        return self.freeze_spp
+
     def blend_list(self) -> list[dict]:
         """Every .blend the viewer may pick: id, file, and whether its scene is already served."""
         out = {sid: {"id": sid, "path": str(path), "ready": sid in self.meta} for sid, path in self.blend_files.items()}
@@ -4892,7 +4930,7 @@ class Renderer:
             loaded = self._load_resident(
                 self.mi, base / xml, mode, flash=flash, freeze=self.freeze,
                 flash_xml=base / flash_xml if flash_xml else None, hideable=hideable,
-                envs=self.env_image, freeze_spp=self.freeze_spp, nir=self.has_rgb2nir,
+                envs=self.env_image, freeze_spp=self.scene_freeze_spp(scan), nir=self.has_rgb2nir,
                 pool=self.pool(scan), upgrade_flash=self.has_nocaustics,
                 hidden=((HIDDEN_LIGHT_PREFIX if self.direct_scene(scan) else FILL_PREFIX)
                         if getattr(self, "has_hidden", False) else ""),
@@ -5519,9 +5557,15 @@ class Renderer:
         return outs, kernels, render_s, time.perf_counter() - t1
 
     @staticmethod
-    def _finish(mode: str, out: dict, dtype, preview: bool = True, s3: bool = True) -> dict[str, np.ndarray]:
+    def _preview_of(view: dict):
+        """A view's "preview": true (the dataset's recipe), false (none) or "quick" (rgb mode: exposure and sRGB only)."""
+        p = view.get("preview", True)
+        return "quick" if p == "quick" else bool(p)
+
+    @staticmethod
+    def _finish(mode: str, out: dict, dtype, preview: bool | str = True, s3: bool = True) -> dict[str, np.ndarray]:
         """``preview=False`` skips the dataset preview recipe (about 40 ms at 512x384); the client then
-        tonemaps the radiance itself (MatterSim.setPreviewEnabled). ``s3=False`` leaves S3 (circular
+        tonemaps the radiance itself (MatterSim.setPreviewEnabled). ``preview="quick"`` (rgb mode) is stokes.quick_preview. ``s3=False`` leaves S3 (circular
         polarization, which a viewer does not show) out of the reply: a quarter less to encode and send."""
         stokes_keys = ("s0", "s1", "s2", "s3") if s3 else ("s0", "s1", "s2")
         result = {k: v.astype(dtype) for k, v in out.items()
@@ -5534,7 +5578,9 @@ class Renderer:
             if "radiance" in out:
                 rad = out["radiance"]
                 result["radiance"] = rad.astype(dtype)
-                if preview:
+                if preview == "quick":   # the percentile exposure and sRGB alone: no hole filling or despeckle (a third of the time)
+                    result["rgb"] = stokes.quick_preview(rad, percentile=0.995)
+                elif preview:
                     result["rgb"] = stokes.rgb_preview(rad, rad, np.zeros_like(rad), np.zeros_like(rad),
                                                        percentile=0.995, blur=0.0)
             return result
@@ -5566,7 +5612,7 @@ class Renderer:
             outs, kernels, render_s, denoise_s = done() if callable(done) else done  # (see _start: assemble)
             self._keep_last(key, checked[i][1], outs[0] if outs else None, views[i])
             t0 = time.perf_counter()
-            results.extend(self._finish(key[2], out, dtype, bool(views[i + n].get("preview", True)),
+            results.extend(self._finish(key[2], out, dtype, self._preview_of(views[i + n]),
                                         bool(views[i + n].get("s3", True)))
                            for n, out in enumerate(outs))
             timing = {"render_s": render_s, "denoise_s": denoise_s if key[8] else 0.0,

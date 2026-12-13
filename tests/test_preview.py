@@ -50,3 +50,26 @@ def test_preview_fills_invalid_pixels_from_the_context_and_skips_it_when_all_are
     holed[10:14, 20:25] = np.nan
     filled = stokes.rgb_preview(holed, holed, zero, zero)
     assert np.isfinite(filled).all() and filled[10:14, 20:25].min() > 0   # filled, not black
+
+
+def test_a_view_asks_for_the_quick_preview_by_name():
+    from opticalnav_sim import server
+
+    assert server.Renderer._preview_of({}) is True and server.Renderer._preview_of({"preview": False}) is False
+    assert server.Renderer._preview_of({"preview": "quick"}) == "quick"
+    rad = np.random.default_rng(5).uniform(0.01, 2.0, (12, 16, 3)).astype(np.float32)
+    quick = server.Renderer._finish("rgb", {"radiance": rad}, np.float16, "quick")
+    assert np.array_equal(quick["rgb"], stokes.quick_preview(rad, percentile=0.995))
+    assert "rgb" not in server.Renderer._finish("rgb", {"radiance": rad}, np.float16, False)
+
+
+def test_a_heavy_scene_records_passes_of_16_samples():
+    from opticalnav_sim import server
+
+    r = server.Renderer.__new__(server.Renderer)
+    r.freeze_spp = 64
+    r.meta = {"light": {"converter": {"report": {"triangles": 4_000_000}}},
+              "heavy": {"converter": {"report": {"triangles": 30_000_000}}}, "plain": {}}
+    assert [r.scene_freeze_spp(s) for s in ("light", "heavy", "plain", "unknown")] == [64, 16, 64, 64]
+    r.freeze_spp = 16
+    assert r.scene_freeze_spp("heavy") == 16
