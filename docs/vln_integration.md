@@ -74,6 +74,9 @@ img = out["radiance"]                        # float, H x W x 3, 선형 RGB
 | `spp`, `seed` | 샘플 수와 시드. 128 spp면 한 장이 약 0.5초 |
 | `mode` | `"rgb"`는 `radiance`(선형 RGB), `"polar"`는 `s0`~`s3`(스토크스)를 돌려줌 |
 | `denoise` | OptiX 디노이저 |
+| `far_albedo_m`, `rr_depth` | 빠른 설정: `"far_albedo_m": [0, 0.001], "rr_depth": 2`를 넣으면 128 spp 한 장이 약 0.2초(2.5배). 카메라가 직접 보는 면은 그대로이고, 그 뒤 반사만 물체의 평균 반사율로 계산합니다(평균 밝기 차이 1% 이내, 2026-12-13 측정). 서버가 `OPTICALNAV_FAR_ALBEDO=1`로 떠 있어야 합니다 |
+| `far_albedo` | `false`면 근사 없이 정확하게 렌더합니다. 안 넣으면 카메라에서 1~10 m보다 먼 픽셀의 뒤 반사에만 근사가 적용됩니다 |
+| `preview`, `s3` | `"preview": false, "s3": false`면 `rgb`(uint8 미리보기)를 만들지 않아 한 장당 약 25 ms를 아낍니다. `radiance`를 직접 톤매핑하는 경우에 씁니다 |
 
 여러 `views`를 한 요청에 담으면 결과가 같은 순서로 옵니다. 응답은 NPZ가 아니라 `application/x-opticalnav-arrays`(8바이트 헤더 길이 + JSON 헤더 + 원시 바이트)일 수 있으니 `RenderClient`를 쓰는 편이 안전합니다.
 
