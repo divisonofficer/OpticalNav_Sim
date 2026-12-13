@@ -100,3 +100,11 @@ def test_the_light_grid_visibility_is_computed_once_per_scene_and_grid(tmp_path,
     assert len(calls) == 3
     server.grid_visibility_cached(*args, None)                                            # no stamp: no cache
     assert len(calls) == 4
+    # the lights in another order (as a scene's emitters come from run to run): the same file, its columns put back
+    calls.clear()
+    monkeypatch.setattr(server, "grid_visibility", lambda mi, scene, cells, cell, centre, radius, rays:
+                        (calls.append(1), np.tile(centre[:, 0].astype(np.float32), (len(cells), 1)))[1])
+    c3, r3 = np.array([[3.0, 0, 0], [1.0, 0, 0], [2.0, 0, 0]]), np.array([1.0, 1.0, 1.0])
+    first = server.grid_visibility_cached(None, Scene(), cells, 1.0, c3, r3, 8, ["t/base.xml", 1])
+    again = server.grid_visibility_cached(None, Scene(), cells, 1.0, c3[[1, 2, 0]], r3, 8, ["t/base.xml", 1])
+    assert len(calls) == 1 and np.array_equal(first[0], [3, 1, 2]) and np.array_equal(again[0], [1, 2, 3])

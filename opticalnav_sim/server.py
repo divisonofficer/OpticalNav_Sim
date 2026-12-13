@@ -1945,25 +1945,31 @@ def grid_visibility(mi, scene, cells: np.ndarray, cell: float, centre: np.ndarra
 def grid_visibility_cached(mi, scene, cells: np.ndarray, cell: float, centre: np.ndarray, radius: np.ndarray, rays: int,
                             stamp) -> np.ndarray:
     """grid_visibility, kept on disk per scene: keyed by the scene's files (``stamp``: its name and merge_stamp, None for no
-    cache), its shape count, the grid's cells and the lights' places. 124 s of PH66's every load otherwise (6 s on a cafe)."""
+    cache), its shape count, the grid's cells and the lights' places. 124 s of PH66's every load otherwise (6 s on a cafe).
+    The lights come in another order from run to run (the scene's emitters, as its shapes): the key and the stored columns
+    are in the order of their places, so a load finds what an earlier one kept."""
     import hashlib
 
     if stamp is None:
         return grid_visibility(mi, scene, cells, cell, centre, radius, rays)
-    h = hashlib.sha1(json.dumps(["grid visibility v1", stamp, len(scene.shapes()), float(cell), int(rays),
+    c64, r64 = np.ascontiguousarray(centre, np.float64).round(4), np.ascontiguousarray(radius, np.float64).round(4)
+    order = np.lexsort((r64, c64[:, 2], c64[:, 1], c64[:, 0]))
+    h = hashlib.sha1(json.dumps(["grid visibility v2", stamp, len(scene.shapes()), float(cell), int(rays),
                                  GRID_VIS_FLOOR]).encode())
-    for a in (cells, centre, radius):
-        h.update(np.ascontiguousarray(a, np.float64).tobytes())
+    for a in (np.ascontiguousarray(cells, np.float64).round(4), c64[order], r64[order]):
+        h.update(a.tobytes())
     path = ABORT_FILE.parent / "grid_visibility" / f"{h.hexdigest()}.npz"   # compressed: a few distinct values (k / rays)
     with contextlib.suppress(OSError, ValueError, KeyError):
-        vis = np.load(path)["vis"]
-        if vis.shape == (len(cells), len(centre)):
+        kept = np.load(path)["vis"]
+        if kept.shape == (len(cells), len(centre)):
+            vis = np.empty_like(kept)
+            vis[:, order] = kept
             print(f"[resident] light grid visibility from the cache ({path.name})", flush=True)
             return vis
     vis = grid_visibility(mi, scene, cells, cell, centre, radius, rays)
     with contextlib.suppress(OSError):
         path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(path, vis=vis)
+        np.savez_compressed(path, vis=vis[:, order])
     return vis
 
 
