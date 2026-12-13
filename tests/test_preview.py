@@ -73,3 +73,30 @@ def test_a_heavy_scene_records_passes_of_16_samples():
     assert [r.scene_freeze_spp(s) for s in ("light", "heavy", "plain", "unknown")] == [64, 16, 64, 64]
     r.freeze_spp = 16
     assert r.scene_freeze_spp("heavy") == 16
+
+
+def test_the_light_grid_visibility_is_computed_once_per_scene_and_grid(tmp_path, monkeypatch):
+    from opticalnav_sim import server
+
+    calls = []
+
+    def fake(mi, scene, cells, cell, centre, radius, rays):
+        calls.append(1)
+        return np.full((len(cells), len(centre)), 0.5, np.float32)
+
+    class Scene:
+        def shapes(self):
+            return [1, 2, 3]
+
+    monkeypatch.setattr(server, "grid_visibility", fake)
+    monkeypatch.setattr(server, "ABORT_FILE", tmp_path / "server_abort.json")
+    cells, centre, radius = np.zeros((4, 3)), np.ones((2, 3)), np.array([1.0, -1.0])
+    args = (None, Scene(), cells, 1.0, centre, radius, 8)
+    a = server.grid_visibility_cached(*args, ["s/base.xml", [["base.xml", 10, 1]]])
+    b = server.grid_visibility_cached(*args, ["s/base.xml", [["base.xml", 10, 1]]])
+    assert len(calls) == 1 and np.array_equal(a, b)
+    server.grid_visibility_cached(*args, ["s/base.xml", [["base.xml", 11, 2]]])         # the scene's files changed
+    server.grid_visibility_cached(None, Scene(), cells, 1.0, centre + 1, radius, 8, ["s/base.xml", [["base.xml", 10, 1]]])   # a light moved
+    assert len(calls) == 3
+    server.grid_visibility_cached(*args, None)                                            # no stamp: no cache
+    assert len(calls) == 4
