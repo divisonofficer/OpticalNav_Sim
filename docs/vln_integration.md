@@ -87,14 +87,14 @@ img = out["radiance"]                        # float, H x W x 3, 선형 RGB
 | `scenario` | 내용 |
 |---|---|
 | `normal` | 그대로 |
-| `day_lights_off` | 낮, 실내등 모두 꺼짐(화면, 유도등만) |
+| `day_lights_off` | 낮, 실내등 꺼짐(화면, 유도등은 켜짐) |
 | `night` | 하늘과 태양 꺼짐, 실내등 켜짐 |
 | `evening_ambient` | 주조명 꺼짐, 펜던트 60%, 장식 100%, 하늘 3% |
-| `decor_only` | 밤, 장식조명만 |
-| `dim` | 밤, 모든 조명 35% 정도 |
+| `decor_only` | 밤, 장식조명과 화면만 |
+| `dim` | 밤, 주조명 25%, 작업등 50%, 장식 100%, 보조광 25% |
 | `outage_night` | 밤 정전: 유도등과 비상등(주조명 중 강한 것의 15%, 12% 밝기)만 |
-| `outage_day` | 낮 정전: 하늘과 태양만 |
-| `{"name": "random", "seed": N}` | 시드로 위 시나리오 중 하나를 고르고, 조명별 밝기 흔들기(±25%), 전구 고장(5%), 낮 밝기 변화를 줍니다. 같은 시드는 같은 결과 |
+| `outage_day` | 낮 정전: 하늘, 태양, 유도등만 |
+| `{"name": "random", "seed": N}` | 시드로 위 시나리오 중 하나를 고르고(normal 30%, night 15%, day_lights_off·evening_ambient 12%, dim 10%, 나머지 7%), 조명별 밝기 흔들기(±25%), 전구 고장(5%), 낮 밝기 변화를 줍니다. 같은 시드는 같은 결과 |
 
 - `{"name": "night", "seed": N, "jitter": 0.2, "failures": 0.1, "levels": {"decor": 0}, "daylight": 0.3}`처럼 세부를 바꿀 수 있습니다. view의 `light_scale`(조명 id별 배율)이 시나리오보다 우선합니다.
 - `POST /v1/lighting {"scan"}`은 장면의 역할별 조명 수와 시나리오 목록, `{"scan", "scenario"}`는 그 장면에서 실제로 바뀌는 값(`light_scale`, `daylight`, `emergency`)을 돌려줍니다. 클라이언트: `RenderClient.lighting(scan, scenario)`.
