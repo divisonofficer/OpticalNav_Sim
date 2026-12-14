@@ -166,6 +166,7 @@ class RobotSession:
         self.trail: list = []            # [x, y] of the robot
         self.odo_trail: list = []        # [x, y] as its wheels count it
         self.start_pose = None           # the pose odometry starts from
+        self.floor_note = ""             # a script's spawn z moved down to the floor under it (place_free)
         self.map_png, self.map_info = None, None
         self.sim_rate = 0.0
         self.moved_at = 0.0              # when the robot last moved (a camera standing still gets more samples)
@@ -256,9 +257,30 @@ class RobotSession:
         on the robot's own thread from the scene's files, seen from a camera's height: ``eye_z`` (a camera standing there), else
         the scene's first start pose's height and then higher in steps of half a metre (a floor above that start pose's);
         failing that, by a ray down through the render server."""
-        if floor_z is not None:
-            return self.place(scene, x, y, floor_z, yaw_deg)
         from .hw.transform import pose2d
+        if floor_z is not None:
+            def given(run: int, sc: str) -> None:
+                # a script's z can be a camera's height (a REF scene's meta.spawn z): the floor under it, when the scene's
+                # files show one more than FLOOR_TRUST_M below, is where the robot stands (PH64: 4.72 given, floor 3.24;
+                # every spawn collided, and the ground map was made for the wrong floor)
+                from . import groundmap
+                z = float(floor_z)
+                folder = Path(str(self._world(sc).meta.get("scene_dir") or ""))
+                if (folder / "base.xml").is_file():
+                    gm = groundmap.floor_probe(folder, (float(x), float(y), z + 0.1), (0.0, 0.0))
+                    found = None if gm is None else groundmap.floor_under(gm, float(x), float(y))
+                    if found is not None and found < z - self.FLOOR_TRUST_M:
+                        print(f"[robot] spawn z {z:.2f} is {z - found:.2f} m above the floor under ({x:.2f}, {y:.2f}): "
+                              f"standing on {found:.2f}", flush=True)
+                        with self.lock:
+                            self.floor_note = f"z {z:.2f} was {z - found:.2f} m above the floor; placed on {found:.2f}"
+                        z = found
+                self._build_at(run, sc, pose2d(float(x), float(y), z, float(yaw_deg)), self.PLACE_SHIFT_M)
+            with self.lock:
+                self.floor_note = ""
+            return self._start(scene, given)
+        with self.lock:
+            self.floor_note = ""
 
         def build(run: int, sc: str) -> None:
             from . import groundmap
@@ -279,6 +301,7 @@ class RobotSession:
         return self._start(scene, build)
 
     PLACE_SHIFT_M = 0.75   # a placed robot is nudged at most this far to a clear spot (a spawn in front of the camera: 6 m)
+    FLOOR_TRUST_M = 0.5    # a script's spawn z this far above the scene's floor under it is taken for a camera height
 
     def place(self, scene: str, x: float, y: float, floor_z: float, yaw_deg: float) -> dict:
         """Put the robot at (x, y) on the floor at ``floor_z`` facing ``yaw_deg`` (simulator frame): where a click on
@@ -1188,7 +1211,8 @@ class RobotSession:
                 "command": twist(st.command) if drives else [0.0, 0.0, 0.0], "collided": bool(st.collided) if drives else False,
                 "drive": spec.capabilities() if drives else None, "wheels": spec.wheel_report(st) if drives else [],
                 "footprint": [[round(p.xyz[0] + c * fx - s * fy, 3), round(p.xyz[1] + s * fx + c * fy, 3)] for fx, fy in foot],
-                "material": self.world.ground.material_at(p.xyz[0], p.xyz[1]) if self.world is not None else None}
+                "material": self.world.ground.material_at(p.xyz[0], p.xyz[1]) if self.world is not None else None,
+                "floor_note": getattr(self, "floor_note", "")}
             if drives and self.start_pose is not None:
                 # where the wheels say the robot is (their odometry from the spawn, in the scene's frame) and how far that is
                 # from where it is: slip on rough or loose ground, a pushed robot
