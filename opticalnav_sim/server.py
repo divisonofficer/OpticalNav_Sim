@@ -526,11 +526,17 @@ COMMENT = re.compile(r"\s*<!--.*?-->", re.S)
 # that for texture once the noise is small: 16 spp denoised well, 64 spp hardly, 256 spp not at all. A box filter keeps
 # each sample in its pixel. OPTICALNAV_SIM_RFILTER=gaussian renders as the dataset's exports did.
 RFILTER = os.environ.get("OPTICALNAV_SIM_RFILTER", "box")
+# The sensor's sampler. Mitsuba's "independent" draws each sample's place in its pixel at random: at 128 spp an edge pixel's
+# coverage is off by up to 4 % of the edge's contrast from frame to frame, the denoiser keeps edges as they come, and wire chairs
+# and tile joints shimmer in a moving view. "stratified" / "multijitter" spread the places over the pixel. OPTICALNAV_SIM_SAMPLER.
+SAMPLER = os.environ.get("OPTICALNAV_SIM_SAMPLER", "independent")
 FILM_OPEN = re.compile(r'(<film type="hdrfilm"[^>]*>)(.*?)(</film>)', re.S)
 
 
 def film_filter(text: str) -> str:
     """The scene text with RFILTER as every hdrfilm's reconstruction filter (a film naming its own keeps it)."""
+    if SAMPLER != "independent":   # (the sensor's sampler goes with its film: one place rewrites both)
+        text = text.replace('<sampler type="independent">', f'<sampler type="{SAMPLER}">')
     if RFILTER == "gaussian":
         return text
     return FILM_OPEN.sub(lambda m: m.group(0) if "<rfilter" in m.group(2)
