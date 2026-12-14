@@ -58,6 +58,10 @@ class SimWorld(World):
         self._registered: set[int] = set()               # id(spec) of the models the server has
         self._plans: dict[tuple, optics.RenderPlan] = {}
         self.meta = self.client.meta(scene) if scene else {}
+        # motion blur: a moving camera's frame is rendered at its poses while the shutter is open (shutter_path), its
+        # exposure time the one its auto exposure set for this frame. Off: every frame a still instant, as before.
+        self.motion_blur = True
+        self._tracks: dict[str, list] = {}   # camera name -> its last two (time, camera matrix) at distinct times
 
     # --- the scene ------------------------------------------------------------------------------------------------
     def spawn_points(self) -> list[Transform]:
@@ -191,6 +195,9 @@ class SimWorld(World):
         view = {"scan": self.scene, "variant": self.variant, "mode": "polar", "seed": self.seed,
                 "camera_to_world": camera_to_world(camera.link_matrix("camera")), "width": plan.width,
                 "height": plan.height, "hfov_deg": plan.hfov_deg, "spp": int(spp or self.spp), **options}
+        path = self.shutter_path(camera, view)
+        if path:
+            view["shutter_path"] = path
         bodies = self.bodies()
         if bodies:
             view["bodies"] = bodies
@@ -198,6 +205,52 @@ class SimWorld(World):
         if objects:
             view["objects"] = objects
         return view, plan, k
+
+    def shutter_path(self, camera: Actor, view: dict, exposure_s: float | None = None) -> list | None:
+        """The camera's poses while its shutter is open for this frame (camera_to_world each, in time order), or None for a
+        still frame. The exposure ends now and lasts the camera's exposure time (its auto exposure's setting for this
+        frame, or ``exposure_s``); the camera moves as it did between its last two frames (its pose interpolated, the
+        turn by slerp), never further back than the frame before. As many poses as the blur is long in pixels over 1.5,
+        a power of two up to 8 that leaves each at least 8 samples; None when the blur is under 0.75 px."""
+        M = np.asarray(camera.link_matrix("camera"), dtype=np.float64)
+        track = self._tracks.setdefault(camera.name, [])
+        if not track or self.time > track[-1][0] + 1e-9:
+            track.append((float(self.time), M))
+            del track[:-2]
+        else:
+            track[-1] = (float(self.time), M)
+        if not self.motion_blur or len(track) < 2:
+            return None
+        state = getattr(camera, "state", None)
+        if exposure_s is None:
+            exposure_s = getattr(getattr(state, "exposure", None), "exposure_s", None)
+        (t0, M0), (t1, M1) = track
+        dt = t1 - t0
+        if not exposure_s or exposure_s <= 0 or dt <= 0:
+            return None
+        from scipy.spatial.transform import Rotation, Slerp
+        reach = min(float(exposure_s) / dt, 1.0)   # the share of the last move the exposure spans
+        rots = Rotation.from_matrix(np.stack([M0[:3, :3], M1[:3, :3]]))
+        turn = float(np.linalg.norm((rots[1] * rots[0].inv()).as_rotvec())) * reach
+        f_px = view["width"] / (2.0 * math.tan(math.radians(view["hfov_deg"]) / 2.0))
+        blur_px = f_px * (turn + float(np.linalg.norm(M1[:3, 3] - M0[:3, 3])) * reach / 2.0)   # a surface 2 m away
+        if blur_px < 0.75:
+            return None
+        spp = int(view["spp"])
+        k = 1
+        while k < 8 and k < math.ceil(blur_px / 1.5) and spp % (2 * k) == 0 and spp // (2 * k) >= 8:
+            k *= 2
+        if k == 1:
+            return None
+        slerp = Slerp([0.0, 1.0], rots)
+        out = []
+        for j in range(k):
+            a = 1.0 - reach * (1.0 - (j + 0.5) / k)   # 1: now; earlier poses towards the frame before
+            m = np.eye(4)
+            m[:3, :3] = slerp([a]).as_matrix()[0]
+            m[:3, 3] = M0[:3, 3] + a * (M1[:3, 3] - M0[:3, 3])
+            out.append(camera_to_world(m).tolist())
+        return out
 
     def request(self, camera: Actor, spp: int | None = None, scale: float | None = None, oversample: float = 1.0,
                 **options) -> dict:

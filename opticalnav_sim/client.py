@@ -102,6 +102,13 @@ class RenderClient:
         """The .blend files the server offers (id, path, ready)."""
         return self._json("/v1/blends")
 
+    def lighting(self, scan: str, scenario=None) -> dict:
+        """A scene's lights by role and the lighting scenarios (``scenario`` None), or what ``scenario`` (a name, "random"
+        or {"name", "seed", "jitter", "failures", "levels", "daylight"}) sets there: per-light factors, daylight, the
+        choice made. A view takes the same ``"scenario"`` field and renders it."""
+        body = {"scan": scan} if scenario is None else {"scan": scan, "scenario": scenario}
+        return json.loads(self._request("POST", "/v1/lighting", json.dumps(body).encode())[0])
+
     def open_blend(self, id_or_path: str) -> dict:
         """Have the server convert (once) and serve a .blend: ``{"scan", "variants"}``. Takes seconds to minutes the first time."""
         key = "id" if not str(id_or_path).startswith("/") and "=" not in str(id_or_path) else "path"

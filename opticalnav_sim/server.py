@@ -533,6 +533,16 @@ SAMPLER = os.environ.get("OPTICALNAV_SIM_SAMPLER", "independent")
 FILM_OPEN = re.compile(r'(<film type="hdrfilm"[^>]*>)(.*?)(</film>)', re.S)
 
 
+SUN_PREFIX = "sun_"   # the scene's directional emitters, named at load (name_suns): the Look's ``sun`` scales them
+
+
+def name_suns(text: str) -> str:
+    """Every directional emitter (a Blender sun lamp) without an id gets one, ``sun_<k>``, so its irradiance is a
+    parameter of the loaded scene: a lighting scenario's night turns it off with the sky (Look.sun)."""
+    k = iter(range(10_000))
+    return re.sub(r'<emitter type="directional"\s*>', lambda m: f'<emitter type="directional" id="{SUN_PREFIX}{next(k)}">', text)
+
+
 def film_filter(text: str) -> str:
     """The scene text with RFILTER as every hdrfilm's reconstruction filter (a film naming its own keeps it)."""
     if SAMPLER != "independent":   # (the sensor's sampler goes with its film: one place rewrites both)
@@ -1979,6 +1989,21 @@ def grid_visibility_cached(mi, scene, cells: np.ndarray, cell: float, centre: np
     return vis
 
 
+def grid_tables(geo: np.ndarray, power: np.ndarray) -> tuple:
+    """(pdf, prob, alias) per cell from the geometry's share (build_light_grid's ``geo``, cells x lights) and each light's
+    power now: the pdf mixed with GRID_MIX of the plain power weights, so a light the geometry gives nothing keeps a chance.
+    A light at power 0 (a scenario turned it off) gets none: its samples went to the lights that are on."""
+    from . import alias
+    power = np.maximum(np.asarray(power, np.float64), 0.0)
+    if power.sum() <= 0:
+        power = np.ones_like(power)
+    w = geo.astype(np.float64) * power[None]
+    w = w / np.maximum(w.sum(1, keepdims=True), 1e-30)
+    pdf = (1.0 - GRID_MIX) * w + GRID_MIX * (power / power.sum())[None]
+    prob, al = alias.tables(pdf)
+    return pdf, prob, al
+
+
 def build_light_grid(mi, scene, stamp=None) -> dict | None:
     """path_nocaustics' spatial light selection (its grid_* parameters; Mitsuba build b7 and later): the scene's box
     in cells, each cell a pmf over the scene's emitters, their sampling weight (the power weights:
@@ -2031,7 +2056,9 @@ def build_light_grid(mi, scene, stamp=None) -> dict | None:
     cells = np.stack([xx.ravel(), yy.ravel(), zz.ravel()], -1)        # x fastest, as grid_cell
     d2 = ((cells[:, None, :] - centre[None]) ** 2).sum(-1)
     floor = np.where(radius < 0, GRID_SKY_M ** 2, radius ** 2 + (cell / 2) ** 2)
-    w = base[None] / np.where(radius[None] < 0, floor[None], np.maximum(d2, floor[None]))
+    # the geometry's share of each light per cell, its power apart (grid_tables multiplies by the power): a lighting
+    # scenario changes the powers and the tables are made again from this
+    w = 1.0 / np.where(radius[None] < 0, floor[None], np.maximum(d2, floor[None]))
     for i, (axis, cut) in spots.items():   # a cell outside a spot's cone (widened by the cell's half diagonal): 2 %
         v = cells - centre[i]
         dist = np.maximum(np.linalg.norm(v, axis=1), 1e-6)
@@ -2040,35 +2067,19 @@ def build_light_grid(mi, scene, stamp=None) -> dict | None:
         w[:, i] *= np.where(ang <= reach, 1.0, 0.02)
     if GRID_VIS_RAYS > 0:
         w *= grid_visibility_cached(mi, scene, cells, cell, centre, radius, GRID_VIS_RAYS, stamp)
-    w = w / np.maximum(w.sum(1, keepdims=True), 1e-30)
-    w = (1.0 - GRID_MIX) * w + GRID_MIX * (base / max(base.sum(), 1e-30))[None]
-    pdf = w.astype(np.float64)
-    # alias tables (Vose), every cell at once: n rounds, each settling one small entry per cell
-    q = pdf * n
-    prob, alias = np.ones_like(q), np.tile(np.arange(n), (len(q), 1))
-    done = np.zeros_like(q, bool)
-    rows = np.arange(len(q))
-    for _ in range(n - 1):
-        qs = np.where(done, np.inf, q)
-        s_ = qs.argmin(1)
-        ql = np.where(done, -np.inf, q)
-        ql[rows, s_] = -np.inf
-        l_ = ql.argmax(1)
-        small = qs[rows, s_] < 1.0
-        r = rows[small]
-        prob[r, s_[small]] = q[r, s_[small]]
-        alias[r, s_[small]] = l_[small]
-        q[r, l_[small]] -= 1.0 - q[r, s_[small]]
-        done[r, s_[small]] = True
-        if not small.any():
-            break
+    geo = w.astype(np.float32)
+    pdf, prob, alias = grid_tables(geo, base)
     ids = np.array(dr.reinterpret_array(mi.UInt32, scene.emitters_dr()), np.int64)
     lut = np.zeros(int(ids.max()) + 1, np.uint32)
     lut[ids] = np.arange(n, dtype=np.uint32)
     meta = [lo[0], lo[1], lo[2], cell, dims[0], dims[1], dims[2], n]
     return {"grid_meta": mi.Float(np.array(meta, np.float32)), "grid_pdf": mi.Float(pdf.astype(np.float32).ravel()),
-            "grid_prob": mi.Float(np.clip(prob, 0, 1).astype(np.float32).ravel()),
-            "grid_alias": mi.UInt32(alias.astype(np.uint32).ravel()), "grid_lut": mi.UInt32(lut),
+            "grid_prob": mi.Float(prob.ravel()),
+            "grid_alias": mi.UInt32(alias.ravel()), "grid_lut": mi.UInt32(lut),
+            "geo": geo, "base": base, "emitter_shapes": [None if shape_of.get(id(e)) is None else shape_of[id(e)].id()
+                                                         for e in emitters],
+            "emitter_kinds": ["sun" if mi.has_flag(e.flags(), mi.EmitterFlags.DeltaDirection) else
+                              "env" if e.is_environment() else "" for e in emitters],
             "cells": int(len(cells)), "cell_m": float(cell), "emitters": n, "everywhere": int((radius < 0).sum()),
             "span_m": [round(float(v), 1) for v in hi - lo]}
 
@@ -2265,6 +2276,8 @@ class Look:
     far_albedo: bool = True          # far surfaces' indirect light by albedo (FAR_ALBEDO): exact when False
     far_albedo_m: tuple = ()         # its band (near, far) in metres; () the server's FAR_ALBEDO_M
     light_scale: tuple = ()          # ((light id, factor), ...): single lights dimmed, brightened or off (0), e.g. clicked
+    sun: float = 1.0                 # the scene's sun lamps (directional emitters) times this: 0 at night (lighting scenarios)
+    shutter: tuple = ()              # camera poses (camera_to_world, 16 floats each) over the exposure: motion blur (launch)
 
     def light_factor(self, light_id: str) -> float:
         """A single light's own factor (light_scale), 1 unless set: by the light's own id, a piece of a large one (split_
@@ -2684,7 +2697,7 @@ class Resident:
         mi.Thread.thread().file_resolver().prepend(str(xml.parent))  # assets are relative to the XML
         self.name = f"{xml.parent.name}/{xml.name}" + (f"+{flash_xml.name}" if flash_xml is not None else "")
         self.score = progress.scene_score(text)  # sizes the recording-time estimate before any history
-        text = film_filter(text)
+        text = name_suns(film_filter(text))
         self.instance_groups = instance_refs(text)   # instance id -> its shapegroup's id: the raster preview draws their meshes
         self.geometry_epoch = 0   # counts moves of bodies and pushed objects (set_bodies, set_objects): the raster preview follows
         with progress.watch_load(mi, text, self.name):
@@ -2823,6 +2836,11 @@ class Resident:
             self.radiance[self.k_flash_radiance] = (type(params[self.k_flash_radiance]),
                                                     np.array(params[self.k_flash_radiance], dtype=np.float64).ravel())
             params[self.k_flash_radiance] = self._radiance(self.k_flash_radiance, 1.0)
+        # the suns (name_suns): their irradiance as loaded, scaled by Look.sun
+        self.sun_keys = [k for k in keys if k.startswith(SUN_PREFIX) and k.endswith(".irradiance.value")]
+        for k in self.sun_keys:
+            self.radiance[k] = (type(params[k]), np.array(params[k], dtype=np.float64).ravel())
+            params[k] = self._radiance(k, 1.0)
         self.k_band = self.band_keys.pop(NIR_BAND_ID, None)  # nir_band: the near-infrared-only switch
         if self.k_band is not None:
             params[self.k_band] = dr.opaque(mi.Float, 0.0)
@@ -3782,6 +3800,9 @@ class Resident:
             if self.k_band is None:
                 raise ValueError("near-infrared needs the rgb2nir plugin (see mitsuba/rgb2nir.cpp)")
             p[self.k_band] = dr.opaque(mi.Float, 1.0 if look.band == 1 else 0.0)
+        if look.sun != now.sun:
+            for k in self.sun_keys:
+                p[k] = self._radiance(k, float(look.sun))
         if self.env_original is not None:
             if look.env != now.env:
                 p[f"{ENV_ID}.data"] = mi.TensorXf(self.env_original if look.env == "original" else self.envs(look.env))
@@ -3792,6 +3813,52 @@ class Resident:
         elif (look.env, look.env_scale, look.env_rotate_deg) != ("original", 1.0, 0.0):
             raise ValueError("this scene's environment cannot be changed (no constant sky or plain envmap)")
         self.look = look
+        self._reweight_grid(look)
+
+    def _grid_power(self, look: Look) -> np.ndarray | None:
+        """Each light-grid emitter's power now, relative to the load (build_light_grid's ``base``): an indoor light
+        its level and its own factor (0 when removed), a sun Look.sun, the environment its sky level."""
+        g = getattr(self, "light_grid", None)
+        if not g:
+            return None
+        if not hasattr(self, "_grid_keys"):
+            by_light = {}
+            for k in self.light_class:
+                by_light.setdefault(light_of_key(k), k)
+            self._grid_keys = [by_light.get(sid) if sid else None for sid in g["emitter_shapes"]]
+        f = np.ones(len(g["base"]))
+        for i, (k, kind) in enumerate(zip(self._grid_keys, g["emitter_kinds"])):
+            if kind == "sun":
+                f[i] = float(look.sun)
+            elif kind == "env":
+                f[i] = float(look.sky_level())
+            elif k is not None:
+                light = light_of_key(k)
+                f[i] = 0.0 if light in look.hidden else look.light_factor(light) * float(look.lights)
+        return g["base"] * f
+
+    def _reweight_grid(self, look: Look) -> None:
+        """The light grid's tables made again when the lights' powers changed (a lighting scenario turned most of them
+        off: their samples went on finding nothing, the frame noisy exactly where a dark scene is shown). Same array
+        sizes: a value change for the frozen render, not a new recording."""
+        power = self._grid_power(look)
+        if power is None or not getattr(self, "grid_used", False):
+            return
+        last = getattr(self, "_grid_power_now", None)
+        if last is None:
+            last = self.light_grid["base"]
+        if np.allclose(power, last, rtol=1e-4, atol=1e-12):
+            return
+        t = time.monotonic()
+        pdf, prob, al = grid_tables(self.light_grid["geo"], power)
+        mi = self.mi
+        self.light_grid.update({"grid_pdf": mi.Float(pdf.astype(np.float32).ravel()), "grid_prob": mi.Float(prob.ravel()),
+                                "grid_alias": mi.UInt32(al.ravel())})
+        for it in self.integrators.values():
+            self._give_light_grid(it)
+        self._grid_power_now = power
+        print(f"[resident] light grid weighted by the lights now: {int((power > 0).sum())} of {len(power)} emitters lit "
+              f"({time.monotonic() - t:.2f} s)", flush=True)
 
     def launch(self, c2w: np.ndarray, width: int, height: int, hfov_deg: float, spp: int, seed: int,
                pass_name: str = "own", follow: bool | None = None, look: Look = Look()) -> tuple:
@@ -3839,7 +3906,10 @@ class Resident:
         import drjit as dr
 
         spp, repeats = int(spp), 1
-        if self.freeze_spp and spp > self.freeze_spp and spp % self.freeze_spp == 0:
+        shutter = [np.asarray(m, np.float64).reshape(4, 4) for m in look.shutter]
+        if len(shutter) > 1:   # motion blur: one replay per pose of the camera over the exposure, the samples split evenly
+            spp, repeats = spp // len(shutter), len(shutter)
+        elif self.freeze_spp and spp > self.freeze_spp and spp % self.freeze_spp == 0:
             spp, repeats = self.freeze_spp, spp // self.freeze_spp
         key = self._key(spp, width, height, pass_name, dual, sky)
         t2 = time.perf_counter()
@@ -3879,9 +3949,15 @@ class Resident:
                 self.pass_integrators(pass_name, sky)
             args = self.frozen_args[key]
             n_before = getattr(self.frozen[key], "n_recordings", 0)
+            if len(shutter) > 1:
+                self._set_camera(shutter[0], width, height, hfov_deg, follow, look)
             img = self.frozen[key](*args, dr.opaque(mi.UInt32, (int(seed) * repeats) & 0xFFFFFFFF))  # replays (the seed wraps in 32 bits: a seed of 4e9 x 64 repeats overflowed), launching the kernels
             for i in range(1, repeats):  # same distribution as one render at spp x repeats
+                if len(shutter) > 1:   # the camera where it is at this share of the exposure
+                    self._set_camera(shutter[i], width, height, hfov_deg, follow, look)
                 img = img + self.frozen[key](*args, dr.opaque(mi.UInt32, (int(seed) * repeats + i) & 0xFFFFFFFF))
+            if len(shutter) > 1:   # back where the view says it is (the guides and depth images are of that pose)
+                self._set_camera(c2w, width, height, hfov_deg, follow, look)
         finally:
             progress.FREEZE.end(False)
         n_after = getattr(self.frozen[key], "n_recordings", 0)
@@ -3939,6 +4015,9 @@ class Resident:
         if self.env_original is not None:
             if "sky" in parts:
                 p[f"{ENV_ID}.scale"] = dr.opaque(mi.Float, float(self.look.sky_level()) * factor)
+        if "sky" in parts:
+            for k in self.sun_keys:
+                p[k] = self._radiance(k, float(self.look.sun) * factor)
             if other is not None and "skymap" in parts:  # another map's pixels, then the current sky's again
                 current = self.env_original if self.look.env == "original" else self.envs(self.look.env)
                 p[f"{ENV_ID}.data"] = mi.TensorXf(self.envs(other) if factor == 0.0 else current)
@@ -4563,6 +4642,24 @@ class Renderer:
             print(f"[serve] {scan}: {tris / 1e6:.1f} M triangles, passes of 16 samples instead of {self.freeze_spp}", flush=True)
             return 16
         return self.freeze_spp
+
+    def lighting_roles(self, scan: str) -> tuple[dict, dict]:
+        """(light id -> role, light id -> note) of a scene's lights (lighting.classify), from its base.xml, kept per scan."""
+        from . import lighting as lighting_mod
+        cache = self.__dict__.setdefault("_lighting_roles", {})
+        if scan not in cache:
+            text = (self.scene_dir(scan) / "base.xml").read_text()
+            notes = lighting_mod.emitter_notes(text)
+            cache[scan] = (lighting_mod.classify(notes, light_groups(text)), notes)
+        return cache[scan]
+
+    def lighting(self, scan: str, scenario) -> dict:
+        """A lighting scenario resolved for ``scan`` (lighting.resolve): per-light factors, daylight, what was chosen."""
+        from . import lighting as lighting_mod
+        roles, notes = self.lighting_roles(scan)
+        out = lighting_mod.resolve(scenario, roles, notes)
+        out["roles"] = lighting_mod.summary(roles)
+        return out
 
     def blend_list(self) -> list[dict]:
         """Every .blend the viewer may pick: id, file, and whether its scene is already served."""
@@ -5259,10 +5356,31 @@ class Renderer:
                                    if float(v) != 1.0))
         if not all(0.0 <= v <= 100.0 for _, v in light_scale):
             raise ValueError("light_scale factors must be 0..100")
+        # motion blur: the camera's poses while the shutter is open (camera_to_world each, in time order); the frame's
+        # samples are spread over them evenly (spp a multiple of their count), each pose its share, one denoise at the end
+        shutter = ()
+        if view.get("shutter_path"):
+            path = [np.asarray(m, dtype=np.float64).reshape(4, 4) for m in view["shutter_path"]]
+            if not 1 <= len(path) <= 16 or not all(np.all(np.isfinite(m)) for m in path):
+                raise ValueError("shutter_path is 1..16 finite 4x4 camera_to_world matrices")
+            if spp % len(path):
+                raise ValueError(f"spp ({spp}) must be a multiple of the shutter path's {len(path)} poses")
+            if len(path) > 1:
+                shutter = tuple(tuple(float(v) for v in m.ravel()) for m in path)
+        # a lighting scenario (lighting.py): each light's factor by its role, the daylight (sky and sun), seeded variation;
+        # a view's own light_scale entries win over the scenario's
+        sun = 1.0
+        if view.get("scenario") is not None:
+            res = self.lighting(scan, view["scenario"])
+            merged = dict(res["light_scale"])
+            merged.update(dict(light_scale))
+            light_scale = tuple(sorted((k, float(v)) for k, v in merged.items() if float(v) != 1.0))
+            env_scale *= float(res["daylight"])
+            sun = float(res["daylight"])
         look = (lights, env_map, env_scale, env_rot % 360.0, bands, flash_band, tuple(sorted(nir.items())), lighting,
                 mirrors, lamps, flash_scale, flash_pdf, flash_offset, max_depth, caustics, split, nir_range, rr_depth,
                 renderer, raster_aa, placed, moved, solid_filter, light_scale, ris, glass_nee, secondary_lod,
-                far_albedo, far_albedo_m)
+                far_albedo, far_albedo_m, sun, shutter)
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None,
@@ -5278,7 +5396,8 @@ class Renderer:
                                                                         caustics, split, nir_range, rr_depth,
                                                                         renderer, raster_aa, placed, moved,
                                                                         solid_filter, light_scale, ris, glass_nee,
-                                                                        secondary_lod, far_albedo, far_albedo_m) = key
+                                                                        secondary_lod, far_albedo, far_albedo_m,
+                                                                        sun, shutter) = key
         if renderer == "cycles":  # a Blender process, not a Mitsuba scene: nothing of the path tracer is loaded for it
             return self._cycles_start(key, cams, started - submitted)
         if only_resident and not any(k[0] == scan for k in self.cache):
@@ -5329,13 +5448,13 @@ class Renderer:
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, glass_nee=glass_nee, secondary_lod=secondary_lod,
-                               far_albedo=far_albedo, far_albedo_m=far_albedo_m)}
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter)}
             else:  # one band per render
                 looks = {b: Look(hidden, lights, env, env_scale, env_rot, band=b, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, glass_nee=glass_nee, secondary_lod=secondary_lod,
-                               far_albedo=far_albedo, far_albedo_m=far_albedo_m)
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter)
                          for b in {"rgb": (0,), "nir": (1,), "both": (0, 1)}[bands]}
             if renderer in ("raster", "solid"):  # the rasterized preview (raster.py): drawn here, one image a view
                 return self._raster_start(key, resident, cams, next(iter(looks.values())), follow, started - submitted,
@@ -5911,6 +6030,19 @@ def make_handler(renderer: Renderer, token: str | None = None, robot=None):
                     return self._json(200, session.apply(body))
                 except (SessionError, ValueError) as exc:
                     return self._json(400, {"error": str(exc)})
+            if route == "/v1/lighting":  # {"scan", "scenario"}: what a lighting scenario does to that scene (lighting.py)
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+                    from . import lighting as lighting_mod
+                    scan = str(body["scan"])
+                    if body.get("scenario") is None:   # the scene's lights by role, and the scenarios there are
+                        roles, notes = renderer.lighting_roles(scan)
+                        return self._json(200, {"scan": scan, "roles": roles, "summary": lighting_mod.summary(roles),
+                                                "scenarios": {k: v.note for k, v in lighting_mod.SCENARIOS.items()},
+                                                "random_mix": lighting_mod.DEFAULT_MIX})
+                    return self._json(200, dict(renderer.lighting(scan, body["scenario"]), scan=scan))
+                except (KeyError, ValueError, OSError) as exc:
+                    return self._json(400, {"error": f"{type(exc).__name__}: {exc}"})
             if route == "/v1/blend":  # {"id": listed id | "path": file}: convert once, serve, answer the scene id
                 try:
                     body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
