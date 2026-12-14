@@ -59,3 +59,29 @@ def test_overrides():
     roles = L.classify(NOTES)
     r = L.resolve({"name": "normal", "levels": {"decor": 0}, "daylight": 0.3}, roles, NOTES)
     assert r["light_scale"] == {"d": 0.0, "h": 0.3} and r["daylight"] == 0.3
+
+
+def test_emergency_lights_are_strong_fixtures_with_both_sides():
+    """A trim diffuser is no emergency light (GYEONGGI14_02's black outage frame); a panel's back stays on with it."""
+    def lamp(lid, x, rad, size):
+        n = note(lid, "ceiling light", x=x)
+        n.update(emitter_radiance=[rad] * 3, geometry={"center": [x, 0.0], "size_m": [size, 0.01, size]})
+        return n
+    notes = {n["id"]: n for n in [lamp(f"panel_{i}", 3.0 * i, 4.0, 0.6) for i in range(8)]
+             + [lamp(f"panel_{i}__back", 3.0 * i, 4.0, 0.6) for i in range(8)]
+             + [lamp(f"trim_{i}", 3.0 * i + 1, 0.3, 0.25) for i in range(30)]}
+    picked = L._emergency_pick(sorted(notes), notes, 0.25)
+    assert picked and not any(p.startswith("trim") for p in picked)
+    assert all((p + "__back") in picked for p in picked if not p.endswith("__back"))
+
+
+def test_equal_lights_keep_their_own_radiance_parameters():
+    """Mitsuba merges equal objects: two lights of one colour must not share one bandscale texture."""
+    import re
+    server = pytest.importorskip("opticalnav_sim.server")
+    shape = '\n  <shape type="rectangle" id="{}">\n    <emitter type="area"><rgb name="radiance" value="2 1.5 1" /></emitter>\n  </shape>'
+    text = server.band_lights_text('<scene version="3.0.0">' + shape.format("a") + shape.format("b") + "\n</scene>", {}, {})
+    values = re.findall(r'<rgb name="nested" value="([^"]+)"', text)
+    assert len(values) == 2 and values[0] != values[1]
+    a, b = ([float(v) for v in x.split()] for x in values)
+    assert all(abs(q / p - 1.0) < 1e-5 for p, q in zip(a, b))

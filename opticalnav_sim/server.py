@@ -826,6 +826,21 @@ def band_lights_text(text: str, classes: dict[str, str], groups: dict[str, str])
     band right (a batch sensor's second slot, or ``nir_band``), and a level or lighting mode is a few
     values written, never a light's own radiance."""
     band = f'<ref name="band" id="{NIR_BAND_ID}" />'
+    seen: dict[str, int] = {}
+
+    def own(value: str) -> str:
+        """The value, a hair apart from every earlier light's same value: Mitsuba's loader merges equal objects, and
+        equal bandscale textures became one, written through one light's key (GYEONGGI14_02: 152 lights, 14 radiance
+        parameters; turning one light off turned off every light of its colour). The k-th repeat times 1 + k 2^-20."""
+        k = seen.get(value, 0)
+        seen[value] = k + 1
+        if k == 0:
+            return value
+        try:
+            f = 1.0 + k * 2.0 ** -20
+            return " ".join(f"{float(v) * f:.9g}" for v in value.replace(",", " ").split())
+        except ValueError:
+            return value
 
     def shape(m):
         sid, body = m.group(2), m.group(3)
@@ -834,7 +849,7 @@ def band_lights_text(text: str, classes: dict[str, str], groups: dict[str, str])
         rgb_id, nir_id = (("flash_rgb", "flash_nir") if flash else
                           (f"light_rgb_{group}", f"light_nir_{group}_{classes.get(sid, 'led')}"))
         body = re.sub(r'<rgb name="radiance" value="([^"]*)"\s*/>',
-                      lambda r: (f'<texture name="radiance" type="bandscale"><rgb name="nested" value="{r.group(1)}" />'
+                      lambda r: (f'<texture name="radiance" type="bandscale"><rgb name="nested" value="{own(r.group(1))}" />'
                                  f'<ref name="rgb" id="{rgb_id}" /><ref name="nir" id="{nir_id}" />{band}</texture>'), body)
         return f'\n  <shape type="{m.group(1)}" id="{sid}">{body}\n  </shape>'
 
@@ -845,7 +860,7 @@ def band_lights_text(text: str, classes: dict[str, str], groups: dict[str, str])
         sid, body = m.group(2), m.group(3)
         group = groups.get(sid, "fixture")
         body = re.sub(r'<rgb name="intensity" value="([^"]*)"\s*/>',
-                      lambda r: (f'<texture name="intensity" type="bandscale"><rgb name="nested" value="{r.group(1)}" />'
+                      lambda r: (f'<texture name="intensity" type="bandscale"><rgb name="nested" value="{own(r.group(1))}" />'
                                  f'<ref name="rgb" id="light_rgb_{group}" /><ref name="nir" id="light_nir_{group}_'
                                  f'{classes.get(sid, "led")}" />{band}</texture>'), body)
         return f'\n  <emitter type="{m.group(1)}" id="{sid}">{body}\n  </emitter>'

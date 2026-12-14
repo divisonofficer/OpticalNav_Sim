@@ -116,19 +116,46 @@ DEFAULT_MIX = {"normal": 0.30, "night": 0.15, "day_lights_off": 0.12, "evening_a
                "decor_only": 0.07, "outage_night": 0.07, "outage_day": 0.07}
 
 
+def _power(note: dict) -> float:
+    """A light's power for comparisons: its mean radiance times the area of its two largest sides (m^2)."""
+    rad = note.get("emitter_radiance") or 0.0
+    rad = sum(rad) / len(rad) if isinstance(rad, (list, tuple)) and rad else float(rad or 0.0)
+    size = sorted(float(v) for v in ((note.get("geometry") or {}).get("size_m") or [0.0, 0.0, 0.0]))[-2:]
+    return rad * max(size[0] * size[1] if len(size) == 2 else 0.0, 1e-4)
+
+
+def _fixture(lid: str) -> str:
+    """The fixture a light belongs to: a panel's two sides ("<id>__back") are one light."""
+    return lid[:-len("__back")] if lid.endswith("__back") else lid
+
+
 def _emergency_pick(lids: list[str], notes: dict[str, dict], share: float) -> set[str]:
-    """Which main lights stay on as emergency lights: ``share`` of them, spread over the floor plan (every k-th along a
-    space-filling order of their positions), at least one where there are any."""
+    """Which main lights stay on as emergency lights: ``share`` of the fixtures, spread over the floor plan (every k-th
+    along a coarse order of their positions), at least one where there are any. Only the strongest fixtures that give
+    80 % of the light: a small trim diffuser kept on lit nothing (GYEONGGI14_02's first outage frame was black). A
+    fixture's both sides stay on together."""
     if not lids or share <= 0:
         return set()
+    fixtures: dict[str, list[str]] = {}
+    for lid in lids:
+        fixtures.setdefault(_fixture(lid), []).append(lid)
+    power = {f: sum(_power(notes.get(l) or {}) for l in ls) for f, ls in fixtures.items()}
+    strong, total, run = [], sum(power.values()), 0.0
+    for f in sorted(fixtures, key=lambda f: -power[f]):   # the strongest that give 80 % of the light
+        if total > 0 and run >= 0.8 * total:
+            break
+        strong.append(f)
+        run += power[f]
 
-    def key(lid):
+    def key(f):
+        lid = fixtures[f][0]
         g = (notes.get(lid) or {}).get("geometry") or {}
         c = g.get("center") or [0.0, 0.0]
-        return (round(float(c[0]) / 3.0), round(float(c[1]) / 3.0), lid)
-    order = sorted(lids, key=key)
+        return (round(float(c[0]) / 3.0), round(float(c[1]) / 3.0), f)
+    order = sorted(strong, key=key)
     k = max(1, int(round(1.0 / share)))
-    return set(order[::k]) or {order[0]}
+    picked = order[::k] or order[:1]
+    return {lid for f in picked for lid in fixtures[f]}
 
 
 def resolve(scenario: str | dict | None, roles: dict[str, str], notes: dict[str, dict] | None = None,
