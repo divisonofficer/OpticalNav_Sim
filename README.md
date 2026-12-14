@@ -375,6 +375,7 @@ export LD_LIBRARY_PATH=/usr/lib/wsl/lib:$LD_LIBRARY_PATH
 ```bash
 git clone --recursive --branch v3.9.1 https://github.com/mitsuba-renderer/mitsuba3 mitsuba3-3.9.1
 cd mitsuba3-3.9.1 && git apply <opticalnav_sim>/mitsuba/mitsuba-3.9.1-opticalnav.patch
+(cd ext/drjit && git apply <opticalnav_sim>/mitsuba/drjit_optix_split_modules.patch)   # parallel OptiX compile (see First frame)
 mkdir build && cd build && cmake -GNinja .. -DPython_EXECUTABLE=/usr/bin/python3.10
 # in build/mitsuba.conf: "enabled": ["scalar_rgb", "cuda_rgb", "cuda_rgb_polarized", "cuda_rgbn_polarized", "cuda_rgbn"]
 cmake . && ninja
@@ -653,7 +654,27 @@ With `hidden_tab` and a one-thread load (`OPTICALNAV_LOAD_PARALLEL=0`, the defau
 from the second start on (compile 0.13 s), 35 s before; a new scene or material combination still compiles once (25–40 s). What is left:
 Mitsuba parsing about 6 s, Python setup (light grid, hidden shapes, weights) about 2.5 s, tracing and two recordings about 4 s. To see a
 first frame's parts: start the server with `--kernel-history` and read `compile_s` in `X-Render-Timing`; `OPTICALNAV_PRINT_IR=1` writes
-every kernel's code to the log (diff two runs to find what changes a kernel).
+every kernel's code to the log (diff two runs to find what changes a kernel). `OPTICALNAV_JIT_TIMELINE=FILE` appends every Dr.Jit log
+line with a timestamp to FILE (tracing, codegen and compile of each kernel can be read off it).
+
+**The OptiX compile ran on one core** (2026-12-14, Device 2, 3090, OptiX 7.6 port): a heavy scene's kernels are mostly direct
+callables (one per BSDF, texture, shape and emitter method; 310 in BUNDANG11_08's render kernel, 143 in its albedo table), and
+`optixModuleCreateWithTasks` made two tasks of the whole module. `mitsuba/drjit_optix_split_modules.patch` (Dr.Jit core, apply in
+`ext/drjit`) compiles each callable as a module of its own (with copies of the internal functions it calls) and the raygen with the
+rest, all in parallel, and links them in one pipeline. The code is the same, so the frame is the same (bitwise, below); OptiX's disk
+cache then keeps each callable on its own, so a kernel that differs in a few callables (another seed, a scene sharing materials)
+compiles only those. `DRJIT_OPTIX_SPLIT=0` compiles one module as before. BUNDANG11_08, cold caches, 3090 / 32 cores (Device 2;
+the 5090 is not measured yet):
+
+| | one module | split |
+|---|---|---|
+| albedo table (`albedo_table`) | 146.5 s | 20.8 s (8.7 s from the OptiX cache) |
+| render kernel, 16 spp | 410–424 s | 39–48 s |
+| same kernel, other seed | 410 s (recompiled) | 2.5 s |
+
+Albedo tables of both bitwise equal; the spawn-0 view, 512 x 384, 16 spp, same seed, box filter (`stokes`/`path` of base.xml),
+bitwise equal (max abs diff 0, PSNR inf); a Cornell box with six BSDFs too. The OptiX cache of the split
+kernels took 49 MB for this scene.
 
 ### Pipelining and the frame-rate ceiling
 

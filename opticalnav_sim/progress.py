@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import re
 import sys
 import threading
@@ -227,6 +228,7 @@ class LoadProgress:
 FREEZE = FreezeProgress()
 LOAD = LoadProgress()
 _KEEP: list = []  # the ctypes callback must outlive the hook
+_TIMELINE = open(os.environ["OPTICALNAV_JIT_TIMELINE"], "a") if os.environ.get("OPTICALNAV_JIT_TIMELINE") else None
 
 
 def install() -> bool:
@@ -245,6 +247,9 @@ def install() -> bool:
             sys.stderr.write(f"[drjit] {text}\n")  # reason comes before its abort, else it is lost)
             sys.stderr.flush()
         FREEZE.on_log(text)
+        if _TIMELINE:   # OPTICALNAV_JIT_TIMELINE=FILE: every Info line with its time (tracing / codegen / compile split)
+            _TIMELINE.write(f"{time.time():.3f} {text.rstrip()}\n")
+            _TIMELINE.flush()
 
     callback = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p)(on_log)
     hook(3, callback)  # LogLevel::Info

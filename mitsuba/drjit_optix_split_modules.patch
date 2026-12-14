@@ -1,0 +1,325 @@
+diff --git a/ext/drjit-core/src/io.h b/ext/drjit-core/src/io.h
+index ef66196..427c77c 100644
+--- a/ext/drjit-core/src/io.h
++++ b/ext/drjit-core/src/io.h
+@@ -80,6 +80,8 @@ struct Kernel {
+         /// 3. OptiX
+         struct {
+             OptixModule mod;
++            OptixModule *mods;      // OpticalNav split compile: the callables' own modules (n_mods), or null
++            uint32_t n_mods;
+             OptixProgramGroup *pg;
+             OptixPipeline pipeline;
+             uint8_t *sbt_record;
+diff --git a/ext/drjit-core/src/optix_core.cpp b/ext/drjit-core/src/optix_core.cpp
+index ca328ff..97714ec 100644
+--- a/ext/drjit-core/src/optix_core.cpp
++++ b/ext/drjit-core/src/optix_core.cpp
+@@ -2,6 +2,12 @@
+ #include <tsl/robin_map.h>
+ #include "optix.h"
+ #include "optix_api.h"
++#include <atomic>
++#include <chrono>
++static std::atomic<uint32_t> jitc_optix_tasks_seen { 0 };
++static double jitc_optix_now_s() {
++    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
+ #include "internal.h"
+ #include "log.h"
+ #include "eval.h"
+@@ -227,6 +233,162 @@ uint32_t jitc_optix_sbt_owner_handle(uint32_t sbt_index) {
+                             /* free = */ 0);
+ }
+ 
++
++// ---------------------------------------------------------------------
++// OpticalNav: one OptiX module per callable, compiled in parallel.
++//
++// OptiX compiles a module mostly on one thread (OptiX 7.6 / driver R525 made
++// two tasks of a 1.7 M-op render kernel: 410 s on one core). Each direct
++// callable is an entry function of its own, so the kernel's PTX is cut into a
++// raygen module (the raygen, everything that is not a callable) and one module
++// per callable, each with the header, the global declarations and copies of
++// the internal functions it calls. The modules compile side by side, and
++// OptiX's disk cache then keeps every callable on its own: a callable another
++// kernel already compiled (the same BSDF in another kernel or scene) is a
++// cache hit. DRJIT_OPTIX_SPLIT=0 compiles one module as before.
++// ---------------------------------------------------------------------
++
++struct PtxBlock {
++    std::string name, text;
++    bool callable = false;
++    std::vector<uint32_t> deps;   // internal functions called (indices into blocks)
++};
++
++static bool ptx_ident_char(char c) {
++    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$';
++}
++
++/// The function name in a signature line: the first identifier that directly precedes '('.
++static std::string ptx_func_name(const std::string &sig) {
++    for (size_t i = 0; i < sig.size(); ++i) {
++        if (sig[i] != '(' || i == 0 || !ptx_ident_char(sig[i - 1]))
++            continue;
++        size_t j = i;
++        while (j > 0 && ptx_ident_char(sig[j - 1]))
++            --j;
++        if (j > 0 && sig[j - 1] == '.')
++            continue;
++        return sig.substr(j, i - j);
++    }
++    return std::string();
++}
++
++static bool ptx_is_callable_name(const std::string &n) {
++    return (n.rfind("__direct_callable__", 0) == 0 || n.rfind("__continuation_callable__", 0) == 0) &&
++           n.size() >= 32 && n.find("callable__id") == std::string::npos;
++}
++
++/// Split ``buf``: header lines (before the first function), global lines (top-level, not functions or prototypes),
++/// prototypes, and function blocks. Returns false if the text does not look as expected (then: one module).
++static bool ptx_split(const char *buf, size_t size, std::string &header, std::string &globals,
++                      std::vector<std::pair<std::string, std::string>> &protos, std::vector<PtxBlock> &blocks) {
++    size_t pos = 0;
++    int depth = 0;
++    PtxBlock *cur = nullptr;
++    bool seen_func = false;
++    while (pos < size) {
++        const char *e = (const char *) memchr(buf + pos, '\n', size - pos);
++        size_t end = e ? (size_t) (e - buf) + 1 : size;
++        std::string line(buf + pos, end - pos);
++        pos = end;
++        if (cur) {
++            cur->text += line;
++            for (char c : line) depth += (c == '{') - (c == '}');
++            if (depth == 0)
++                cur = nullptr;
++            continue;
++        }
++        size_t k = line.find_first_not_of(" \t");
++        bool is_func = k != std::string::npos &&
++            (line.compare(k, 5, ".func") == 0 || line.compare(k, 14, ".visible .func") == 0 ||
++             line.compare(k, 6, ".entry") == 0 || line.compare(k, 15, ".visible .entry") == 0);
++        if (is_func) {
++            seen_func = true;
++            std::string name = ptx_func_name(line);
++            if (name.empty())
++                return false;
++            if (line.find('{') == std::string::npos) {   // a prototype
++                protos.emplace_back(name, line);
++                continue;
++            }
++            blocks.emplace_back();
++            cur = &blocks.back();
++            cur->name = name;
++            cur->callable = ptx_is_callable_name(name);
++            cur->text = line;
++            depth = 0;
++            for (char c : line) depth += (c == '{') - (c == '}');
++            if (depth == 0)
++                cur = nullptr;
++            continue;
++        }
++        if (!seen_func && (line.compare(0, 8, ".version") == 0 || line.compare(0, 7, ".target") == 0 ||
++                           line.compare(0, 13, ".address_size") == 0))
++            header += line;
++        else
++            globals += line;   // .const params, other global declarations, blank lines
++    }
++    if (depth != 0 || cur)
++        return false;
++    // internal calls: identifiers in 'call' lines that name a non-callable block
++    tsl::robin_map<std::string, uint32_t> index;
++    for (uint32_t i = 0; i < blocks.size(); ++i)
++        index[blocks[i].name] = i;
++    for (PtxBlock &b : blocks) {
++        size_t p = 0;
++        while ((p = b.text.find("call", p)) != std::string::npos) {
++            size_t le = b.text.find('\n', p);
++            if (le == std::string::npos)
++                le = b.text.size();
++            for (size_t i = p; i < le; ) {
++                if (!ptx_ident_char(b.text[i]) || (i > 0 && (ptx_ident_char(b.text[i - 1]) || b.text[i - 1] == '%' || b.text[i - 1] == '.'))) {
++                    ++i;
++                    continue;
++                }
++                size_t j = i;
++                while (j < le && ptx_ident_char(b.text[j]))
++                    ++j;
++                auto it = index.find(b.text.substr(i, j - i));
++                if (it != index.end() && !blocks[it->second].callable &&
++                    std::find(b.deps.begin(), b.deps.end(), it->second) == b.deps.end())
++                    b.deps.push_back(it->second);
++                i = j;
++            }
++            p = le;
++        }
++    }
++    return true;
++}
++
++/// Module text: header, globals, the prototypes and bodies of ``roots`` and the internal functions they reach.
++static std::string ptx_module(const std::string &header, const std::string &globals,
++                              const std::vector<std::pair<std::string, std::string>> &protos,
++                              const std::vector<PtxBlock> &blocks, const std::vector<uint32_t> &roots) {
++    std::vector<uint8_t> want(blocks.size(), 0);
++    std::vector<uint32_t> todo(roots);
++    while (!todo.empty()) {
++        uint32_t i = todo.back();
++        todo.pop_back();
++        if (want[i])
++            continue;
++        want[i] = 1;
++        for (uint32_t d : blocks[i].deps)
++            todo.push_back(d);
++    }
++    std::string out = header;
++    for (auto &pr : protos)
++        for (uint32_t i = 0; i < blocks.size(); ++i)
++            if (want[i] && blocks[i].name == pr.first) {
++                out += pr.second;
++                break;
++            }
++    out += globals;
++    for (uint32_t i = 0; i < blocks.size(); ++i)
++        if (want[i])
++            out += blocks[i].text;
++    return out;
++}
++
+ bool jitc_optix_compile(ThreadState *ts, const char *buf, size_t buf_size,
+                         const char *kern_name, Kernel &kernel) {
+     char error_log[16384];
+@@ -259,10 +421,73 @@ bool jitc_optix_compile(ThreadState *ts, const char *buf, size_t buf_size,
+     OptixDeviceContext &optix_context = state.devices[ts->device].optix_context;
+     OptixPipelineData &pipeline = *ts->optix_pipeline;
+ 
++    int rv = 0;
++    kernel.optix.mods = nullptr;
++    kernel.optix.n_mods = 0;
++    tsl::robin_map<std::string, OptixModule> callable_module;   // callable name -> its module (split compile)
++
++    const char *split_env = getenv("DRJIT_OPTIX_SPLIT");
++    bool split = !(split_env && split_env[0] == '0');
++    std::string ptx_header, ptx_globals;
++    std::vector<std::pair<std::string, std::string>> ptx_protos;
++    std::vector<PtxBlock> ptx_blocks;
++    if (split)
++        split = ptx_split(buf, buf_size, ptx_header, ptx_globals, ptx_protos, ptx_blocks);
++    std::vector<uint32_t> callables_i, rest_i;
++    if (split) {
++        for (uint32_t i = 0; i < ptx_blocks.size(); ++i)
++            (ptx_blocks[i].callable ? callables_i : rest_i).push_back(i);
++        split = callables_i.size() >= 2;
++        jitc_log(Info, "jit_optix_compile(): split: %zu blocks, %zu callables, %zu protos", ptx_blocks.size(), callables_i.size(), ptx_protos.size());
++    } else if (!(split_env && split_env[0] == '0')) {
++        jitc_log(Info, "jit_optix_compile(): split: PTX not parsed (%zu blocks)", ptx_blocks.size());
++    }
++
++    if (split) {
++        // module 0: the raygen and the rest; then one per callable
++        std::vector<std::string> texts;
++        texts.push_back(ptx_module(ptx_header, ptx_globals, ptx_protos, ptx_blocks, rest_i));
++        for (uint32_t i : callables_i)
++            texts.push_back(ptx_module(ptx_header, ptx_globals, ptx_protos, ptx_blocks, { i }));
++        size_t n = texts.size();
++        std::vector<OptixModule> mods(n, nullptr);
++        std::vector<int> rvs(n, 0);
++        std::vector<std::string> logs(n);
++        double t0 = jitc_optix_now_s();
++        parallel_for(
++            drjit::blocked_range<size_t>(0, n, 1),
++            [&](const drjit::blocked_range<size_t> &range) {
++                for (size_t i = range.begin(); i != range.end(); ++i) {
++                    char log[2048];
++                    size_t ls = sizeof(log);
++                    log[0] = '\0';
++                    rvs[i] = optixModuleCreate(optix_context, &mco, &pipeline.compile_options,
++                                               texts[i].c_str(), texts[i].size(), log, &ls, &mods[i]);
++                    if (rvs[i])
++                        logs[i] = log;
++                }
++            });
++        for (size_t i = 0; i < n; ++i) {
++            if (rvs[i]) {
++                jitc_log(Error, "jit_optix_compile(): optixModuleCreate() failed on split module %zu:\n\n%s\n\n%s",
++                         i, texts[i].c_str(), logs[i].c_str());
++                jitc_optix_check(rvs[i]);
++            }
++        }
++        kernel.optix.mod = mods[0];
++        kernel.optix.n_mods = (uint32_t) (n - 1);
++        kernel.optix.mods = new OptixModule[n - 1];
++        for (size_t i = 1; i < n; ++i) {
++            kernel.optix.mods[i - 1] = mods[i];
++            callable_module[ptx_blocks[callables_i[i - 1]].name] = mods[i];
++        }
++        jitc_log(Info, "jit_optix_compile(): %zu OptiX modules (1 raygen + %zu callables) in %.1f s",
++                 n, n - 1, jitc_optix_now_s() - t0);
++    } else {
+ #if 1 // Parallel compilation
+     OptixTask task;
+     error_log[0] = '\0';
+-    int rv = optixModuleCreateWithTasks(
++    rv = optixModuleCreateWithTasks(
+         optix_context, &mco, &pipeline.compile_options, buf, buf_size,
+         error_log, &log_size, &kernel.optix.mod, &task);
+ 
+@@ -281,6 +506,7 @@ bool jitc_optix_compile(ThreadState *ts, const char *buf, size_t buf_size,
+             std::make_unique<OptixTask[]>(max_new_tasks);
+         unsigned int new_task_count = 0;
+         optixTaskExecute(task, new_tasks.get(), max_new_tasks, &new_task_count);
++        jitc_optix_tasks_seen += 1;   // (OpticalNav: tasks executed, logged below)
+ 
+         parallel_for(
+             drjit::blocked_range<size_t>(0, new_task_count, 1),
+@@ -292,12 +518,16 @@ bool jitc_optix_compile(ThreadState *ts, const char *buf, size_t buf_size,
+             }
+         );
+     };
++    jitc_optix_tasks_seen = 0;
++    double opt_t0 = jitc_optix_now_s();
+     execute_task(task);
++    jitc_log(Info, "jit_optix_compile(): %u OptiX compile tasks in %.1f s", (unsigned) jitc_optix_tasks_seen.load(), jitc_optix_now_s() - opt_t0);
+ #else // Fallback for internal debugging: serial compilation
+-    int rv = optixModuleCreate(
++    rv = optixModuleCreate(
+         optix_context, &mco, &pipeline.compile_options, buf, buf_size,
+         error_log, &log_size, &kernel.optix.mod);
+ #endif
++    }   // (split)
+ 
+     int compilation_state = 0;
+     jitc_optix_check(
+@@ -342,11 +572,18 @@ bool jitc_optix_compile(ThreadState *ts, const char *buf, size_t buf_size,
+         uint32_t index = 1 + it.second.callable_index;
+         pgd[index].kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
+ 
++        OptixModule cmod = kernel.optix.mod;
++        auto cm = callable_module.find(std::string(name));
++        if (cm != callable_module.end())
++            cmod = cm->second;
++        else if (kernel.optix.n_mods)
++            jitc_fail("jit_optix_compile(): split compile: no module for %s", name);
++
+         if (continuation_callables) {
+-            pgd[index].callables.moduleCC = kernel.optix.mod;
++            pgd[index].callables.moduleCC = cmod;
+             pgd[index].callables.entryFunctionNameCC = name;
+         } else {
+-            pgd[index].callables.moduleDC = kernel.optix.mod;
++            pgd[index].callables.moduleDC = cmod;
+             pgd[index].callables.entryFunctionNameDC = name;
+         }
+     }
+@@ -468,6 +705,9 @@ void jitc_optix_free(const Kernel &kernel) {
+         jitc_optix_check(optixProgramGroupDestroy(kernel.optix.pg[i]));
+     delete[] kernel.optix.pg;
+     jitc_optix_check(optixModuleDestroy(kernel.optix.mod));
++    for (uint32_t i = 0; i < kernel.optix.n_mods; ++i)
++        jitc_optix_check(optixModuleDestroy(kernel.optix.mods[i]));
++    delete[] kernel.optix.mods;
+     jitc_free(kernel.optix.sbt_record);
+ }
+ 
