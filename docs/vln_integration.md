@@ -80,6 +80,30 @@ img = out["radiance"]                        # float, H x W x 3, 선형 RGB
 
 여러 `views`를 한 요청에 담으면 결과가 같은 순서로 옵니다. 응답은 NPZ가 아니라 `application/x-opticalnav-arrays`(8바이트 헤더 길이 + JSON 헤더 + 원시 바이트)일 수 있으니 `RenderClient`를 쓰는 편이 안전합니다.
 
+### 3.1 조명 시나리오와 모션 블러 (2026-12-14)
+
+렌더 요청 view에 `"scenario"`를 넣으면 장면의 조명을 역할별로 바꿉니다. 역할은 장면 파일의 조명 메모(라벨, 물체 이름, 재질)로 나눕니다: `main`(천장 주조명), `task`(펜던트, 스탠드, 작업등), `decor`(장식, 간접, 줄조명), `sign`(유도등), `display`(화면, 간판), `daylight`(창 채광 대용 면광원), `fill`(장면을 고르게 밝히려 넣은 보조광).
+
+| `scenario` | 내용 |
+|---|---|
+| `normal` | 그대로 |
+| `day_lights_off` | 낮, 실내등 모두 꺼짐(화면, 유도등만) |
+| `night` | 하늘과 태양 꺼짐, 실내등 켜짐 |
+| `evening_ambient` | 주조명 꺼짐, 펜던트 60%, 장식 100%, 하늘 3% |
+| `decor_only` | 밤, 장식조명만 |
+| `dim` | 밤, 모든 조명 35% 정도 |
+| `outage_night` | 밤 정전: 유도등과 비상등(주조명 중 강한 것의 15%, 12% 밝기)만 |
+| `outage_day` | 낮 정전: 하늘과 태양만 |
+| `{"name": "random", "seed": N}` | 시드로 위 시나리오 중 하나를 고르고, 조명별 밝기 흔들기(±25%), 전구 고장(5%), 낮 밝기 변화를 줍니다. 같은 시드는 같은 결과 |
+
+- `{"name": "night", "seed": N, "jitter": 0.2, "failures": 0.1, "levels": {"decor": 0}, "daylight": 0.3}`처럼 세부를 바꿀 수 있습니다. view의 `light_scale`(조명 id별 배율)이 시나리오보다 우선합니다.
+- `POST /v1/lighting {"scan"}`은 장면의 역할별 조명 수와 시나리오 목록, `{"scan", "scenario"}`는 그 장면에서 실제로 바뀌는 값(`light_scale`, `daylight`, `emergency`)을 돌려줍니다. 클라이언트: `RenderClient.lighting(scan, scenario)`.
+- 시나리오를 바꿔도 커널 재녹화가 없습니다(GYEONGGI14_02, 640x480 128 spp: 시나리오 전환 직후 한 장 0.24초, normal과 같음). 광원 샘플링 표만 다시 만듭니다(0.01초).
+- 어두운 시나리오는 화면이 실제로 어둡습니다. 사람 눈이나 카메라처럼 자동 노출을 원하면 로봇 카메라 모델(`opticalnav_sim.hw.sensor.ExposureControl`, 노출 30 ms까지, 그다음 게인 24 dB까지)을 쓰세요. GYEONGGI14_02에서 normal 23 ms 0 dB, dim 30 ms 12 dB, decor_only와 outage_night는 30 ms 24 dB(상한)이었습니다.
+- 알려진 한계: 장식등만 켠 아주 어두운 장면은 128 spp에서 반짝이 잡음이 남습니다.
+
+모션 블러: view에 `"shutter_path"`(노출 동안의 카메라 포즈 `camera_to_world` 2~16개, 시간 순)를 넣으면 샘플을 포즈마다 나눠 렌더합니다. `spp`는 포즈 수의 배수여야 합니다. 포즈 수에 따라 한 번 커널을 녹화합니다(캐시가 있으면 수 초). 로봇 카메라(`hw.sim.SimWorld`)는 노출 시간과 움직임으로 이 경로를 자동으로 만듭니다(블러가 0.75 px 미만이면 생략).
+
 ## 4. 좌표계 (가장 틀리기 쉬운 부분)
 
 - **`camera_to_world`는 변환된 장면의 Mitsuba 좌표계**(y가 위)로 줍니다. Blender 좌표 `b`에서 `p = L·b + T`이고 `L = [[1,0,0],[0,0,1],[0,-1,0]]`, `T = (ox, oz, oy)`입니다(`o`는 `meta.blend.origin_offset`). 변환 함수 예: `to_mitsuba` ([views.py](/mnt/d/opticalnav_goldpass/views.py)).
@@ -104,7 +128,7 @@ img = out["radiance"]                        # float, H x W x 3, 선형 RGB
 | 요청 | 뜻 |
 |---|---|
 | `POST /v1/robot/spawn` | `{"scene", "x", "y", "yaw_deg"}` (상태 좌표계, 바닥 높이는 서버가 찾음)와 선택 `"z"`, `"config"`, `"rig"`. 기존 로봇은 치워집니다 |
-| `GET /v1/robot/state` | 센서 목록(`sensors`: 이름, 켜짐, 편광 여부, `render_size`, 마지막 프레임 번호 `seq`)과 로봇(`robot`: 위치, yaw, 속도, 충돌, 바퀴) |
+| `GET /v1/robot/state` | 센서 목록(`sensors`: 이름, 켜짐, 편광 여부, `render_size`, 마지막 프레임 번호 `seq`)과 로봇(`robot`: 위치, yaw, `roll_deg`, `pitch_deg`, 속도, 충돌, 바퀴별 `slip`, 바닥 재질 `material`, 바퀴 오도메트리 `odometry` {x, y, yaw_deg}와 실제 위치와의 차이 `odometry_error_m`) |
 | `GET /v1/robot/pose?since=<pose_seq>&wait=<s>` | 로봇이 바뀔 때까지 기다리는 long-poll |
 | `POST /v1/robot/sensors` | `{"hdr": true, ...}` 센서를 켜고 끔. **켠 센서만 렌더됩니다** |
 | `GET /v1/robot/frame/<센서>.jpg` | 그 센서의 마지막 화면 (JPEG, 톤·ISP 적용) |
