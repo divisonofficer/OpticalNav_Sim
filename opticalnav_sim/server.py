@@ -2093,7 +2093,8 @@ def view_emitter_weights(power: dict, places: dict, eye: np.ndarray) -> dict:
     and 1 m), averaging 1 (the environment keeps its share) with no light under 5 % of the mean."""
     raw = {}
     for k, p in power.items():
-        c, r = places[k]
+        # a light without a place (a sun: everywhere) counts as one GRID_SKY_M away, as its power was set (emitter_power_weights)
+        c, r = places.get(k, (eye, GRID_SKY_M))
         raw[k] = p / max(float(np.linalg.norm(c - eye)), r, 1.0) ** 2
     mean = float(np.mean(list(raw.values())))
     return {k: max(w, 0.05 * mean) / mean for k, w in raw.items()}

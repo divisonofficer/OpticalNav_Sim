@@ -1189,6 +1189,15 @@ class RobotSession:
                 "drive": spec.capabilities() if drives else None, "wheels": spec.wheel_report(st) if drives else [],
                 "footprint": [[round(p.xyz[0] + c * fx - s * fy, 3), round(p.xyz[1] + s * fx + c * fy, 3)] for fx, fy in foot],
                 "material": self.world.ground.material_at(p.xyz[0], p.xyz[1]) if self.world is not None else None}
+            if drives and self.start_pose is not None:
+                # where the wheels say the robot is (their odometry from the spawn, in the scene's frame) and how far that is
+                # from where it is: slip on rough or loose ground, a pushed robot
+                o = np.asarray(st.odometry, dtype=np.float64)
+                c0, s0 = math.cos(math.radians(self.start_pose.rpy_deg[2])), math.sin(math.radians(self.start_pose.rpy_deg[2]))
+                ox, oy = self.start_pose.xyz[0] + c0 * o[0] - s0 * o[1], self.start_pose.xyz[1] + s0 * o[0] + c0 * o[1]
+                out["robot"]["odometry"] = {"x": round(ox, 3), "y": round(oy, 3),
+                                            "yaw_deg": round(self.start_pose.rpy_deg[2] + math.degrees(float(o[2])), 2)}
+                out["robot"]["odometry_error_m"] = round(math.hypot(ox - p.xyz[0], oy - p.xyz[1]), 4)
             out["trail"], out["odometry_trail"] = self.trail[-1500:], self.odo_trail[-1500:]
             # what the robot has pushed (hw.physics): each object's move since the scene file, and what it touches now
             out["pushed"] = self._pushed_report()
