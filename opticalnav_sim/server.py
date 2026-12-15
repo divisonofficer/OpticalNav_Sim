@@ -5989,6 +5989,10 @@ class Renderer:
             img = (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)
         return {"rgb": img, "exposure": np.array([raw.exposure_s, raw.gain_db], np.float32)}
 
+    # the outputs _finish handles itself (converted, left out on request, or internal); everything else passes through
+    FINISHED_KEYS = frozenset({"rgb_src", "s0", "s1", "s2", "s3", "radiance", "nir", "nir_s0", "nir_s1", "nir_s2", "nir_s3",
+                               "depth", "lidar", "albedo", "normal", "instance", "material"})
+
     @staticmethod
     def _finish(mode: str, out: dict, dtype, preview: bool | str = True, s3: bool = True) -> dict[str, np.ndarray]:
         """``preview=False`` skips the dataset preview recipe (about 40 ms at 512x384); the client then
@@ -6002,6 +6006,11 @@ class Renderer:
         for k in ("albedo", "normal", "instance", "material"):   # a view's "aov": float32 / int32 whatever the dtype
             if k in out:
                 result[k] = out[k]
+        # any other output a render path adds (a new sensor's: a ToF phasor, a transient histogram ...) goes out as it is:
+        # a new modality does not have to be listed here
+        for k, v in out.items():
+            if k not in Renderer.FINISHED_KEYS and k not in result and isinstance(v, np.ndarray):
+                result[k] = v
         if "lidar" in out:  # H x W x 6 (Resident.LIDAR_CHANNELS), float32
             result["lidar"] = out["lidar"]
         if mode == "rgb":

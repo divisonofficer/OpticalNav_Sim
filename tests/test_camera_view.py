@@ -137,3 +137,13 @@ def test_two_cameras_of_one_model_have_their_own_fixed_pattern():
     b, _ = offload.develop(spec, light, 0.5, 24.0, 1, 1.0, k, None, 0.0, noise=False, unit=2)
     c, _ = offload.develop(spec, light, 0.5, 24.0, 1, 1.0, k, None, 0.0, noise=False, unit=1)
     assert not np.array_equal(a.data, b.data) and np.array_equal(a.data, c.data)   # DSNU differs by unit, holds per unit
+
+
+def test_finish_passes_a_new_modality_through():
+    out = {"radiance": np.ones((4, 5, 3), np.float32), "rgb_src": np.ones((4, 5, 3)), "tof_phasor": np.zeros((2, 4, 5), np.complex64)}
+    got = Renderer._finish("rgb", out, np.float16, preview=False)
+    assert "tof_phasor" in got and got["tof_phasor"].dtype == np.complex64 and "rgb_src" not in got
+    pol = {k: np.ones((4, 5, 3), np.float32) for k in ("s0", "s1", "s2", "s3")}
+    pol["rgb_src"] = np.ones((4, 5, 3), np.float32)
+    got = Renderer._finish("polar", pol, np.float16, preview=False, s3=False)
+    assert "s3" not in got and "s0" in got                       # what _finish leaves out on request stays out
