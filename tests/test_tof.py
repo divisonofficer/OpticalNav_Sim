@@ -120,3 +120,18 @@ def test_phasor_multipath_reads_long():
     direct = float(c.simulate(None, None, Exact(), _phasor(c, [(1.0, 1.0)]))["range"].mean())
     corner = float(c.simulate(None, None, Exact(), _phasor(c, [(1.0, 0.7), (1.6, 0.3)]))["range"].mean())
     assert direct < corner < 1.6
+
+
+def test_read_takes_the_ambient_as_every_nir_camera_does():
+    """read() accepts the server's NIR lane as ``nir`` (unpolarized) or ``nir_s0`` (polarized view)."""
+    from types import SimpleNamespace
+    c = cam(freqs_hz=(50e6,), ambient=True)
+    lid = np.zeros((8, 8, 6), np.float32)
+    lid[..., 0], lid[..., 1] = 2.0, 1.0
+    amb = np.full((8, 8), 0.1, np.float32)
+    seen = []
+    c.simulate = lambda lidar, ambient, rng, phasor=None: seen.append(ambient) or tof.ToFCamera.simulate(c, lidar, ambient, Exact())
+    req = {"time": 0.0, "pose": np.eye(4)}
+    for key in ("nir", "nir_s0"):
+        c.read(None, SimpleNamespace(name="tof"), req, [{"lidar": lid}, {key: amb}])
+    assert all(a is not None and a.shape == (8, 8) and np.allclose(a, 0.1) for a in seen) and len(seen) == 2

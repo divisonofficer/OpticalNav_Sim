@@ -207,7 +207,8 @@ class ToFCamera(DepthCamera):
                 "valid": valid, "saturated": sat, "taps": np.stack(raw), "focal_px": f_px}
 
     def read(self, world, actor, request, outs) -> Reading:
-        ambient = np.asarray(outs[1]["nir"], np.float32) if self.ambient and len(outs) > 1 else None
+        from .sim import nir_as_stokes   # (sim imports the sensors)
+        ambient = nir_as_stokes(outs[1])["s0"][..., 0] if self.ambient and len(outs) > 1 else None   # the NIR lane, as every NIR camera reads it
         if self.multipath:
             d = self.simulate(None, ambient, _rng(actor, request), (np.asarray(outs[0]["phasor"], np.float64), np.asarray(outs[0]["phasor_total"], np.float64)))
         else:
