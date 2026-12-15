@@ -387,7 +387,10 @@ class Imu(Sensor):
         f_true, w_true = self.motion(request["track"])
         if st.bias_accel is None:   # the turn-on bias: once per sensor
             first = np.random.default_rng(_seed(actor, "bias"))
-            st.bias_accel, st.bias_gyro, st.bias_time = first.normal(0.0, 1.0, 3) * self.accel_bias, first.normal(0.0, 1.0, 3) * self.gyro_bias, t
+            # the datasheet's offsets as one standard deviation, cut at two: an offset far beyond the maker's figure is a
+            # part that would have been rejected (the default name drew 3.6 sd on one axis)
+            st.bias_accel = np.clip(first.normal(0.0, 1.0, 3), -2.0, 2.0) * self.accel_bias
+            st.bias_gyro, st.bias_time = np.clip(first.normal(0.0, 1.0, 3), -2.0, 2.0) * self.gyro_bias, t
         step = t - st.bias_time
         if step > 0.0:              # the random walk since the last reading
             walk = np.random.default_rng(_seed(actor, f"walk/{t:.4f}"))
