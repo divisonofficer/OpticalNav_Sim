@@ -5156,14 +5156,24 @@ class Renderer:
             self.dr.flush_malloc_cache()
             return Resident(*args, **kwargs)
 
-    def _denoise(self, mode: str, img: np.ndarray, guide: tuple | None = None) -> np.ndarray:
+    def _denoise(self, mode: str, img: np.ndarray, guide: tuple | None = None, upscale: bool = False) -> np.ndarray:
         """OptiX AI denoiser on one non-negative HxWx3 radiance image (runs on the mode's worker), lone fireflies
         brought down to their neighbours first (despeckle): the denoiser keeps an isolated bright pixel as a feature.
-        ``guide``: (albedo HxWx3, world normals HxWx3, camera-to-world 4x4) of the view (Resident.guide_images)."""
+        ``guide``: (albedo HxWx3, world normals HxWx3, camera-to-world 4x4) of the view (Resident.guide_images).
+        ``upscale``: OptiX's 2x upscaling model (2H x 2W out; Mitsuba with mitsuba/mitsuba_optix_upscale_denoiser.patch)."""
         mi = self.mi
         img = despeckle(np.clip(np.nan_to_num(img), 0.0, None))
         h, w = img.shape[:2]
         noisy = mi.TensorXf(np.ascontiguousarray(np.clip(np.nan_to_num(img), 0.0, None), dtype=np.float32))
+        if upscale:
+            key = (mode, w, h, "upscale")
+            if key not in self.denoisers:
+                try:
+                    self.denoisers[key] = mi.OptixDenoiser(input_size=mi.ScalarVector2u(w, h), upscale=True)
+                except TypeError as exc:
+                    raise ValueError("this Mitsuba build has no upscaling denoiser "
+                                     "(mitsuba/mitsuba_optix_upscale_denoiser.patch, build b12)") from exc
+            return np.array(self.denoisers[key](noisy))[:, :, :3]
         if guide is None:
             key = (mode, w, h)
             if key not in self.denoisers:
@@ -5206,8 +5216,9 @@ class Renderer:
                 grey = [np.repeat(np.asarray(arrays[f"nir_s{k}"], dtype=np.float32)[..., None], 3, axis=2)
                         for k in range(3)]
                 out.update({f"nir_s{k}": v[..., 0] for k, v in enumerate(self._denoise_stokes(mode, *grey))})
-            if "radiance" in arrays:
-                out["radiance"] = self._denoise(mode, np.asarray(arrays["radiance"], dtype=np.float32))
+            if "radiance" in arrays:   # "upscale" (a 1-element array, nonzero): 2x upscaling model, radiance only
+                up = bool(np.asarray(arrays["upscale"]).ravel()[0]) if "upscale" in arrays else False
+                out["radiance"] = self._denoise(mode, np.asarray(arrays["radiance"], dtype=np.float32), upscale=up)
             if "nir" in arrays:  # an unpolarized near-infrared intensity (HxW): one run, as three equal channels
                 grey = np.repeat(np.asarray(arrays["nir"], dtype=np.float32)[..., None], 3, axis=2)
                 out["nir"] = self._denoise(mode, grey)[..., 0]

@@ -192,13 +192,17 @@ class RenderClient:
             out[int(index)][name] = value
         return out
 
-    def denoise(self, images: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    def denoise(self, images: dict[str, np.ndarray], upscale: bool = False) -> dict[str, np.ndarray]:
         """OptiX-denoise finished images on the render server: ``s0``, ``s1``, ``s2`` (polar; S3 is left
         alone) or ``radiance``, each HxWx3, and/or the near-infrared ``nir_s0``, ``nir_s1``, ``nir_s2``
         (HxW), all in one call. Denoise an accumulated mean, not each pass before averaging. Sent and
-        returned as float16; returned as float32."""
+        returned as float16; returned as float32. ``upscale``: ``radiance`` comes back at twice the width and
+        height (OptiX's 2x upscaling model; a server on Mitsuba build b12 or later)."""
         buf = io.BytesIO()
-        np.savez(buf, **{k: np.asarray(v, dtype=np.float16) for k, v in images.items()})
+        arrays = {k: np.asarray(v, dtype=np.float16) for k, v in images.items()}
+        if upscale:
+            arrays["upscale"] = np.ones(1, np.float16)
+        np.savez(buf, **arrays)
         data, _ = self._request("POST", "/v1/denoise", buf.getvalue(), "application/octet-stream")
         npz = np.load(io.BytesIO(data))
         return {k: npz[k].astype(np.float32) for k in npz.files}

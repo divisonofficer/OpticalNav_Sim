@@ -1,0 +1,130 @@
+diff --git a/include/mitsuba/render/optix_api.h b/include/mitsuba/render/optix_api.h
+index 1d2a9f7..a8e59b7 100644
+--- a/include/mitsuba/render/optix_api.h
++++ b/include/mitsuba/render/optix_api.h
+@@ -370,7 +370,9 @@ struct OptixImage2D {
+ 
+ enum OptixDenoiserModelKind {
+     OPTIX_DENOISER_MODEL_KIND_HDR = 0x2323,
+-    OPTIX_DENOISER_MODEL_KIND_TEMPORAL = 0x2325
++    OPTIX_DENOISER_MODEL_KIND_TEMPORAL = 0x2325,
++    OPTIX_DENOISER_MODEL_KIND_UPSCALE2X = 0x2327,          // optix_types.h (optix-dev): 2x upscaling, AOVs
++    OPTIX_DENOISER_MODEL_KIND_TEMPORAL_UPSCALE2X = 0x2328
+ };
+ 
+ enum OptixDenoiserAlphaMode {
+diff --git a/include/mitsuba/render/optixdenoiser.h b/include/mitsuba/render/optixdenoiser.h
+index 9655b16..325f760 100644
+--- a/include/mitsuba/render/optixdenoiser.h
++++ b/include/mitsuba/render/optixdenoiser.h
+@@ -56,7 +56,7 @@ public:
+      */
+     OptixDenoiser(const ScalarVector2u &input_size, bool albedo,
+                   bool normals = false, bool temporal = false,
+-                  bool denoise_alpha = false);
++                  bool denoise_alpha = false, bool upscale = false);
+ 
+     OptixDenoiser(const OptixDenoiser &other) = delete;
+ 
+@@ -197,6 +197,7 @@ private:
+     uint32_t m_scratch_size;
+     OptixDenoiserOptions m_options;
+     bool m_temporal;
++    bool m_upscale;   // OptiX's 2x upscaling model: the output is twice the input's width and height
+     OptixDenoiserStructPtr m_denoiser;
+     CUdeviceptr m_hdr_intensity;
+ };
+diff --git a/src/render/optixdenoiser.cpp b/src/render/optixdenoiser.cpp
+index 4b7c95c..b7c21d7 100644
+--- a/src/render/optixdenoiser.cpp
++++ b/src/render/optixdenoiser.cpp
+@@ -19,12 +19,13 @@ static OptixImage2D optixImage2DfromTensor(
+ MI_VARIANT
+ OptixDenoiser<Float, Spectrum>::OptixDenoiser(const ScalarVector2u &input_size,
+                                               bool albedo, bool normals,
+-                                              bool temporal, bool denoise_alpha)
++                                              bool temporal, bool denoise_alpha,
++                                              bool upscale)
+     : m_input_size(input_size),
+       m_options({ albedo, normals,
+                   denoise_alpha ? OPTIX_DENOISER_ALPHA_MODE_DENOISE
+                                 : OPTIX_DENOISER_ALPHA_MODE_COPY }),
+-      m_temporal(temporal) {
++      m_temporal(temporal), m_upscale(upscale) {
+     if constexpr (!dr::is_cuda_v<Float>)
+         Throw("OptixDenoiser is only available in CUDA mode!");
+ 
+@@ -37,9 +38,11 @@ OptixDenoiser<Float, Spectrum>::OptixDenoiser(const ScalarVector2u &input_size,
+     scoped_optix_context guard;
+ 
+     OptixDeviceContext context = jit_optix_context();
+-    OptixDenoiserModelKind model_kind = temporal
+-                                            ? OPTIX_DENOISER_MODEL_KIND_TEMPORAL
+-                                            : OPTIX_DENOISER_MODEL_KIND_HDR;
++    OptixDenoiserModelKind model_kind =
++        upscale ? (temporal ? OPTIX_DENOISER_MODEL_KIND_TEMPORAL_UPSCALE2X
++                            : OPTIX_DENOISER_MODEL_KIND_UPSCALE2X)
++                : (temporal ? OPTIX_DENOISER_MODEL_KIND_TEMPORAL
++                            : OPTIX_DENOISER_MODEL_KIND_HDR);
+     jit_optix_check(
+         optixDenoiserCreate(context, model_kind, &m_options, &m_denoiser));
+ 
+@@ -86,8 +89,12 @@ OptixDenoiser<Float, Spectrum>::operator()(
+         optixImage2DfromTensor<Float, Spectrum>(noisy, input_pixel_format);
+ 
+     layers.output = layers.input;
+-    TensorArray output_data = dr::empty<TensorArray>(noisy.size());
++    uint32_t scale = m_upscale ? 2 : 1;   // the upscaling model writes twice the width and height
++    TensorArray output_data = dr::empty<TensorArray>(noisy.size() * scale * scale);
+     layers.output.data = output_data.data();
++    layers.output.width *= scale;
++    layers.output.height *= scale;
++    layers.output.rowStrideInBytes *= scale;
+ 
+     CUstream stream = jit_cuda_stream();
+ 
+@@ -105,7 +112,8 @@ OptixDenoiser<Float, Spectrum>::operator()(
+         dr::schedule(albedo);
+ 
+     TensorXf new_normals(normals);
+-    if (m_options.guideNormal) {
++    if (m_options.guideNormal && !m_upscale) {
++        // (the upscaling model takes world-space normals as given; HDR and TEMPORAL take camera space)
+         // Apply transform and change from coordinate system with (X=left,
+         // Y=up, Z=forward) to a system with (X=right, Y=up, Z=backward)
+         Normal3f n = dr::empty<Normal3f>(m_input_size.x() * m_input_size.y());
+@@ -150,7 +158,7 @@ OptixDenoiser<Float, Spectrum>::operator()(
+                                         m_state_size, &guide_layer, &layers, 1,
+                                         0, 0, m_scratch, m_scratch_size));
+ 
+-    size_t shape[3] = { noisy.shape(0), noisy.shape(1), noisy.shape(2) };
++    size_t shape[3] = { noisy.shape(0) * scale, noisy.shape(1) * scale, noisy.shape(2) };
+     return TensorXf(std::move(output_data), 3, shape);
+ }
+ 
+@@ -273,7 +281,8 @@ std::string OptixDenoiser<Float, Spectrum>::to_string() const {
+         << "  input_size = " << m_input_size << "," << std::endl
+         << "  albedo = " << m_options.guideAlbedo << "," << std::endl
+         << "  normals = " << m_options.guideNormal << "," << std::endl
+-        << "  temporal = " << m_temporal << std::endl
++        << "  temporal = " << m_temporal << "," << std::endl
++        << "  upscale = " << m_upscale << std::endl
+         << "]";
+     return oss.str();
+ }
+diff --git a/src/render/python/optixdenoiser_v.cpp b/src/render/python/optixdenoiser_v.cpp
+index 08206c7..161dab1 100644
+--- a/src/render/python/optixdenoiser_v.cpp
++++ b/src/render/python/optixdenoiser_v.cpp
+@@ -9,9 +9,9 @@
+ MI_PY_EXPORT(OptixDenoiser) {
+     MI_PY_IMPORT_TYPES(OptixDenoiser)
+     MI_PY_CLASS(OptixDenoiser, Object)
+-        .def(nb::init<const ScalarVector2u &, bool, bool, bool, bool>(),
++        .def(nb::init<const ScalarVector2u &, bool, bool, bool, bool, bool>(),
+              "input_size"_a, "albedo"_a = false, "normals"_a = false,
+-             "temporal"_a = false, "denoise_alpha"_a = false,
++             "temporal"_a = false, "denoise_alpha"_a = false, "upscale"_a = false,
+              D(OptixDenoiser, OptixDenoiser))
+         .def(
+             "__call__",
