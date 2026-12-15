@@ -89,3 +89,14 @@ def test_lens_plan_holds_the_lens():
     assert 60.0 < k.hfov_deg() < 63.0 and plan.hfov_deg > k.hfov_deg()           # 1/1.8" behind a 6 mm lens: ~61 deg (calibrated 61.3)
     with pytest.raises(ValueError):
         Renderer.camera_lens_plan({"width": 512, "height": 512, "camera": {"lens": True}})
+
+
+def test_rescale_brings_a_smaller_render_to_the_size_asked_for():
+    from types import SimpleNamespace
+    out = {"radiance": np.random.default_rng(0).random((288, 384, 3), dtype=np.float32),
+           "depth": np.full((288, 384), 2.0, np.float32), "instance": np.arange(288 * 384, dtype=np.int32).reshape(288, 384) % 7}
+    got = Renderer._rescale(SimpleNamespace(), "rgb", dict(out), 512, 384, upscale=False)
+    assert got["radiance"].shape == (384, 512, 3) and got["depth"].shape == (384, 512)
+    assert np.allclose(got["depth"], 2.0)
+    assert got["instance"].dtype == np.int32 and set(np.unique(got["instance"])) <= set(range(7))   # labels never blended
+    assert abs(float(got["radiance"].mean()) - float(out["radiance"].mean())) < 0.01

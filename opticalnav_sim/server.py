@@ -5841,6 +5841,47 @@ class Renderer:
             out.append(m.tolist())
         return out, t_exp
 
+    def _rescale(self, mode: str, out: dict, w: int, h: int, upscale: bool) -> dict:
+        """A view rendered at a fraction of its size brought back to w x h: radiance through OptiX's 2x upscaling denoiser
+        first when ``upscale`` (on the GPU thread), then Lanczos to w x h (cv2, else PIL); depth, albedo and normal
+        bilinear, instance and material by nearest pixel. Stokes images of a polar view are resampled, not upscaled."""
+        from PIL import Image as _Image
+        cv2 = None
+        try:
+            import cv2
+        except Exception:  # noqa: BLE001
+            pass
+
+        def resize(a, interp):
+            a = np.asarray(a)
+            if a.shape[0] == h and a.shape[1] == w:
+                return a
+            if cv2 is not None and a.dtype != np.int32:
+                return cv2.resize(np.ascontiguousarray(a, np.float32), (w, h),
+                                  interpolation={"lanczos": cv2.INTER_LANCZOS4, "linear": cv2.INTER_LINEAR}[interp])
+            if a.dtype == np.int32 or interp == "nearest":
+                yi = np.clip(((np.arange(h) + 0.5) * a.shape[0] / h).astype(int), 0, a.shape[0] - 1)
+                xi = np.clip(((np.arange(w) + 0.5) * a.shape[1] / w).astype(int), 0, a.shape[1] - 1)
+                return a[yi][:, xi]
+            f = _Image.LANCZOS if interp == "lanczos" else _Image.BILINEAR
+            chans = [a] if a.ndim == 2 else [a[..., k] for k in range(a.shape[2])]
+            r = [np.asarray(_Image.fromarray(np.ascontiguousarray(c, np.float32)).resize((w, h), f)) for c in chans]
+            return r[0] if a.ndim == 2 else np.stack(r, -1)
+        if upscale and "radiance" in out:
+            rad = np.asarray(out["radiance"], np.float32)[..., :3]
+            out["radiance"] = self._on_main(self.scene_mode(mode) if hasattr(self, "scene_mode") else mode,
+                                            lambda: self._denoise(mode, rad, upscale=True))
+        for k in ("radiance", "s0", "s1", "s2", "s3"):
+            if k in out and out[k] is not None:
+                out[k] = resize(out[k], "lanczos")
+        for k in ("depth", "albedo", "normal"):
+            if k in out:
+                out[k] = resize(out[k], "linear")
+        for k in ("instance", "material"):
+            if k in out:
+                out[k] = resize(np.asarray(out[k], np.int32), "nearest")
+        return out
+
     @staticmethod
     def camera_lens_plan(view: dict) -> tuple:
         """A view's ``"camera": {"lens": true}``: the camera model's intrinsics at the view's width x height (its lens
@@ -5943,7 +5984,20 @@ class Renderer:
         render call (see Resident.render_many). Timing sums over calls."""
         blur = {}   # a moving camera's motion blur (its "camera": {"motion"}), unless the view brings its own shutter_path
         lens = {}   # "camera": {"lens": true}: the pinhole that holds the lens's rays is rendered, then resampled into its picture
+        scaled = {}  # "render_scale" s < 1 (and/or "upscale"): rendered at s of the size, then brought to the size asked for
         for n, v in enumerate(views):
+            s = float(v.get("render_scale", 1.0))
+            if s != 1.0 or v.get("upscale"):
+                if not 0.2 <= s <= 1.0:
+                    raise ValueError("render_scale is 0.2..1")
+                if isinstance(v.get("camera"), dict) and v["camera"].get("lens"):
+                    raise ValueError('"render_scale"/"upscale" and "camera": {"lens"} are not combined yet')
+                w0, h0 = int(v["width"]), int(v["height"])
+                up = bool(v.get("upscale"))
+                scaled[n] = (w0, h0, up, bool(v.get("denoise")))
+                # the upscaling denoiser takes the raw image: the server's own denoise is off for it
+                views[n] = v = dict(v, width=max(2, 2 * round(s * w0 / 2)), height=max(2, 2 * round(s * h0 / 2)),
+                                    denoise=bool(v.get("denoise")) and not up)
             if isinstance(v.get("camera"), dict) and v["camera"].get("lens"):
                 k, plan = self.camera_lens_plan(v)
                 lens[n] = (k, plan)
@@ -5977,6 +6031,15 @@ class Renderer:
             t0 = time.perf_counter()
             for n, out in enumerate(outs):
                 result = self._finish(key[2], out, dtype, self._preview_of(views[i + n]), bool(views[i + n].get("s3", True)))
+                if i + n in scaled:   # the size asked for: the 2x upscaling denoiser (then Lanczos), or Lanczos alone
+                    w0, h0, up, dn = scaled[i + n]
+                    out = self._rescale(key[2], dict(out), w0, h0, up and dn)
+                    for k_ in ("radiance", "s0", "s1", "s2", "s3", "depth", "albedo", "normal", "instance", "material"):
+                        if k_ in out and k_ in result:
+                            result[k_] = np.asarray(out[k_]).astype(result[k_].dtype)
+                    if "radiance" in out and views[i + n].get("preview", True) and not views[i + n].get("camera"):
+                        result.update({k_: v_ for k_, v_ in self._finish(key[2], {"radiance": out["radiance"]}, np.float32,
+                                                                       self._preview_of(views[i + n])).items() if k_ == "rgb"})
                 if i + n in lens:   # the lens's picture of the wider pinhole render: radiance, and the camera image from it
                     k, plan = lens[i + n]
                     from .hw import optics
