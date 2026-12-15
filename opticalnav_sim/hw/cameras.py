@@ -48,6 +48,8 @@ class SensorSpec:
     k_dn_per_e: float = 0.0      # EMVA 1288's system gain K at 0 dB (DN per electron); 0: the full well at the top of the range
     prnu: float = 0.0            # photo-response non-uniformity: spatial std of a pixel's gain, a share (EMVA 1288)
     dsnu_e: float = 0.0          # dark-signal non-uniformity: spatial std of a pixel's dark signal, electrons (EMVA 1288)
+    band: str = "rgb"            # the light it sees: "rgb" (through its colour filters) or "nir" (a near-infrared band-pass:
+    #                              the render's near-infrared lane, server view "bands": "nir")
 
     def size_mm(self) -> tuple[float, float]:
         return self.width * self.pixel_um / 1000.0, self.height * self.pixel_um / 1000.0
@@ -114,6 +116,14 @@ IMX265 = SensorSpec("Sony IMX265", 2048, 1536, 3.45, 12, "RGGB", "global", full_
 # give a noise slope of the same size (README, "The noise model"). Not published: QE per channel, black level, readout.
 IMX265_EMVA = replace(IMX265, dark_current_e_s=2.79, k_dn_per_e=0.37, prnu=0.0063, dsnu_e=0.61,
                       note="LUCID TRI032S-C EMVA 1288 data")
+# The monochrome IMX265 behind an 850 nm band-pass filter: a near-infrared camera (LUCID TRI032S-M, EMVA 1288 for the
+# mono model: saturation 10 521 e-, temporal dark noise 2.07 e-, https://thinklucid.com/product/triton-32-mp-imx265/).
+# Its response at 850 nm against its visible peak is not published (LUCID shows a curve without numbers): sensitivity
+# 0.3 is an assumption, as is the filter passing the render's near-infrared lane as it is (the lane is a pseudo NIR
+# made from RGB: README, "Near-infrared band").
+IMX265_NIR = SensorSpec("Sony IMX265 (mono) + 850 nm band-pass", 2048, 1536, 3.45, 12, "mono", "global",
+                        full_well_e=10521.0, read_noise_e=2.07, sensitivity=0.3, band="nir",
+                        note="NIR response (sensitivity 0.3) and the band-pass are assumptions")
 # Sony IMX250MYR (FLIR's EMVA page for the BFS-U3-51S5PC: 0.17 e- per 16-bit count, 11.88 bits of dynamic range: about
 # 11 100 e- and 2.9 e-). Polarizer angles row by row and the extinction ratio are Sony's published layout and typical
 # value, not checked against a camera.
@@ -237,6 +247,12 @@ def LucidTRI032S(lens: LensSpec | None = None, datasheet: bool = False, **kw) ->
     current, DSNU, PRNU: IMX265_EMVA) and the lens's published relative illumination instead of cos^4."""
     return CameraSpec(sensor=IMX265_EMVA if datasheet else IMX265,
                       lens=lens or FujinonHF6XA5M(datasheet_falloff=datasheet), model="LUCID TRI032S", **kw)
+
+
+def LucidTRI032S_NIR(lens: LensSpec | None = None, **kw) -> CameraSpec:
+    """LUCID Triton TRI032S-M (Sony IMX265 mono, 3.2 MP, 12-bit) with an 850 nm band-pass filter: a near-infrared camera
+    (IMX265_NIR: its EMVA numbers, its assumed NIR response)."""
+    return CameraSpec(sensor=IMX265_NIR, lens=lens or FujinonHF6XA5M(), model="LUCID TRI032S-M (850 nm)", **kw)
 
 
 def FlirBFS51S5PC(lens: LensSpec | None = None, **kw) -> CameraSpec:

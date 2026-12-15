@@ -1,0 +1,18 @@
+# An RGB camera and a near-infrared camera side by side: two independent sensors (each its own exposure, noise and
+# fixed pattern), 6 cm apart on one bar, as an RGB-NIR rig is built from two machine-vision cameras. The colour camera is a
+# LUCID TRI032S, the NIR one a TRI032S-M behind an 850 nm band-pass (hw/cameras.py IMX265_NIR: its NIR response is an
+# assumption). Dimensions and mass: a design, not a measured rig.
+kind: rig
+label: RGB + NIR 카메라 쌍
+description: 20 mm 프로파일 기둥 0.2 m, LUCID TRI032S(RGB) + TRI032S-M 850 nm(NIR), 6 cm 간격
+mass: 0.9
+parts:
+  - name: post
+    type: frame
+    params:
+      profile: 0.02
+      bars: [{from: [0.0, 0.0, 0.0], to: [0.0, 0.0, 0.2]}, {from: [0.0, -0.06, 0.21], to: [0.0, 0.06, 0.21]}]
+      plates: [{size: [0.08, 0.08, 0.004], at: [0.0, 0.0, 0.002]}]
+      points: {top: {xyz: [0.0, 0.0, 0.22]}}
+  - {name: rgb, type: camera, model: lucid_tri032s, label: RGB 카메라, parent: post, link: top, mount: {xyz: [0.02, 0.03, 0.02]}}
+  - {name: nir, type: camera, model: lucid_tri032s_nir, label: NIR 카메라, parent: post, link: top, mount: {xyz: [0.02, -0.03, 0.02]}}

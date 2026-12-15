@@ -667,6 +667,7 @@ def _oak_d_pro_rgb(**kw):
 register_camera("oak_d_pro_rgb", _oak_d_pro_rgb, "OAK-D Pro (colour)")
 register_camera("lucid_tdr054s", camera_models.LucidTDR054S, "LUCID TDR054S")
 register_camera("lucid_tri032s", camera_models.LucidTRI032S, "LUCID TRI032S")
+register_camera("lucid_tri032s_nir", camera_models.LucidTRI032S_NIR, "LUCID TRI032S-M (850 nm)")
 register_camera("flir_bfs_51s5pc", camera_models.FlirBFS51S5PC, "FLIR BFS-U3-51S5PC-C")
 
 

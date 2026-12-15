@@ -47,6 +47,18 @@ def _visual_dict(v) -> dict:
             "material": [v.material[0], list(v.material[1]), float(v.material[2])], **({"mesh": v.mesh} if v.mesh else {})}
 
 
+def nir_as_stokes(out: dict) -> dict:
+    """A render server answer's near-infrared lane as the Stokes images a camera reads (H x W x 3, the same in each
+    channel): ``nir_s0`` .. ``nir_s3`` (polarized), or ``nir`` (S1 = S2 = S3 = 0). Raises when the view had no NIR."""
+    if "nir_s0" in out:
+        return dict(out, **{f"s{k}": np.repeat(np.asarray(out[f"nir_s{k}"], np.float32)[..., None], 3, axis=2)
+                            for k in range(4) if f"nir_s{k}" in out})
+    if "nir" in out:
+        s0 = np.repeat(np.asarray(out["nir"], np.float32)[..., None], 3, axis=2)
+        return dict(out, s0=s0, **{n: np.zeros_like(s0) for n in ("s1", "s2", "s3")})
+    raise ValueError('a near-infrared camera needs its view rendered with "bands": "nir"')
+
+
 class SimWorld(World):
     def __init__(self, url: str | None = None, scene: str = "", variant: str = "base", dt: float = 0.05, spp: int = 64,
                  client: RenderClient | None = None):
@@ -207,6 +219,9 @@ class SimWorld(World):
         if key not in self._plans:
             self._plans[key] = optics.render_plan(k, oversample, canvas=canvas)
         plan = self._plans[key]
+        band = getattr(getattr(camera.spec, "sensor", None), "band", "rgb")
+        if band != "rgb":   # a near-infrared camera: the render's NIR lane
+            options = dict(options, bands=band)
         view = self.scene_view(camera.link_matrix("camera"), plan.width, plan.height, plan.hfov_deg, seed=self.seed,
                                spp=int(spp or self.spp), **options)
         path = self.shutter_path(camera, view)
@@ -267,7 +282,8 @@ class SimWorld(World):
             raise ValueError(f"{camera.name} is a {camera.spec.kind}, not a camera")
         view, plan, k = self.view(camera, spp, scale, oversample, **options)
         self.seed += 1
-        return {"view": view, "plan": plan, "intrinsics": k, "pose": optical_pose(camera.link_matrix("camera")), "time": self.time}
+        return {"view": view, "plan": plan, "intrinsics": k, "pose": optical_pose(camera.link_matrix("camera")), "time": self.time,
+                "band": view.get("bands", "rgb")}
 
     def frame(self, request: dict, out: dict, components=("s0", "s1", "s2", "s3")) -> Frame:
         """The server's answer to a ``request`` as the camera's Frame (the lens's distortion applied). ``components``:
@@ -278,6 +294,8 @@ class SimWorld(World):
             return None if a is None else optics.remap(np.asarray(a, dtype=np.float32), plan.map_x, plan.map_y)
 
         image = np.clip(np.rint(lens(out["rgb"])), 0, 255).astype(np.uint8) if "rgb" in out else None
+        if request.get("band") == "nir":   # a near-infrared camera's light: the NIR lane, grey in the three channels
+            out = nir_as_stokes(out)
         if "s0" not in out and "radiance" in out:   # rendered without polarization (the view's mode "rgb"): S1 = S2 = S3 = 0
             rad = np.asarray(out["radiance"], dtype=np.float32)
             out = dict(out, s0=rad, **{n: np.zeros_like(rad) for n in ("s1", "s2", "s3") if n in components})

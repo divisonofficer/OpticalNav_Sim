@@ -5948,6 +5948,9 @@ class Renderer:
         cam = view["camera"]
         cam = {"model": cam} if isinstance(cam, str) else (dict(cam) if isinstance(cam, dict) else {})
         spec = Renderer.camera_spec(cam)
+        if spec.sensor.band == "nir":   # a near-infrared camera: the view's NIR lane (rendered with "bands": "nir" or "both")
+            from .hw.sim import nir_as_stokes
+            out = {k: v for k, v in nir_as_stokes(out).items() if k != "radiance"}
         s0 = out.get("radiance") if out.get("radiance") is not None else out.get("s0")
         if s0 is None:
             raise ValueError('"camera" needs an image (rgb or polar mode)')
