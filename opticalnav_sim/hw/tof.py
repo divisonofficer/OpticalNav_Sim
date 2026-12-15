@@ -130,7 +130,7 @@ class ToFCamera(DepthCamera):
     min_amplitude_e: float = 15.0      # the confidence threshold: dimmer pixels are invalid
     subpixels: int = 2                 # rays a pixel side (flying pixels at edges)
     multipath: bool = False            # the path tracer's phasors of the flash (bounces: corners, glass, translucency) instead of
-                                       # the lidar's first returns; the server's "phasor" view (needs a variant with a flash)
+                                       # the lidar's first returns; the server's "phasor" view (needs a variant with a flash: asks for active_polar)
     phasor_k: float = 6.0              # the server's synthetic flash: phasor total x range^2 / lidar "return" (0.3 to 9 m: 6.0)
     body_mm: tuple = (60.0, 60.0, 77.0)
     model: str = "LUCID Helios2 (Sony IMX556)"
@@ -143,7 +143,7 @@ class ToFCamera(DepthCamera):
         v = req["views"][0]
         w, h = v["width"], v["height"]
         if self.multipath:
-            ph = dict(v, renderer="path", mode="polar", bands="nir", flash_band="nir", spp=int(spp or 256), denoise=False,
+            ph = dict(v, variant="active_polar", renderer="path", mode="polar", bands="nir", flash_band="nir", spp=int(spp or 256), denoise=False,
                       phasor={"freqs_hz": list(self.freqs())})
             ph.pop("depth", None)
             views = [ph]
