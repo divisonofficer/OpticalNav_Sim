@@ -45,7 +45,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import bodies as body_models, frames, progress, solid_filters, stokes
+from . import bodies as body_models, frames, nir_materials, progress, solid_filters, stokes
 from .session_state import SessionError, SessionRecord
 
 MAX_PIXELS = 2048 * 2048
@@ -657,6 +657,7 @@ def lit_scene_text(xml: Path, flash_xml: Path) -> str:
     return text[:end] + flash + "\n" + text[end:]
 
 
+NIR_MATERIALS = os.environ.get("OPTICALNAV_NIR_MATERIALS", "0") == "1"   # rgb2nir wrappers take a material class's value (nir_materials.py)
 NIR_BAND_ID = "nir_band"
 NIR_SLOTS = ("diffuse_reflectance", "specular_reflectance")  # base colours (pplastic, roughconductor)
 # robomituba's NIR_PASSIVE_SCALE_POLICY (tools/infinigen/adapt_stage2_for_hssd_renderer.py): near-infrared
@@ -804,16 +805,33 @@ def program_budget_text(text: str, keep: int = PROGRAM_MAX) -> tuple[str, int]:
 def nir_scene_text(text: str) -> str:
     """Wrap every base-colour slot in an ``rgb2nir`` texture switched by one shared ``nir_band`` value, so
     the loaded scene renders the visible or the pseudo near-infrared band (robomituba's pseudo_nir_albedo,
-    computed per lookup: no second set of textures)."""
+    computed per lookup: no second set of textures). A shape whose material falls into a class of
+    nir_materials (black plastic, wood, ...) also gets a reference to that class's shared uniform (``override``): -1 there
+    (the default, view field ``nir_materials`` off) leaves the pseudo value, the class's value replaces it."""
     slots = "|".join(NIR_SLOTS)
     # the shared switch, and the shared range the pseudo near-infrared reflectance is mapped onto (Look.nir_range)
     band = f'<ref name="band" id="{NIR_BAND_ID}" /><ref name="low" id="nir_low" /><ref name="high" id="nir_high" />'
-    text = re.sub(rf'<texture name="({slots})" type="([a-z_]+)">(.*?)</texture>',
-                  lambda m: (f'<texture name="{m.group(1)}" type="rgb2nir"><texture name="nested" type="{m.group(2)}">'
-                             f'{m.group(3)}</texture>{band}</texture>'), text, flags=re.S)
-    text = re.sub(rf'<rgb name="({slots})" value="([^"]*)"\s*/>',
-                  lambda m: (f'<texture name="{m.group(1)}" type="rgb2nir"><rgb name="nested" value="{m.group(2)}" />'
-                             f'{band}</texture>'), text)
+
+    def wrap(block: str, refs: str) -> str:
+        block = re.sub(rf'<texture name="({slots})" type="([a-z_]+)">(.*?)</texture>',
+                       lambda m: (f'<texture name="{m.group(1)}" type="rgb2nir"><texture name="nested" type="{m.group(2)}">'
+                                  f'{m.group(3)}</texture>{refs}</texture>'), block, flags=re.S)
+        return re.sub(rf'<rgb name="({slots})" value="([^"]*)"\s*/>',
+                      lambda m: (f'<texture name="{m.group(1)}" type="rgb2nir"><rgb name="nested" value="{m.group(2)}" />'
+                                 f'{refs}</texture>'), block)
+
+    names, classes = nir_materials.labels(text), collections.Counter()
+
+    def shape(m):
+        cls = nir_materials.classify(m.group(2), names.get(m.group(2), ""), m.group(3)) if NIR_MATERIALS else None
+        classes[cls] += 1
+        extra = f'<ref name="override" id="{nir_materials.UNIFORM_PREFIX}{cls}" />' if cls else ""
+        return m.group(1) + wrap(m.group(3), band + extra) + m.group(4)
+    text = nir_materials._SHAPE.sub(shape, text)
+    text = wrap(text, band)   # the slots left (materials outside shapes): the pseudo value only
+    if NIR_MATERIALS:
+        print("[nir] material classes (shapes): " + ", ".join(f"{k} {n}" for k, n in classes.most_common() if k)
+              + f"; unclassified {classes.get(None, 0)}", flush=True)
     opening = re.search(r"<scene\b[^>]*>", text)
     declare = (f'\n  <texture type="uniform" id="{NIR_BAND_ID}"><float name="value" value="{uniform_tag(NIR_BAND_ID)}" />'
                f'</texture>')
@@ -826,7 +844,7 @@ LIGHT_GROUPS = ("fixture", "fill", "lamp")  # lamp: lights added to lamps the sc
 
 BAND_UNIFORMS = ("light_rgb_fixture", "light_rgb_fill", "light_nir_fixture_led", "light_nir_fixture_incandescent",
                  "light_nir_fill_led", "light_nir_fill_incandescent", "flash_rgb", "flash_nir", "nir_band",
-                 "light_rgb_lamp", "light_nir_lamp_led", "light_nir_lamp_incandescent", "nir_low", "nir_high")
+                 "light_rgb_lamp", "light_nir_lamp_led", "light_nir_lamp_incandescent", "nir_low", "nir_high") + (nir_materials.UNIFORMS if NIR_MATERIALS else ())
 
 
 def uniform_tag(name: str) -> float:
@@ -2361,6 +2379,7 @@ class Look:
     far_albedo_m: tuple = ()         # its band (near, far) in metres; () the server's FAR_ALBEDO_M
     light_scale: tuple = ()          # ((light id, factor), ...): single lights dimmed, brightened or off (0), e.g. clicked
     sun: float = 1.0                 # the scene's sun lamps (directional emitters) times this: 0 at night (lighting scenarios)
+    nir_materials: bool = False      # surfaces of a material class (nir_materials.py) take its near-infrared reflectance, not the pseudo one
     gate: tuple = ()                 # (lo, hi) m: the phasor sums count paths of this total length only (a transient bin), else ()
     phasor: tuple = ()               # modulation frequencies (Hz): the flash pass's phasors (path_nocaustics phasor_freqs), else ()
     portal: float = 0.0              # share of diffuse bounces aimed at the glass panes (PORTAL); 0 off
@@ -2394,6 +2413,8 @@ class Look:
         power = 1.0 / (self.flash_scale * self.flash_scale)  # a larger flash at the same power
         out.update(flash_rgb=float(self.flash_rgb) * power, flash_nir=float(self.flash_nir) * power,
                    nir_band=float(self.band == 1), nir_low=float(self.nir_range[0]), nir_high=float(self.nir_range[1]))
+        for c, v in nir_materials.CLASSES.items():   # a class's near-infrared reflectance, or -1: the pseudo one (rgb2nir override)
+            out[nir_materials.UNIFORM_PREFIX + c] = float(v) if self.nir_materials else -1.0
         return out
 
 
@@ -5627,6 +5648,9 @@ class Renderer:
         # same outliers, GPU per 16 spp frame 143 -> 101 and 111 -> 77 ms
         split = bool(view.get("active_split", True)) and bool(getattr(self, "has_split", False))
         # pseudo near-infrared reflectance, 0.5..1 by robomituba's formula, mapped onto [low, high] (rgb2nir)
+        nir_materials_on = bool(view.get("nir_materials", False))   # material classes' near-infrared reflectance (nir_materials.py)
+        if nir_materials_on and not NIR_MATERIALS:
+            raise ValueError("nir_materials needs a server started with OPTICALNAV_NIR_MATERIALS=1")
         nir_range = tuple(float(v) for v in (view.get("nir_range") or (0.5, 1.0)))
         if len(nir_range) != 2 or not 0.0 <= nir_range[0] <= nir_range[1] <= 1.0:
             raise ValueError("nir_range is [low, high] with 0 <= low <= high <= 1")
@@ -5721,7 +5745,7 @@ class Renderer:
         look = (lights, env_map, env_scale, env_rot % 360.0, bands, flash_band, tuple(sorted(nir.items())), lighting,
                 mirrors, lamps, flash_scale, flash_pdf, flash_offset, max_depth, caustics, split, nir_range, rr_depth,
                 renderer, raster_aa, placed, moved, solid_filter, light_scale, ris, glass_nee, secondary_lod,
-                far_albedo, far_albedo_m, sun, shutter, portal, phasor, transient)
+                far_albedo, far_albedo_m, sun, shutter, portal, phasor, transient, nir_materials_on)
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None,
@@ -5738,7 +5762,7 @@ class Renderer:
                                                                         renderer, raster_aa, placed, moved,
                                                                         solid_filter, light_scale, ris, glass_nee,
                                                                         secondary_lod, far_albedo, far_albedo_m,
-                                                                        sun, shutter, portal, phasor, transient) = key
+                                                                        sun, shutter, portal, phasor, transient, nir_materials_on) = key
         if renderer == "cycles":  # a Blender process, not a Mitsuba scene: nothing of the path tracer is loaded for it
             return self._cycles_start(key, cams, started - submitted)
         if only_resident and not any(k[0] == scan for k in self.cache):
@@ -5789,13 +5813,13 @@ class Renderer:
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, glass_nee=glass_nee, secondary_lod=secondary_lod,
-                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, portal=portal, phasor=phasor)}
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, portal=portal, phasor=phasor, nir_materials=nir_materials_on)}
             else:  # one band per render
                 looks = {b: Look(hidden, lights, env, env_scale, env_rot, band=b, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, glass_nee=glass_nee, secondary_lod=secondary_lod,
-                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, portal=portal, phasor=phasor)
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, portal=portal, phasor=phasor, nir_materials=nir_materials_on)
                          for b in {"rgb": (0,), "nir": (1,), "both": (0, 1)}[bands]}
             if renderer in ("raster", "solid"):  # the rasterized preview (raster.py): drawn here, one image a view
                 return self._raster_start(key, resident, cams, next(iter(looks.values())), follow, started - submitted,

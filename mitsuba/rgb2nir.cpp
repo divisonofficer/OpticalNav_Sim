@@ -22,6 +22,11 @@ RGB or pseudo near-infrared reflectance (:monosp:`rgb2nir`)
      (``max(c, 1 - c) >= 0.5``); it is remapped linearly onto [``low``, ``high``]:
      ``low + (high - low) * (n - 0.5) / 0.5``. Like ``band``, give every wrapper a reference to shared
      ``uniform`` textures to set a whole scene's range at render time. (Default: 0.5 and 1, unchanged)
+ * - override
+   - |float| or |texture|
+   - A near-infrared reflectance of the surface's own (a material class's, see opticalnav_sim/nir_materials.py): when it is 0
+     or more, the near-infrared lane takes it in place of the pseudo one. Give wrappers of one class a reference to one shared
+     ``uniform`` and a value of -1 there turns the override off. (Default: -1, none)
  * - band
    - |float| or |texture|
    - 0: return ``nested`` unchanged. 1: return the pseudo near-infrared reflectance
@@ -46,6 +51,7 @@ public:
         m_band = props.get_texture<Texture>("band", 0.f);
         m_low = props.get_texture<Texture>("low", .5f);
         m_high = props.get_texture<Texture>("high", 1.f);
+        m_override = props.get_texture<Texture>("override", -1.f);
     }
 
     void traverse(TraversalCallback *cb) override {
@@ -53,12 +59,14 @@ public:
         cb->put("band", m_band, ParamFlags::NonDifferentiable);
         cb->put("low", m_low, ParamFlags::NonDifferentiable);
         cb->put("high", m_high, ParamFlags::NonDifferentiable);
+        cb->put("override", m_override, ParamFlags::NonDifferentiable);
     }
 
     /// pseudo_nir (0.5 .. 1) remapped onto [low, high]
     Float nir_of(const Color3f &rgb, const SurfaceInteraction3f &si, Mask active) const {
         Float lo = m_low->eval_1(si, active), hi = m_high->eval_1(si, active);
-        return dr::fmadd(hi - lo, (pseudo_nir(rgb) - .5f) * 2.f, lo);
+        Float ov = m_override->eval_1(si, active);
+        return dr::select(ov >= 0.f, ov, dr::fmadd(hi - lo, (pseudo_nir(rgb) - .5f) * 2.f, lo));
     }
 
     UnpolarizedSpectrum eval(const SurfaceInteraction3f &si, Mask active) const override {
@@ -99,7 +107,8 @@ public:
             << "  nested = " << string::indent(m_nested) << "," << std::endl
             << "  band = " << string::indent(m_band) << "," << std::endl
             << "  low = " << string::indent(m_low) << "," << std::endl
-            << "  high = " << string::indent(m_high) << std::endl
+            << "  high = " << string::indent(m_high) << "," << std::endl
+            << "  override = " << string::indent(m_override) << std::endl
             << "]";
         return oss.str();
     }
@@ -110,6 +119,7 @@ protected:
     ref<Texture> m_band;
     ref<Texture> m_low;
     ref<Texture> m_high;
+    ref<Texture> m_override;
 
     MI_TRAVERSE_CB(Texture, m_nested, m_band, m_low, m_high)
 };
