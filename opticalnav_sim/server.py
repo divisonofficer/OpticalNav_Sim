@@ -5782,7 +5782,10 @@ class Renderer:
         model = cam.get("model", "LucidTRI032S")
         if not model.startswith("Lucid") and not model.startswith("Flir") or not hasattr(cameras, model):
             raise ValueError(f"camera model {model!r}: one of LucidTRI032S, LucidTDR054S, FlirBFS51S5PC")
-        spec = getattr(cameras, model)()
+        # "profile": "datasheet": the maker's numbers in full where the model has them (TRI032S: EMVA 1288 K, dark current,
+        # DSNU, PRNU; the lens's published relative illumination); the default stays as the VLN runs of 2026-12 had it
+        datasheet = cam.get("profile", "default") == "datasheet"
+        spec = getattr(cameras, model)(datasheet=True) if datasheet and model == "LucidTRI032S" else getattr(cameras, model)()
         s0 = out.get("radiance") if out.get("radiance") is not None else out.get("s0")
         if s0 is None:
             raise ValueError('"camera" needs an image (rgb or polar mode)')
@@ -5795,8 +5798,11 @@ class Renderer:
         if exposure_s and cam.get("auto_gain"):   # a time the motion blur fixed: the auto exposure's gain for it
             t = float(exposure_s)
             gain_db += sensor.ExposureControl(exposure_limits=(t, t)).settle(frame, spec)[1]
+        # "binning": how many sensor pixels one rendered pixel stands for (4: the 2048-wide sensor read out at 512), their
+        # noise averaged; 1 (default) treats a rendered pixel as one sensor pixel
         raw = sensor.expose(frame, spec, exposure_s=exposure_s, gain_db=gain_db,
-                            noise=bool(cam.get("noise", True)), seed=int(cam.get("seed", view.get("seed", 0))))
+                            noise=bool(cam.get("noise", True)), seed=int(cam.get("seed", view.get("seed", 0))),
+                            pixels_per_sample=float(cam.get("binning", 1.0)), unit=int(cam.get("unit", 0)))
         cfg = spec.processing()
         if cfg.tone == "srgb" and cam.get("isp_exposure", "fixed") != "auto":
             # a machine vision camera's output is its raw scaled to 8 bits: no digital re-exposure after the sensor's

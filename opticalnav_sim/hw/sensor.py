@@ -198,8 +198,29 @@ def auto_exposure(frame, spec, **settings) -> float:
     return ExposureControl(**settings).settle(frame, spec)[0]
 
 
+def fixed_pattern(sensor, shape: tuple, unit: int = 0) -> tuple:
+    """A sensor's fixed pattern at a frame size, the same every frame (one unit of the sensor: ``unit`` picks another):
+    (PRNU, a factor on each pixel's signal; DSNU, electrons added to each pixel's dark signal), each None when the spec
+    has none. EMVA 1288 gives both as the spatial standard deviation (PRNU as a share of the signal)."""
+    if not (sensor.prnu or sensor.dsnu_e):
+        return None, None
+    key = (sensor.name, float(sensor.prnu), float(sensor.dsnu_e), tuple(shape), int(unit))
+    hit = _FPN.get(key)
+    if hit is None:
+        rng = np.random.default_rng([int(unit), *map(ord, sensor.name)])
+        prnu = (1.0 + float(sensor.prnu) * rng.standard_normal(shape)) if sensor.prnu else None
+        dsnu = float(sensor.dsnu_e) * rng.standard_normal(shape) if sensor.dsnu_e else None
+        if len(_FPN) > 16:
+            _FPN.clear()
+        hit = _FPN[key] = (prnu, dsnu)
+    return hit
+
+
+_FPN: dict = {}
+
+
 def expose(frame, spec, exposure_s: float | None = None, gain_db: float = 0.0, noise: bool = True, vignette: bool = True,
-           seed: int | None = 0, pixels_per_sample: float = 1.0, light: np.ndarray | None = None) -> Raw:
+           seed: int | None = 0, pixels_per_sample: float = 1.0, light: np.ndarray | None = None, unit: int = 0) -> Raw:
     """The raw frame a camera delivers of ``frame`` (a SimWorld render at the camera's image size).
 
     ``exposure_s``: None is a settled auto exposure (ExposureControl). ``gain_db``: analogue gain. ``noise`` off gives the mean
@@ -215,10 +236,14 @@ def expose(frame, spec, exposure_s: float | None = None, gain_db: float = 0.0, n
     rng = np.random.default_rng(seed)
     electrons = light * (responsivity(spec) * float(exposure_s))
     n = float(pixels_per_sample)
+    prnu, dsnu = fixed_pattern(sensor, electrons.shape, unit)   # this sensor's own (the same every frame), or None
+    if prnu is not None:
+        electrons = electrons * prnu
+    dark_mean = sensor.dark_current_e_s * float(exposure_s)
+    dark = dark_mean if dsnu is None else np.maximum(dark_mean + dsnu, 0.0)
 
     def read(mean_e: np.ndarray, full_well: float, read_noise: float) -> np.ndarray:
         """Electrons read from a well: shot noise, the well's capacity, the readout's noise."""
-        dark = sensor.dark_current_e_s * float(exposure_s)
         if not noise:
             return np.minimum(mean_e + dark, full_well)
         got = rng.poisson((mean_e + dark) * n).astype(np.float64) / n
@@ -243,7 +268,10 @@ def expose(frame, spec, exposure_s: float | None = None, gain_db: float = 0.0, n
         top = sensor.readouts[-1][1] / sensor.readouts[-1][0]
         data = black + value / top * (full - black) * gain
     else:
-        data = black + read(electrons, sensor.full_well_e, sensor.read_noise_e) / sensor.full_well_e * (full - black) * gain
+        # the converter: the maker's conversion gain (EMVA 1288's K, DN per electron at 0 dB) when the spec has it, else
+        # the full well at the top of the range
+        k = sensor.k_dn_per_e if sensor.k_dn_per_e else (full - black) / sensor.full_well_e
+        data = black + read(electrons, sensor.full_well_e, sensor.read_noise_e) * k * gain
     data = np.clip(np.rint(data), 0, full).astype(np.uint16 if sensor.bit_depth <= 16 else np.uint32)
     return Raw(data, sensor.cfa, sensor.bit_depth, float(black), full, float(exposure_s), float(gain_db), frame.intrinsics,
                frame.pose, tuple(sensor.polarizer_deg), frame.time,

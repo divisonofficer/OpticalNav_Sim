@@ -57,3 +57,25 @@ def test_fixed_time_keeps_auto_gain():
     free = Renderer._camera_image({"camera": True, "hfov_deg": 70, "seed": 1}, dark)
     fixed = Renderer._camera_image({"camera": {"exposure_s": 0.03, "auto_gain": True}, "hfov_deg": 70, "seed": 1}, dark)
     assert np.allclose(free["exposure"], fixed["exposure"], atol=0.05)
+
+
+def test_datasheet_profile_adds_fixed_pattern_and_dark_current():
+    dark = {"radiance": np.zeros((96, 128, 3), np.float32)}
+    base = Renderer._camera_image({"camera": {"exposure_s": 0.5, "gain_db": 24, "noise": False}, "hfov_deg": 70}, dark)
+    emva = Renderer._camera_image({"camera": {"exposure_s": 0.5, "gain_db": 24, "noise": False, "profile": "datasheet"},
+                                   "hfov_deg": 70}, dark)
+    assert base["rgb"].max() == 0                        # no dark current, no DSNU: black
+    assert emva["rgb"].mean() > base["rgb"].mean()       # 2.79 e-/s for 0.5 s and DSNU lift the dark frame
+    again = Renderer._camera_image({"camera": {"exposure_s": 0.5, "gain_db": 24, "noise": False, "profile": "datasheet"},
+                                    "hfov_deg": 70}, dark)
+    assert np.array_equal(emva["rgb"], again["rgb"])     # the fixed pattern is the same every frame
+
+
+def test_binning_lowers_the_noise():
+    flat = {"radiance": np.full((96, 128, 3), 0.002, np.float32)}
+
+    def noise(binning):   # two seeds apart: the lens fall-off cancels, the noise does not
+        a, b = (Renderer._camera_image({"camera": {"exposure_s": 0.03, "gain_db": 12, "seed": s, "binning": binning},
+                                        "hfov_deg": 70}, flat)["rgb"].astype(np.float64) for s in (1, 2))
+        return (a - b)[20:-20, 20:-20].std()
+    assert noise(4) < 0.65 * noise(1)                        # 1/2 in amplitude, less what quantization adds
