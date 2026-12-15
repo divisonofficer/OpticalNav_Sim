@@ -14,6 +14,10 @@ Nothing is written. The renders are plain views of the scene: no phasor, no tran
 """
 import argparse
 import math
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # run from anywhere, without PYTHONPATH
 
 import numpy as np
 from scipy.spatial.transform import Rotation as R
