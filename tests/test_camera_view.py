@@ -79,3 +79,13 @@ def test_binning_lowers_the_noise():
                                         "hfov_deg": 70}, flat)["rgb"].astype(np.float64) for s in (1, 2))
         return (a - b)[20:-20, 20:-20].std()
     assert noise(4) < 0.65 * noise(1)                        # 1/2 in amplitude, less what quantization adds
+
+
+def test_lens_plan_holds_the_lens():
+    view = {"width": 512, "height": 384, "camera": {"lens": True}}
+    k, plan = Renderer.camera_lens_plan(view)
+    assert (k.width, k.height) == (512, 384) and k.dist and k.dist[0] < 0        # barrel distortion of the Fujinon
+    assert plan.width >= 512 and plan.height >= 384 and plan.map_x.shape == (384, 512)
+    assert 60.0 < k.hfov_deg() < 63.0 and plan.hfov_deg > k.hfov_deg()           # 1/1.8" behind a 6 mm lens: ~61 deg (calibrated 61.3)
+    with pytest.raises(ValueError):
+        Renderer.camera_lens_plan({"width": 512, "height": 512, "camera": {"lens": True}})

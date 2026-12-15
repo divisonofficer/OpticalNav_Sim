@@ -3313,6 +3313,57 @@ class Resident:
         dr.schedule(z)
         return z
 
+    def instance_table(self) -> dict:
+        """Stable indices of the scene's shapes and materials (1-based, by sorted id: the same every load, unlike
+        registry ids) and their GPU lookup tables by registry id. Static geometry is merged by material ("merged_<material>"),
+        so an index there is a material group, not an object; movable objects ("dyn_...") are one shape each."""
+        if getattr(self, "_instances", None) is None:
+            import drjit as dr
+            mi = self.mi
+            shapes = list(self.scene.shapes())
+            reg = np.array(dr.reinterpret_array(mi.UInt32, self.scene.shapes_dr()), np.int64)
+            names = sorted({s.id() for s in shapes})
+            mats = sorted({(s.bsdf().id() if s.bsdf() is not None else "") for s in shapes} - {""})
+            ni, nm = {n: i + 1 for i, n in enumerate(names)}, {n: i + 1 for i, n in enumerate(mats)}
+            size = int(reg.max()) + 2 if len(reg) else 2          # the last entry: a hit on no listed shape (an instance's part)
+            lut_i, lut_m = np.zeros(size, np.uint32), np.zeros(size, np.uint32)
+            for r, s in zip(reg, shapes):
+                lut_i[r] = ni[s.id()]
+                lut_m[r] = nm.get(s.bsdf().id() if s.bsdf() is not None else "", 0)
+            self._instances = {"names": names, "materials": mats, "size": size,
+                               "lut_i": mi.UInt32(lut_i), "lut_m": mi.UInt32(lut_m)}
+        return self._instances
+
+    def instance_image(self, c2w: np.ndarray, width: int, height: int, hfov_deg: float):
+        """Queue the shape instance and material index (instance_table) of the first surface through each pixel's
+        centre, 0 where the ray leaves the scene (hidden shapes passed through, as depth_image does). Returns two
+        Dr.Jit UInt32 arrays scheduled on the GPU."""
+        import drjit as dr
+        mi = self.mi
+        tab = self.instance_table()
+        self._pixel_dirs(width, height, hfov_deg)
+        m = np.asarray(c2w, dtype=np.float64)
+        r = [[dr.opaque(mi.Float, float(m[i, j])) for j in range(3)] for i in range(3)]
+        cx, cy, cz = self._depth_dirs
+        d = mi.Vector3f(*(r[i][0] * cx + r[i][1] * cy + r[i][2] * cz for i in range(3)))
+        o = mi.Point3f(*(dr.opaque(mi.Float, float(m[i, 3])) for i in range(3)))
+        pi = self.scene.ray_intersect_preliminary(mi.Ray3f(o, d), coherent=True)
+        valid, t, shape = pi.is_valid(), pi.t, pi.shape
+        if self.hidden:
+            for _ in range(2):
+                unseen = valid & self._unseen(shape)
+                if not getattr(self, "_unseen_shapes", None):
+                    break
+                pi2 = self.scene.ray_intersect_preliminary(mi.Ray3f(o + d * (t + 1e-4), d), unseen)
+                valid = dr.select(unseen, pi2.is_valid(), valid)
+                t = dr.select(unseen, t + 1e-4 + pi2.t, t)
+                shape = dr.select(unseen, pi2.shape, shape)
+        sid = dr.minimum(dr.reinterpret_array(mi.UInt32, shape), tab["size"] - 1)
+        inst = dr.select(valid, dr.gather(mi.UInt32, tab["lut_i"], sid), 0)
+        mat = dr.select(valid, dr.gather(mi.UInt32, tab["lut_m"], sid), 0)
+        dr.schedule(inst, mat)
+        return inst, mat
+
     def guide_images(self, c2w: np.ndarray, width: int, height: int, hfov_deg: float):
         """Queue the denoiser's guides for the camera ``c2w``: (albedo, normals), each a flat H*W*3 Dr.Jit array: the
         diffuse reflectance of the BSDF the ray through each pixel's centre meets first (its procedural textures too)
@@ -5411,7 +5462,7 @@ class Renderer:
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None,
-               only_resident: bool = False):
+               only_resident: bool = False, aov: bool = False):
         """Main-thread half one: queue the views on the GPU. Returns the second half (see submit_pipelined).
         ``hfovs``: each camera's field of view (several cameras in one batch call); default the key's.
         ``only_resident``: render only if the scene is loaded now (checked here, on the thread that loads and evicts, so
@@ -5520,6 +5571,13 @@ class Renderer:
                 self.dr.eval(*depths)
                 if self.readback is not None and len(cams) == 1:
                     depths = [self.readback.start(z, (int(height), int(width))) for z in depths]
+            # each view's ground-truth AOVs (a view's "aov"): albedo and world normal (Resident.guide_images), shape
+            # instance and material indices (Resident.instance_image); one ray a pixel, the scene as the passes left it
+            aovs = None
+            if aov and hasattr(resident, "instance_image"):
+                aovs = [(resident.guide_images(c, width, height, (hfovs or [hfov] * len(cams))[n]),
+                         resident.instance_image(c, width, height, (hfovs or [hfov] * len(cams))[n])) for n, c in enumerate(cams)]
+                self.dr.eval(*[x for g, ids in aovs for x in (*g, *ids)])
             launch_s = time.perf_counter() - t0
 
         def finish():
@@ -5542,6 +5600,11 @@ class Renderer:
                 depth_maps = None if depths is None else [
                     z.result() if hasattr(z, "result") else np.array(z, dtype=np.float32).reshape(int(height), int(width))
                     for z in depths]
+                aov_maps = None if aovs is None else [
+                    {"albedo": np.array(g[0], dtype=np.float32).reshape(int(height), int(width), 3),
+                     "normal": np.array(g[1], dtype=np.float32).reshape(int(height), int(width), 3),
+                     "instance": np.array(ids[0], dtype=np.int32).reshape(int(height), int(width)),
+                     "material": np.array(ids[1], dtype=np.int32).reshape(int(height), int(width))} for g, ids in aovs]
                 render_s = launch_s + time.perf_counter() - t1
 
             def assemble():
@@ -5563,6 +5626,8 @@ class Renderer:
                 outs, *rest = self._assemble(key, cams, bands_out, parts, render_s, guide_maps)
                 for out, z in zip(outs, depth_maps or []):
                     out["depth"] = z
+                for out, a in zip(outs, aov_maps or []):
+                    out.update(a)
                 return (outs, *rest)
 
             # The render thread only reads back (above). Splitting the film into bands and Stokes images, adding
@@ -5777,7 +5842,23 @@ class Renderer:
         return out, t_exp
 
     @staticmethod
-    def _camera_image(view: dict, out: dict) -> dict[str, np.ndarray]:
+    def camera_lens_plan(view: dict) -> tuple:
+        """A view's ``"camera": {"lens": true}``: the camera model's intrinsics at the view's width x height (its lens
+        distortion; the aspect must be the camera's: 4:3 for the TRI032S) and the wider pinhole render that holds every
+        ray of it (hw.optics.render_plan). The view's own hfov_deg is ignored: the lens sets the field of view."""
+        from .hw import cameras, optics
+        cam = view["camera"]
+        model = cam.get("model", "LucidTRI032S")
+        spec = getattr(cameras, model)()
+        full = spec.full_intrinsics()
+        w, h = int(view["width"]), int(view["height"])
+        if abs(w / h - full.width / full.height) > 0.01:
+            raise ValueError(f'"lens": {model} pictures are {full.width}:{full.height}; {w} x {h} is another aspect')
+        k = full.scaled(w, h)
+        return k, optics.render_plan(k)
+
+    @staticmethod
+    def _camera_image(view: dict, out: dict, intrinsics=None) -> dict[str, np.ndarray]:
         """A view's ``"camera"``: its "rgb" as the robot's camera takes it, in place of the preview's per-frame exposure
         (which makes a dark room as bright as a lit one, without noise). ``true`` or a model name (hw.cameras, default
         "LucidTRI032S"), or {"model", "exposure_s", "gain_db", "noise", "seed", "isp_exposure", "isp_gain"}: exposure_s null
@@ -5802,9 +5883,10 @@ class Renderer:
             raise ValueError('"camera" needs an image (rgb or polar mode)')
         s0 = np.asarray(s0, np.float64)[..., :3]
         h, w = s0.shape[:2]
-        fx = (w / 2) / math.tan(math.radians(float(view.get("hfov_deg", 60.0))) / 2)
-        frame = SimpleNamespace(s0=s0, s1=out.get("s1"), s2=out.get("s2"), s3=None, pose=None, time=0.0,
-                                intrinsics=Intrinsics(w, h, fx, fx, (w - 1) / 2, (h - 1) / 2))
+        if intrinsics is None:   # a pinhole of the view's field of view
+            fx = (w / 2) / math.tan(math.radians(float(view.get("hfov_deg", 60.0))) / 2)
+            intrinsics = Intrinsics(w, h, fx, fx, (w - 1) / 2, (h - 1) / 2)
+        frame = SimpleNamespace(s0=s0, s1=out.get("s1"), s2=out.get("s2"), s3=None, pose=None, time=0.0, intrinsics=intrinsics)
         exposure_s, gain_db = cam.get("exposure_s"), float(cam.get("gain_db", 0.0))
         if exposure_s and cam.get("auto_gain"):   # a time the motion blur fixed: the auto exposure's gain for it
             t = float(exposure_s)
@@ -5835,6 +5917,9 @@ class Renderer:
                   if k == "nir" or (k.startswith("nir_s") and (s3 or k != "nir_s3"))}
         if "depth" in out:  # metres, float32 whatever the Stokes dtype (float16 steps 8 mm at 10 m)
             result["depth"] = out["depth"]
+        for k in ("albedo", "normal", "instance", "material"):   # a view's "aov": float32 / int32 whatever the dtype
+            if k in out:
+                result[k] = out[k]
         if "lidar" in out:  # H x W x 6 (Resident.LIDAR_CHANNELS), float32
             result["lidar"] = out["lidar"]
         if mode == "rgb":
@@ -5857,7 +5942,12 @@ class Renderer:
         """Consecutive views with the same scan, variant, mode, size, spp, seed and denoiser share one
         render call (see Resident.render_many). Timing sums over calls."""
         blur = {}   # a moving camera's motion blur (its "camera": {"motion"}), unless the view brings its own shutter_path
+        lens = {}   # "camera": {"lens": true}: the pinhole that holds the lens's rays is rendered, then resampled into its picture
         for n, v in enumerate(views):
+            if isinstance(v.get("camera"), dict) and v["camera"].get("lens"):
+                k, plan = self.camera_lens_plan(v)
+                lens[n] = (k, plan)
+                views[n] = v = dict(v, width=plan.width, height=plan.height, hfov_deg=plan.hfov_deg)
             if isinstance(v.get("camera"), dict) and v["camera"].get("motion") and not v.get("shutter_path"):
                 path, t_exp = self.camera_motion_path(v)
                 blur[n] = (t_exp, len(path) if path else 1)
@@ -5880,14 +5970,30 @@ class Renderer:
             done = self.executor.submit_pipelined(self._start, key, [c for _, c in checked[i:j]],
                                                   time.perf_counter(),
                                                   any(bool(v.get("depth")) for v in views[i:j]), hfovs,
-                                                  any(bool(v.get("resident_only")) for v in views[i:j])).result()
+                                                  any(bool(v.get("resident_only")) for v in views[i:j]),
+                                                  any(bool(v.get("aov")) for v in views[i:j])).result()
             outs, kernels, render_s, denoise_s = done() if callable(done) else done  # (see _start: assemble)
             self._keep_last(key, checked[i][1], outs[0] if outs else None, views[i])
             t0 = time.perf_counter()
             for n, out in enumerate(outs):
                 result = self._finish(key[2], out, dtype, self._preview_of(views[i + n]), bool(views[i + n].get("s3", True)))
+                if i + n in lens:   # the lens's picture of the wider pinhole render: radiance, and the camera image from it
+                    k, plan = lens[i + n]
+                    from .hw import optics
+                    for key_ in ("radiance", "s0", "s1", "s2", "s3", "depth", "albedo", "normal"):
+                        if key_ in out:
+                            out = dict(out, **{key_: optics.remap(np.ascontiguousarray(out[key_], np.float32), plan.map_x, plan.map_y)})
+                    result.update({k_: out[k_].astype(np.float32) for k_ in ("depth", "albedo", "normal") if k_ in out})
+                    for k_ in ("instance", "material"):   # labels: the nearest render pixel, never a blend of two
+                        if k_ in out:
+                            yi = np.clip(np.rint(plan.map_y), 0, out[k_].shape[0] - 1).astype(np.int64)
+                            xi = np.clip(np.rint(plan.map_x), 0, out[k_].shape[1] - 1).astype(np.int64)
+                            result[k_] = out[k_][yi, xi]
+                    for k_ in ("radiance", "s0", "s1", "s2", "s3"):
+                        if k_ in result:
+                            result[k_] = out[k_].astype(result[k_].dtype)
                 if views[i + n].get("camera"):
-                    result.update(self._camera_image(views[i + n], out))
+                    result.update(self._camera_image(views[i + n], out, lens[i + n][0] if i + n in lens else None))
                 if i + n in blur:   # [exposure seconds the blur spans, poses rendered (1: under a pixel, a still frame)]
                     result["motion_blur"] = np.array(blur[i + n], np.float32)
                 results.append(result)
@@ -6036,6 +6142,15 @@ def make_handler(renderer: Renderer, token: str | None = None, robot=None):
                         return self._json(404, {"error": "that scene is not loaded"})
                     pt = [float(q["x"]), float(q["y"]), float(q["z"])]
                     return self._json(200, {"lights": res.lights_near(pt, float(q.get("r", 1.5)))})
+                if parts == ["v1", "instances"]:  # ?scan=: the names behind a view's "aov" instance and material indices
+                    q = dict(urllib.parse.parse_qsl(self.path.partition("?")[2]))
+                    res = next((r for k, r in reversed(list(renderer.cache.items())) if k[0] == q.get("scan")), None)
+                    tab = getattr(res, "_instances", None)   # made on the render thread by the first view with "aov"
+                    if tab is None:
+                        return self._json(404, {"error": "no view with \"aov\" rendered of that scene since it loaded"})
+                    return self._json(200, {"instances": ["(none)"] + tab["names"], "materials": ["(none)"] + tab["materials"],
+                                            "note": "index 0: no surface; merged_<material> shapes are static geometry "
+                                                    "merged by material, dyn_<name> one movable object each"})
                 if parts == ["v1", "pick"]:  # ?x=&y=: what the last Solid frame shows at that pixel (raster.RasterScene.pick)
                     q = dict(urllib.parse.parse_qsl(self.path.partition("?")[2]))
                     scene = getattr(renderer, "last_solid", None)
