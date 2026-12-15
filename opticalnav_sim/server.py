@@ -5837,12 +5837,10 @@ class Renderer:
         w = np.asarray(motion.get("angular_velocity", (0.0, 0.0, 0.0)), dtype=np.float64).reshape(3)
         if not (np.all(np.isfinite(v)) and np.all(np.isfinite(w)) and 0.0 < t_exp <= 1.0):
             raise ValueError("camera motion: finite velocity, angular_velocity; exposure 0..1 s")
+        from .hw import motion
         f_px = float(view["width"]) / (2.0 * math.tan(math.radians(float(view["hfov_deg"])) / 2.0))
-        blur_px = f_px * (float(np.linalg.norm(w)) * t_exp + float(np.linalg.norm(v)) * t_exp / 2.0)
-        spp = int(view.get("spp", 1))
-        k = 1
-        while k < 8 and k < math.ceil(blur_px / 1.5) and spp % (2 * k) == 0 and spp // (2 * k) >= 8:
-            k *= 2
+        blur_px = motion.blur_px(f_px, float(np.linalg.norm(w)) * t_exp, float(np.linalg.norm(v)) * t_exp)
+        k = motion.steps(blur_px, spp=int(view.get("spp", 1)))
         if blur_px < 0.75 or k == 1:
             return None, t_exp
         M = np.asarray(view["camera_to_world"], dtype=np.float64).reshape(4, 4)

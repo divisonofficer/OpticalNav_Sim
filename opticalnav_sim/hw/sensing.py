@@ -265,15 +265,7 @@ def _seed(actor, what: str) -> int:
     return zlib.crc32(f"{actor.name}/{what}".encode())
 
 
-def _between(m0: np.ndarray, m1: np.ndarray, a: float) -> np.ndarray:
-    """The pose a share ``a`` of the way from ``m0`` to ``m1``: the turn by slerp, the position straight."""
-    if a >= 1.0:
-        return np.array(m1, dtype=np.float64)
-    from scipy.spatial.transform import Rotation, Slerp
-    m = np.eye(4)
-    m[:3, :3] = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([m0[:3, :3], m1[:3, :3]])))([a]).as_matrix()[0]
-    m[:3, 3] = m0[:3, 3] + a * (m1[:3, 3] - m0[:3, 3])
-    return m
+from .motion import between as _between   # the pose a share of the way between two (hw.motion)
 
 
 @dataclass
@@ -610,13 +602,9 @@ class EventCamera(Sensor):
     def steps(self, m0: np.ndarray, m1: np.ndarray, width: int) -> int:
         """How many images from ``m0`` to ``m1``: the apparent motion in pixels (the turn, and the move at a surface 2 m
         away) over ``subframe_px``, rounded up to a power of two (1, 2, 4, 8 ...), at most ``max_subframes``."""
-        from scipy.spatial.transform import Rotation
-        turn = float(np.linalg.norm(Rotation.from_matrix(m0[:3, :3].T @ m1[:3, :3]).as_rotvec()))
-        px = self.focal_px(width) * (turn + float(np.linalg.norm(m1[:3, 3] - m0[:3, 3])) / 2.0)
-        k = 1
-        while k < self.max_subframes and k < math.ceil(px / self.subframe_px):   # a power of two: few batch sizes on the server
-            k *= 2
-        return min(k, max(1, self.max_subframes))
+        from . import motion
+        turn, move = motion.turn_and_move(m0, m1)
+        return motion.steps(motion.blur_px(self.focal_px(width), turn, move), self.subframe_px, self.max_subframes)
 
     @property
     def samples(self) -> int:

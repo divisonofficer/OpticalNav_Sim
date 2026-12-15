@@ -232,14 +232,12 @@ class SimWorld(World):
         reach = min(float(exposure_s) / dt, 1.0)   # the share of the last move the exposure spans
         rots = Rotation.from_matrix(np.stack([M0[:3, :3], M1[:3, :3]]))
         turn = float(np.linalg.norm((rots[1] * rots[0].inv()).as_rotvec())) * reach
+        from . import motion
         f_px = view["width"] / (2.0 * math.tan(math.radians(view["hfov_deg"]) / 2.0))
-        blur_px = f_px * (turn + float(np.linalg.norm(M1[:3, 3] - M0[:3, 3])) * reach / 2.0)   # a surface 2 m away
-        if blur_px < 0.75:
+        blur = motion.blur_px(f_px, turn, float(np.linalg.norm(M1[:3, 3] - M0[:3, 3])) * reach)   # a surface 2 m away
+        if blur < 0.75:
             return None
-        spp = int(view["spp"])
-        k = 1
-        while k < 8 and k < math.ceil(blur_px / 1.5) and spp % (2 * k) == 0 and spp // (2 * k) >= 8:
-            k *= 2
+        k = motion.steps(blur, spp=int(view["spp"]))
         if k == 1:
             return None
         slerp = Slerp([0.0, 1.0], rots)
