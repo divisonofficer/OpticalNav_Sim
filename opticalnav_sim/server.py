@@ -684,7 +684,7 @@ CROP_TO_RECORDED = os.environ.get("OPTICALNAV_CROP_TO_RECORDED", "1") != "0"
 # on PH56 it brings in the shops' light through their windows (the 1024 spp mean 6% higher: light the refraction paths
 # almost never find) but the 16 spp noise goes up 4-8x, the light grid picking rooms' lights that walls hide from most
 # of the street (a visibility-aware grid would be the cure). OPTICALNAV_GLASS_NEE=1 compiles it in; a view's
-# "glass_nee" then switches it per view (default on once compiled in).
+# "glass_nee" then switches it per view (default off: a view asks for it, as "quality": "reference" does).
 GLASS_NEE = os.environ.get("OPTICALNAV_GLASS_NEE", "0") != "0"
 # A view's "quality": "reference" (opt-in, for demos and ground truth): the defaults below for every key the view leaves
 # out (what it gives wins), and at least REFERENCE_MIN_SPP samples. All are runtime settings (rt_ inputs): switching is
@@ -5362,7 +5362,9 @@ class Renderer:
             max_depth = self.default_depth
         rr_depth = int(view.get("rr_depth") or 0)  # Russian roulette from this depth; 0 or absent: Mitsuba's 5
         ris = int(view.get("ris") or 0)   # light candidates per light sample (RIS); 0 or absent: the server's default
-        glass_nee = bool(view.get("glass_nee", True))   # light samples through thin glass (GLASS_NEE)
+        # light samples through thin glass (GLASS_NEE): off unless a view asks ("quality": "reference" does), even on a server
+        # started with OPTICALNAV_GLASS_NEE=1 (on for every view it added 4-8x noise at 16 spp on PH56)
+        glass_nee = bool(view.get("glass_nee", False))
         secondary_lod = bool(view.get("secondary_lod", True))   # fewer noise octaves after the first vertex
         far_albedo = bool(view.get("far_albedo", True))   # far surfaces' indirect light by albedo (FAR_ALBEDO)
         far_albedo_m = tuple(float(v) for v in (view.get("far_albedo_m") or ()))[:2]
