@@ -1175,7 +1175,7 @@ The protocol is plain HTTP and the token travels unencrypted. Across untrusted n
 
 ## Limitations
 
-* No depth output.
+* Depth is exact (metres along the view axis, 0 where the ray leaves the scene; a view's `"depth": true` adds `depth` to the image, `"renderer": "depth"` gives it alone): a depth sensor's noise only through `hw.sensing`.
 * Requests to one server are serialised.
 * `active_polar` needs the custom plugins.
 * Success in `eval.py` uses R2R's 3 m radius by default (`--error-margin`). OpticalNav's own protocol used 0.5 m on its 0.25 m lattice.
