@@ -135,3 +135,62 @@ def test_read_takes_the_ambient_as_every_nir_camera_does():
     for key in ("nir", "nir_s0"):
         c.read(None, SimpleNamespace(name="tof"), req, [{"lidar": lid}, {key: amb}])
     assert all(a is not None and a.shape == (8, 8) and np.allclose(a, 0.1) for a in seen) and len(seen) == 2
+
+
+# --- mirror_composite: a pixel through a mirror or glass reads the object behind it and the surface itself ------------------
+def _mirror_lidar(kind, first_m=1.0, rng=3.0, ret=0.4, cos=0.5, h=8, w=8, s=1):
+    lid = np.zeros((h * s, w * s, 6), np.float32)
+    lid[..., 0], lid[..., 1] = rng, ret
+    lid[..., 3], lid[..., 4], lid[..., 5] = first_m, kind, cos
+    return lid
+
+
+def test_composite_off_is_the_object_alone_whatever_the_mirror_channels():
+    base = cam(freqs_hz=(50e6,))
+    with_mirror = _mirror_lidar(1.0)
+    plain = with_mirror.copy()
+    plain[..., 3:] = 0.0
+    a = base.simulate(with_mirror, None, Exact())
+    b = base.simulate(plain, None, Exact())
+    for k in ("range", "amplitude", "valid", "taps"):
+        assert np.array_equal(a[k], b[k])
+
+
+def test_composite_on_changes_nothing_off_a_mirror():
+    on, off = cam(freqs_hz=(50e6,), mirror_composite=True), cam(freqs_hz=(50e6,))
+    lid = _mirror_lidar(0.0, first_m=0.0)
+    for k in ("range", "amplitude", "taps"):
+        assert np.array_equal(on.simulate(lid, None, Exact())[k], off.simulate(lid, None, Exact())[k])
+
+
+def test_composite_pure_mirror_pixel_is_the_sum_of_its_phasors():
+    c = cam(freqs_hz=(50e6,), mirror_composite=True, mirror_glint=False)
+    lid = _mirror_lidar(1.0, first_m=1.0, rng=3.0, ret=0.4, cos=0.5)
+    d = c.simulate(lid, None, Exact())
+    f, k0 = 50e6, c.signal_e_1m
+    comps = [(3.0, k0 * 0.4 / 9.0 * c.mirror_second_pass), (1.0, k0 * c.mirror_diffuse * 0.5 / 1.0)]
+    z = sum(a * np.exp(1j * 4 * np.pi * f * r / C) for r, a in comps)
+    want = (np.angle(z) % (2 * np.pi)) * C / (4 * np.pi * f)
+    assert float(d["range"].mean()) == pytest.approx(want, abs=2e-3)
+    assert float(d["amplitude"].mean()) == pytest.approx(0.5 * c.contrast * abs(z), rel=1e-2)   # decode: 2/K hypot(I, Q) of taps 1/2 (total + contrast Re)
+
+
+def test_composite_glint_only_square_on_and_with_the_switch():
+    lid_sq, lid_ob = _mirror_lidar(1.0, cos=0.999), _mirror_lidar(1.0, cos=0.5)
+    on = cam(freqs_hz=(50e6,), mirror_composite=True)
+    off = cam(freqs_hz=(50e6,), mirror_composite=True, mirror_glint=False)
+    amp = lambda c, lid: float(c.simulate(lid, None, Exact())["amplitude"].mean())
+    assert amp(on, lid_sq) > 5 * amp(off, lid_sq)     # the glint outshines the object behind and the diffuse surface
+    assert amp(on, lid_ob) == pytest.approx(amp(off, lid_ob))   # not square on: no glint
+
+
+def test_composite_mirror_edge_mixes_subrays():
+    """A pixel with half its sub-rays through a mirror and half on a wall reads between them, and with the composite
+    the mirror's own return is added to its half only."""
+    c = cam(freqs_hz=(50e6,), subpixels=2, mirror_composite=True, mirror_glint=False)
+    lid = _mirror_lidar(0.0, first_m=0.0, rng=2.0, ret=0.5, s=2)
+    lid[:, 1::2, 3], lid[:, 1::2, 4], lid[:, 1::2, 5] = 1.0, 1.0, 0.5   # the right sub-columns of every pixel see a mirror
+    d = c.simulate(lid, None, Exact())
+    plain = cam(freqs_hz=(50e6,), subpixels=2).simulate(lid, None, Exact())
+    assert not np.allclose(d["amplitude"], plain["amplitude"])
+    assert float(d["valid"].mean()) == 1.0

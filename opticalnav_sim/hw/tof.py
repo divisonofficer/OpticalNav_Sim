@@ -131,6 +131,19 @@ class ToFCamera(DepthCamera):
     subpixels: int = 2                 # rays a pixel side (flying pixels at edges)
     multipath: bool = False            # the path tracer's phasors of the flash (bounces: corners, glass, translucency) instead of
                                        # the lidar's first returns; the server's "phasor" view (needs a variant with a flash: asks for active_polar)
+    # mirror_composite: a pixel through a mirror or glass reads what a real sensor does, the sum of what comes back from the
+    # object behind it (the lidar's range, return) and from the surface itself (first_m, first_kind, first_cos). Off: the
+    # object alone, as the lidar has it. Every figure below is an ESTIMATE (no datasheet gives them):
+    mirror_composite: bool = False
+    mirror_second_pass: float = 0.90   # the way back through a mirror: the same share the lidar takes for the way in (a smooth
+                                       # conductor gives back 0.90 of the light, server LIDAR_MIRROR_R)
+    glass_second_pass: float = 0.92    # ... through a glass surface: Fresnel at normal incidence, n = 1.5 (server LIDAR_GLASS_T)
+    mirror_diffuse: float = 0.02       # a mirror's own diffuse return (its surface, dust and silvering scatter ~1-3 %)
+    glass_diffuse: float = 0.01        # glass: its surface's scatter, under a mirror's (a clean pane scatters less)
+    mirror_glint: bool = True          # a mirror seen square on gives the sensor its own light back (the specular term below)
+    cos_glint: float = 0.995           # "square on": the angle of incidence under about 5.7 degrees
+    mirror_glint_r: float = 0.90       # what it gives back: the mirror's reflectance (estimate: the lidar's; saturates the
+                                       # taps at short range, as a real sensor's does, but how a Helios2 clips it is not known)
     phasor_k: float = 6.0              # the server's synthetic flash: phasor total x range^2 / lidar "return" (0.3 to 9 m: 6.0)
     body_mm: tuple = (60.0, 60.0, 77.0)
     model: str = "LUCID Helios2 (Sony IMX556)"
@@ -158,6 +171,19 @@ class ToFCamera(DepthCamera):
         req["views"] = views
         return req
 
+    def _composite(self, r, amp, first_m, kind, cos, n):
+        """Each sub-ray's returns as three components along the last axis (``taps`` adds their phasors): the object seen
+        through the mirror or glass (the lidar's: its way back through the surface once more), the surface itself (its
+        diffuse return at ``first_m``) and, for a mirror seen square on, its specular glint. A sub-ray that met neither has
+        zero amplitude in the last two, and its first is the lidar's own."""
+        mirror, glass = kind == 1.0, kind == 2.0
+        through = np.where(mirror, self.mirror_second_pass, np.where(glass, self.glass_second_pass, 1.0))
+        fm = np.maximum(first_m, 1e-3)
+        diffuse = np.where(mirror, self.mirror_diffuse, np.where(glass, self.glass_diffuse, 0.0))
+        surface = self.signal_e_1m * diffuse * np.clip(cos, 0.0, 1.0) / fm ** 2 / n
+        glint = np.where(mirror & (cos > self.cos_glint) & self.mirror_glint, self.signal_e_1m * self.mirror_glint_r / fm ** 2 / n, 0.0)
+        return np.concatenate([r, first_m, first_m], axis=-1), np.concatenate([amp * through, surface, glint], axis=-1)
+
     def simulate(self, lidar: np.ndarray | None, ambient: np.ndarray | None, rng: np.random.Generator,
                  phasor: tuple | None = None) -> dict:
         """lidar: (H*s) x (W*s) x channels (server LIDAR_CHANNELS: range_m, return, ...); ambient: H x W radiance.
@@ -172,6 +198,9 @@ class ToFCamera(DepthCamera):
             r, ret = sub(lidar[..., 0].astype(np.float64)), sub(lidar[..., 1].astype(np.float64))
             hit = r > 0.0
             amp = np.where(hit, self.signal_e_1m * np.clip(ret, 0.0, None) / np.maximum(r, 1e-3) ** 2, 0.0) / (s * s)
+            if self.mirror_composite and lidar.shape[2] >= 6:
+                r, amp = self._composite(r, amp, sub(lidar[..., 3].astype(np.float64)), sub(lidar[..., 4].astype(np.float64)),
+                                         sub(lidar[..., 5].astype(np.float64)), s * s)
         amb = np.zeros((h, w))
         if ambient is not None:
             # a median over 5 x 5: the near-infrared render's fireflies (its light comes from paths of 4+ bounces, a long
