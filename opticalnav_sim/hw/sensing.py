@@ -9,6 +9,7 @@ viewer and recordings need not know its kind:
 (``lit``: many samples, the denoiser); ``DepthCamera`` and ``Lidar`` measure geometry: one exact ray a pixel, their
 noise added after. ``Imu`` renders nothing (its ``views`` are empty): it measures the motion of the link it is on.
 ``EventCamera`` renders the moments between its last reading and this one and turns them into events (hw.events).
+``WheelEncoders`` renders nothing either: it reads the robot's own wheel odometry from its drive.
 A new sensor subclasses ``Sensor`` and is named in configurations with hw.config.register_sensor.
 """
 from __future__ import annotations
@@ -455,6 +456,61 @@ def BoschBMI270(**kw) -> Imu:
                    accel_lsb=8.0 * G / 32768.0, gyro_lsb=2000.0 * dps / 32768.0, model="Bosch BMI270",
                    note="noise densities and offsets from the datasheet; ranges, rate and bias random walks are assumptions")
     return Imu(**{**numbers, **kw})
+
+
+@dataclass
+class WheelEncoders(Sensor):
+    """The robot's own wheel odometry, as its chassis reports it (hw.drive.WheeledDrive.encoder_report), on any link of
+    the robot (part type ``wheel_encoders``); it renders nothing. A reading's data, per wheel in the drive's order
+    (``wheels``): ``travel_m`` (what its turning adds up to since spawn: its true rotation times its radius, slip or
+    not), ``steer_deg`` (the steering encoders), ``rpm``, ``speed``; ``reported_wz`` (rad/s: the robot's own angular
+    velocity, its Imperfection's reporting gain in it) and ``reported_yaw_deg`` (its integral); and per step, from rest
+    to rest, what the VLN team computed from the real robot's logs (``last_step``, ``step_now``): each wheel's travel,
+    ``distance_m``, ``ratio`` (right over left) and ``yaw_deg`` (odometric: (right - left) / track). The counts are
+    ideal: no encoder resolution, no dropped messages."""
+    modality = "odometry"
+    lit = False
+    rate_hz: float = 20.0
+    model: str = "wheel encoders"
+
+    def link_frames(self, state) -> dict:
+        return {"encoders": np.eye(4)}
+
+    @staticmethod
+    def base(actor: Actor) -> Actor:
+        """The robot it reports: the root of what it is attached to."""
+        while actor.parent is not None:
+            actor = actor.parent
+        return actor
+
+    def request(self, world, actor, spp=None, **options) -> dict:
+        return {"views": [], "time": float(world.time), "pose": np.array(actor.link_matrix("encoders"), dtype=np.float64)}
+
+    def read(self, world, actor, request, outs) -> Reading:
+        base = self.base(actor)
+        report = base.spec.encoder_report(base.state) if hasattr(base.spec, "encoder_report") else {}
+        if not report:
+            raise ValueError(f"{actor.name}: {base.name} has no wheel encoders (its base is not a wheeled drive)")
+        data = {k: (np.asarray(v, dtype=np.float64) if k in ("travel_m", "steer_deg", "rpm", "speed") else v) for k, v in report.items()}
+        last = report["last_step"]
+        info = {"model": self.model, "steps": str(report["steps"]),
+                "travel": " ".join(f"{v * 1000:+.0f}" for v in report["travel_m"]) + " mm",
+                "steer": " ".join(f"{v:+.1f}" for v in report["steer_deg"]) + " °",
+                "reported yaw": f"{report['reported_yaw_deg']:+.2f} °"}
+        if last is not None:
+            info["last step"] = (f"{last['distance_m'] * 1000:+.0f} mm, ratio {last['ratio']:.3f}, yaw {last['yaw_deg']:+.2f} °"
+                                 if last["ratio"] is not None else f"{last['distance_m'] * 1000:+.0f} mm")
+        return Reading(actor.name, self.modality, request["time"], request["pose"], data, self._picture(info), info)
+
+    @staticmethod
+    def _picture(info: dict, width: int = 480, height: int = 160) -> np.ndarray:
+        """The reading's lines as text (PIL's own font: ASCII)."""
+        from PIL import Image, ImageDraw
+        img = Image.new("RGB", (width, height), (8, 11, 13))
+        d = ImageDraw.Draw(img)
+        for i, (k, v) in enumerate(info.items()):
+            d.text((8, 8 + 20 * i), f"{k}: {v}".replace("°", "deg"), fill=(190, 200, 205))
+        return np.asarray(img)
 
 
 @dataclass

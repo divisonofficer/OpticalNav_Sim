@@ -15,6 +15,8 @@ base:
     max_spin: 3.259
     max_ackermann_deg: 40.0
     dynamics: true                   # wheel slip by the friction of the surface under each wheel
+    # imperfection: ranger_mini_2026_12   # opt-in: the real robot's measured drift (hw.drive.IMPERFECTIONS; README, Drives);
+                                          # ranger_mini_2026_12_floor: by the place on the floor; a mapping changes numbers
 
 parts:
   # The two lamps in the front face (their lenses are in the maker's model: 123 x 45 mm at y = +-0.123, z = 0.280).

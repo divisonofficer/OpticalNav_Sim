@@ -1225,6 +1225,14 @@ class RobotSession:
                 out["robot"]["odometry"] = {"x": round(ox, 3), "y": round(oy, 3),
                                             "yaw_deg": round(self.start_pose.rpy_deg[2] + math.degrees(float(o[2])), 2)}
                 out["robot"]["odometry_error_m"] = round(math.hypot(ox - p.xyz[0], oy - p.xyz[1]), 4)
+            enc = spec.encoder_report(st) if drives else {}
+            if enc:   # what its own encoders say (hw.drive.WheeledDrive.encoder_report): its imperfection shows here
+                step = lambda s: None if s is None else {"distance_m": round(s["distance_m"], 4), "yaw_deg": round(s["yaw_deg"], 3),  # noqa: E731
+                                                         "ratio": None if s["ratio"] is None else round(s["ratio"], 4),
+                                                         "travel_m": [round(v, 4) for v in s["travel_m"]]}
+                out["robot"].update({"wheels_travel_m": [round(v, 4) for v in enc["travel_m"]], "wheels_rpm": [round(v, 2) for v in enc["rpm"]],
+                                     "reported_wz": round(enc["reported_wz"], 4), "reported_yaw_deg": round(enc["reported_yaw_deg"], 3),
+                                     "steps": enc["steps"], "last_step": step(enc["last_step"])})
             out["trail"], out["odometry_trail"] = self.trail[-1500:], self.odo_trail[-1500:]
             # what the robot has pushed (hw.physics): each object's move since the scene file, and what it touches now
             out["pushed"] = self._pushed_report()

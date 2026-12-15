@@ -7,11 +7,18 @@ type says only where its wheels are and how a motion becomes wheel angles and sp
 
 A new drive type implements ``wheel_xy`` and ``wheel_targets`` (and, where they differ, ``capabilities``, ``intent``,
 ``limit``, ``link_frames``, ``visuals``). A base that does not roll (legs, tracks) subclasses ``Drive`` itself.
+
+A wheeled base is ideal unless it is given an ``imperfection`` (``Imperfection``, or a preset's name of IMPERFECTIONS):
+what a real one measured does that the commands do not say (one side's wheels turning more, a distance and a turn
+gain, a reported turn rate that is not the true one).
 """
 from __future__ import annotations
 
+import difflib
+import functools
 import math
-from dataclasses import dataclass, field
+import zlib
+from dataclasses import dataclass, field, fields, replace
 
 import numpy as np
 
@@ -25,6 +32,113 @@ class Twist:
     vx: float = 0.0
     vy: float = 0.0
     wz: float = 0.0
+
+
+@dataclass(frozen=True)
+class Imperfection:
+    """What a real wheeled base does that its commands do not say, as measured on one (opt-in: a drive without one is
+    ideal). Applied where the drive turns a command into wheel speeds:
+
+    * **Right/left asymmetry** while driving: with ``r`` the right wheels' travel over the left ones', the left wheels
+      turn ``g * 2 / (1 + r)`` and the right ones ``g * 2 r / (1 + r)`` times what the command asks (the mean travel
+      is ``g`` times the command's). The steering angles stay as commanded (the steering encoders read what was asked
+      while the path curves), and the body turns as a differential drive's would, (right travel - left travel) /
+      track: the tyres skid sideways under the difference. (The drive's rolling model would turn it less: for r = 1.05
+      over 250 mm on the Ranger, the least squares over four wheels at 0 degrees 0.68 degrees, b^2 / (a^2 + b^2) of
+      it, and its tyres with one friction circle 0.42, against the 1.92 the travel difference gives and the real robot
+      showed.) ``asymmetry``: ``constant`` (``r`` = ``ratio_mean`` + an independent draw of
+      deviation ``ratio_sd`` per step) or ``floor_field`` (``r`` = ``ratio_mean`` + a smooth random field over the
+      floor, the same in either direction and seeded by the scene, + the per-step draw; ``field_sd`` its deviation,
+      ``field_length_m`` its correlation length: covariance ``field_sd^2 exp(-d^2 / 2 field_length_m^2)``).
+    * **Distance gain** ``g``: ``distance_gain`` + a draw of deviation ``distance_sd`` per step.
+    * **Turn gain** ``turn_gain`` of a turn in place (a command with no travel): the true turn over the commanded one,
+      no asymmetry.
+    * **Reported turn rate**: the robot's own angular velocity is ``reported_turn_gain`` times the true one
+      (``state.reported_wz``, integrated in ``state.reported_yaw``).
+
+    A step is a motion from rest to rest; a new draw is taken at each start from rest and every ``step_m`` of
+    commanded travel while it goes on. The draws are a function of (``seed``, the actor's name, the draw's number):
+    the same drive gives the same draws, and a state put back (snapshot, restore) draws again what it drew."""
+    asymmetry: str = "constant"         # constant | floor_field
+    ratio_mean: float = 1.0             # right over left wheel travel
+    ratio_sd: float = 0.0               # its independent deviation per step
+    field_sd: float = 0.0               # floor_field: the field's deviation
+    field_length_m: float = 0.3         # floor_field: its correlation length
+    distance_gain: float = 1.0          # travel over the commanded travel
+    distance_sd: float = 0.0            # its deviation per step
+    turn_gain: float = 1.0              # a turn in place over the commanded turn
+    reported_turn_gain: float = 1.0     # the robot's reported angular velocity over the true one
+    step_m: float = 0.25                # commanded travel between draws while driving on
+    seed: int = 0
+    note: str = ""
+
+    ASYMMETRIES = ("constant", "floor_field")
+    FEATURES = 64                       # cosines of the floor field
+
+    def __post_init__(self):
+        if self.asymmetry not in self.ASYMMETRIES:
+            raise ValueError(f"imperfection.asymmetry is {' or '.join(self.ASYMMETRIES)}, not {self.asymmetry!r}")
+        if not self.ratio_mean > 0.0 or not self.step_m > 0.0 or not self.field_length_m > 0.0:
+            raise ValueError("imperfection: ratio_mean, step_m and field_length_m are > 0")
+
+    def field(self, scene_seed: int, x: float, y: float) -> float:
+        """The floor field's value at a world point (0 for ``constant``): random Fourier features (Rahimi and Recht
+        2007), ``FEATURES`` cosines whose frequencies are drawn from the covariance's spectrum, so the same scene's
+        floor has the same field wherever and whenever it is driven over. Nothing is stored."""
+        if self.asymmetry != "floor_field" or self.field_sd <= 0.0:
+            return 0.0
+        k, phase = _field_features(int(self.seed), int(scene_seed), self.FEATURES, float(self.field_length_m))
+        return float(self.field_sd * math.sqrt(2.0 / self.FEATURES) * np.cos(k @ np.array([x, y]) + phase).sum())
+
+
+@functools.lru_cache(maxsize=64)
+def _field_features(seed: int, scene_seed: int, n: int, length: float) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng([seed, scene_seed, 0x6670])
+    return rng.normal(0.0, 1.0 / length, (n, 2)), rng.uniform(0.0, 2.0 * math.pi, n)
+
+
+# Measured on the real AgileX Ranger Mini 2.0 by the VLN team, 2026-12-14/15: dual Ackermann, steering command 0, flat
+# indoor floor, battery ~50 %, wheel odometers, a camera check on 8 forward steps. 58 uncorrected 250 mm steps
+# (tests/data/ranger_mini_steps_2026_12.csv, forward and backward at 0.025 to 0.1 m/s): right over left travel 1.0525 on
+# average, deviation 0.0325 a step, no dependence on speed (1.051 forward, 1.056 backward); travel 252.8 mm, deviation
+# 2.9 mm. Spins: 15 degrees commanded turned 15.8 by the camera, while the robot's reported angular velocity integrated
+# to 14.5 to 14.9 (14.7). Over 11 five-step blocks on one 1.25 m strip the ratio follows the place on the floor (by 0.25 m
+# from the start, forward 1.047 1.086 1.082 1.033 1.010, backward over the same ground 1.036 1.076 1.086 1.063 1.019),
+# with a deviation of 0.016 to 0.030 a step at one place: ``floor_field`` is that hypothesis (one strip in one room;
+# a slope and a friction pattern cannot be told apart), its field fitted by maximum likelihood to those ten position
+# means (each the field averaged over its 0.25 m plus noise of 0.02 / sqrt(blocks)): field_sd 0.033, field_length_m
+# 0.31 (weakly determined: five places), the mean the strip's 1.053 (the fit's own, 1.040, rests on five correlated
+# places). The lag-1 autocorrelation of the 58 steps (0.22) is that place effect, not a process in time.
+_RANGER = dict(distance_gain=1.011, distance_sd=0.0115, turn_gain=15.8 / 15.0, reported_turn_gain=14.7 / 15.8, step_m=0.25)
+IMPERFECTIONS = {
+    "ranger_mini_2026_12": Imperfection(asymmetry="constant", ratio_mean=1.0525, ratio_sd=0.0325, **_RANGER,
+                                        note="AgileX Ranger Mini 2.0, VLN team 2026-12-14/15: constant asymmetry"),
+    "ranger_mini_2026_12_floor": Imperfection(asymmetry="floor_field", ratio_mean=1.053, ratio_sd=0.02, field_sd=0.033,
+                                              field_length_m=0.31, **_RANGER,
+                                              note="AgileX Ranger Mini 2.0, VLN team 2026-12-14/15: asymmetry by the place "
+                                                   "on the floor (a hypothesis from one 1.25 m strip)"),
+}
+
+
+def imperfection_of(value) -> Imperfection | None:
+    """An imperfection from what a file or a caller gives: None, an ``Imperfection``, a preset's name, or a mapping of
+    its numbers (``preset``: a preset to start from)."""
+    if value is None or isinstance(value, Imperfection):
+        return value
+    if isinstance(value, str):
+        if value not in IMPERFECTIONS:
+            near = difflib.get_close_matches(value, list(IMPERFECTIONS), 1)
+            raise ValueError(f"no imperfection preset {value!r}" + (f" (did you mean {near[0]!r}?)" if near else f" (have: {', '.join(sorted(IMPERFECTIONS))})"))
+        return IMPERFECTIONS[value]
+    if isinstance(value, dict):
+        keys = ["preset", *(f.name for f in fields(Imperfection))]
+        for k in value:
+            if k not in keys:
+                near = difflib.get_close_matches(str(k), keys, 1)
+                raise ValueError(f"imperfection: unknown key {k!r}" + (f" (did you mean {near[0]!r}?)" if near else f" (has: {', '.join(sorted(keys))})"))
+        start = imperfection_of(value["preset"]) if value.get("preset") is not None else Imperfection()
+        return replace(start, **{k: v for k, v in value.items() if k != "preset"})
+    raise ValueError(f"an imperfection is a preset's name or a mapping of its numbers, not {value!r}")
 
 
 @dataclass
@@ -48,6 +162,23 @@ class WheeledState(DriveState):
     setpoint: np.ndarray = None                        # the drives' speed setpoints, m/s (dynamics)
     slip: np.ndarray = None                            # m/s each tyre slides over the ground (dynamics)
     mu: np.ndarray = None                              # friction coefficient under each wheel (dynamics)
+    # what the robot reports of itself (WheeledDrive.encoder_report): its angular velocity, and the steps it made
+    reported_wz: float = 0.0                           # rad/s: the robot's own angular velocity (Imperfection.reported_turn_gain)
+    reported_yaw: float = 0.0                          # rad: that, integrated
+    moving: bool = False                               # a step is under way (it started from rest)
+    steps: int = 0                                     # steps made from rest to rest
+    step_mark: np.ndarray = None                       # m each wheel had travelled when the step under way started
+    last_step: np.ndarray = None                       # m each wheel travelled in the last step made
+    # an imperfection's (Imperfection): plain numbers only, so that a copy of the state's fields puts it back
+    seed: int = 0                                      # its actor's (hw.actor.World.spawn)
+    scene_seed: int = 0                                # its scene's (enter): the floor field
+    draws: int = 0                                     # draws taken
+    ratio_draw: float = 0.0                            # the step's own deviation of the right/left ratio
+    gain_draw: float = 1.0                             # the step's distance gain
+    since_draw: float = 0.0                            # m of commanded travel since the last draw
+    spinning: bool = False                             # the last command was a turn in place
+    side: np.ndarray = None                            # each wheel's share of the asymmetry, the last step
+    skid: np.ndarray = None                            # the body's twist from the asymmetry, the last step (vx, vy, wz)
 
 
 @dataclass
@@ -92,6 +223,11 @@ class Drive(Spec):
     def wheel_report(self, state) -> list[dict]:
         """Per wheel, what a display shows: name, label, steer_deg (None: does not steer), speed, slip, mu."""
         return []
+
+    def encoder_report(self, state) -> dict:
+        """What its own encoders say (WheeledDrive's: each wheel's travel, steering, rpm, the reported turn, the last
+        step). Empty: nothing."""
+        return {}
 
     def stop(self, state, keep: str = "") -> None:
         """An obstacle took the motion: all of it, or what is not in ``keep`` ("turn", "travel")."""
@@ -215,6 +351,11 @@ class WheeledDrive(Drive):
     # --- suspension (hw.suspension): 0 Hz is none, the body set on the plane through its contacts ---
     suspension_hz: float = 0.0          # the body's bounce frequency on its springs
     suspension_zeta: float = 0.2        # their damping ratio
+    # --- a real one's imperfection (Imperfection, a preset's name of IMPERFECTIONS, or a mapping): None, ideal ---
+    imperfection: object = None
+
+    def __post_init__(self):
+        self.imperfection = imperfection_of(self.imperfection)
 
     # --- the wheels --------------------------------------------------------------------------------------------------
     def wheel_xy(self) -> np.ndarray:
@@ -263,7 +404,13 @@ class WheeledDrive(Drive):
 
     def make_state(self) -> WheeledState:
         n = len(self.wheel_xy())
-        return WheeledState(steer=np.zeros(n), speed=np.zeros(n), roll=np.zeros(n), setpoint=np.zeros(n), slip=np.zeros(n))
+        return WheeledState(steer=np.zeros(n), speed=np.zeros(n), roll=np.zeros(n), setpoint=np.zeros(n), slip=np.zeros(n),
+                            step_mark=np.zeros(n))
+
+    def enter(self, state, world) -> None:
+        super().enter(state, world)
+        if isinstance(state, WheeledState):   # the floor field of an imperfection is the scene's
+            state.scene_seed = zlib.crc32(str(getattr(world, "scene", "") or "").encode())
 
     def to_twist(self, control) -> Twist:
         return control
@@ -286,6 +433,7 @@ class WheeledDrive(Drive):
 
     def stop(self, state, keep: str = "") -> None:
         super().stop(state, keep)
+        state.skid = None   # the twist is not the one the asymmetry was laid over
         if not keep:
             state.speed, state.setpoint = np.zeros_like(state.speed), np.zeros_like(state.speed)
 
@@ -316,6 +464,13 @@ class WheeledDrive(Drive):
         # robot does; within ``steer_tolerance_deg`` they drive on, a little slower, while they finish turning.
         off = float(np.max(np.abs(want_steer - state.steer)))
         want_speed = want_speed * (math.cos(off) if off <= math.radians(self.steer_tolerance_deg) else 0.0)
+        imp = self.imperfection
+        new = self._roll(state, pose, dt, want_speed) if imp is None else self._step_imperfect(state, pose, dt, want_speed, imp)
+        self._report(state, dt, 1.0 if imp is None else imp.reported_turn_gain)
+        return new
+
+    def _roll(self, state: WheeledState, pose: Transform, dt: float, want_speed: np.ndarray) -> Transform:
+        """The wheels toward their speeds, and the body as they move it."""
         if self.dynamics:
             return self._step_dynamic(state, pose, dt, want_speed)
         state.speed = state.speed + np.clip(want_speed - state.speed, -self.max_accel * dt, self.max_accel * dt)
@@ -335,6 +490,120 @@ class WheeledDrive(Drive):
         mid = o[2] + 0.5 * wheels.wz * dt
         state.odometry = o + np.array([(wheels.vx * math.cos(mid) - wheels.vy * math.sin(mid)) * dt,
                                        (wheels.vx * math.sin(mid) + wheels.vy * math.cos(mid)) * dt, wheels.wz * dt])
+
+    # --- what the robot reports, and a real one's imperfection (Imperfection) -------------------------------------------
+    @staticmethod
+    def _commanded(state) -> bool:
+        c = state.command
+        return abs(c.vx) + abs(c.vy) + abs(c.wz) > 0.0
+
+    def _report(self, state: WheeledState, dt: float, gain: float) -> None:
+        """The robot's own angular velocity and its integral, and its steps: one starts when it moves from rest, and
+        ends when every wheel stands still again."""
+        state.reported_wz = gain * state.twist.wz
+        state.reported_yaw = state.reported_yaw + state.reported_wz * dt
+        travel = state.roll * self.wheel_radius
+        if self._commanded(state) or float(np.max(np.abs(state.speed))) > 1e-4:
+            state.moving = True
+            return
+        if state.moving:
+            mark = state.step_mark if state.step_mark is not None else np.zeros_like(travel)
+            state.last_step, state.steps = travel - mark, state.steps + 1
+        state.moving, state.step_mark = False, travel.copy()
+
+    def _draw(self, state: WheeledState, imp: Imperfection) -> None:
+        """A step's own deviations: number ``draws`` of this drive's stream."""
+        z = np.random.default_rng([int(imp.seed) % 2 ** 32, int(state.seed) % 2 ** 32, int(state.draws)]).standard_normal(2)
+        state.ratio_draw, state.gain_draw = imp.ratio_sd * float(z[0]), imp.distance_gain + imp.distance_sd * float(z[1])
+        state.draws, state.since_draw = state.draws + 1, 0.0
+
+    def _gains(self, state: WheeledState, pose: Transform, imp: Imperfection) -> tuple[np.ndarray, float]:
+        """Each wheel's share of the asymmetry (left 2 / (1 + r), right 2 r / (1 + r)) and the gain of them all: the
+        distance gain while driving, the turn gain (and no asymmetry) turning in place."""
+        if self._commanded(state):
+            state.spinning = math.hypot(state.command.vx, state.command.vy) < 1e-9
+        if state.draws == 0 or (self._commanded(state) and not state.moving) or state.since_draw >= imp.step_m - 1e-9:
+            self._draw(state, imp)
+        y = self.wheel_xy()[:, 1]
+        if state.spinning:
+            return np.ones(len(y)), imp.turn_gain
+        r = max(imp.ratio_mean + state.ratio_draw + imp.field(state.scene_seed, pose.xyz[0], pose.xyz[1]), 1e-3)
+        return np.where(y > 1e-9, 2.0 / (1.0 + r), np.where(y < -1e-9, 2.0 * r / (1.0 + r), 1.0)), state.gain_draw
+
+    def _skid(self, steer: np.ndarray, speed: np.ndarray) -> np.ndarray:
+        """The body twist (vx, vy, wz) wheel speeds along their headings make when the tyres give sideways: least
+        squares over the rolling direction alone (four wheels at 0 degrees: a differential drive's turn)."""
+        xy = self.wheel_xy()
+        c, s = np.cos(steer), np.sin(steer)
+        a = np.stack([c, s, -xy[:, 1] * c + xy[:, 0] * s], 1)
+        return np.linalg.lstsq(a, speed, rcond=None)[0]
+
+    @staticmethod
+    def _bend(x0, y0, yaw0, x1, y1, yaw1, extra: np.ndarray, dt: float) -> tuple[float, float, float]:
+        """A step from (x0, y0, yaw0) to (x1, y1, yaw1) with the twist ``extra`` (body frame) added: the step turned by
+        half of the extra turn (its midpoint heading), the extra travel along the midpoint heading."""
+        turn = float(extra[2]) * dt
+        c, s = math.cos(0.5 * turn), math.sin(0.5 * turn)
+        dx, dy = x1 - x0, y1 - y0
+        mid = 0.5 * (yaw0 + yaw1 + turn)
+        ex, ey = float(extra[0]) * dt, float(extra[1]) * dt
+        return (x0 + c * dx - s * dy + math.cos(mid) * ex - math.sin(mid) * ey,
+                y0 + s * dx + c * dy + math.sin(mid) * ex + math.cos(mid) * ey, yaw1 + turn)
+
+    def _step_imperfect(self, state: WheeledState, pose: Transform, dt: float, want_speed: np.ndarray, imp: Imperfection) -> Transform:
+        """The step of a drive with an imperfection: the wheels roll (kinematics or tyres) at the gain's speeds, the
+        asymmetry is laid over their turning (what the encoders count) and the body turns by it as a differential
+        drive would. The rolling model keeps its own speeds and twist: the asymmetry is taken off them before."""
+        side, gain = self._gains(state, pose, imp)
+        if state.side is not None:
+            state.speed = state.speed / state.side
+        if state.skid is not None:
+            t = state.twist
+            state.twist = Twist(t.vx - float(state.skid[0]), t.vy - float(state.skid[1]), t.wz - float(state.skid[2]))
+        roll0, odo0 = state.roll.copy(), np.array(state.odometry, dtype=np.float64)
+        new = self._roll(state, pose, dt, want_speed * gain)
+        rolled = state.roll - roll0
+        if not state.spinning:   # commanded travel, toward the next draw
+            state.since_draw += float(np.mean(np.abs(rolled))) * self.wheel_radius / max(gain, 1e-9)
+        state.roll, state.speed, state.side = roll0 + rolled * side, state.speed * side, side
+        extra = self._skid(state.steer, (side - 1.0) * rolled * self.wheel_radius / dt) if dt > 0.0 else np.zeros(3)
+        state.skid = extra
+        t = state.twist
+        state.twist = Twist(t.vx + float(extra[0]), t.vy + float(extra[1]), t.wz + float(extra[2]))
+        o = state.odometry
+        state.odometry = np.array(self._bend(odo0[0], odo0[1], odo0[2], float(o[0]), float(o[1]), float(o[2]), extra, dt))
+        x, y, yaw = self._bend(pose.xyz[0], pose.xyz[1], math.radians(pose.rpy_deg[2]), new.xyz[0], new.xyz[1],
+                               math.radians(new.rpy_deg[2]), extra, dt)
+        return Transform((x, y, new.xyz[2]), (new.rpy_deg[0], new.rpy_deg[1], math.degrees(yaw)))
+
+    def encoder_report(self, state) -> dict:
+        """What the robot's own encoders say: per wheel (``wheels``) the travel its turning adds up to since spawn
+        (``travel_m``), its steering angle (``steer_deg``), its rpm and rim speed; the robot's reported angular velocity
+        (``reported_wz``, rad/s) and its integral (``reported_yaw_deg``); the steps from rest to rest made (``steps``),
+        the last one (``last_step``) and the one under way (``step_now``), each as ``step_summary`` gives it."""
+        r = self.wheel_radius
+        travel = state.roll * r
+        mark = state.step_mark if state.step_mark is not None else np.zeros_like(travel)
+        return {"wheels": [n for n, _ in self.wheel_names()], "travel_m": [float(v) for v in travel],
+                "steer_deg": [math.degrees(float(v)) if self.steers() else 0.0 for v in state.steer],
+                "rpm": [float(v) / (2.0 * math.pi * r) * 60.0 for v in state.speed], "speed": [float(v) for v in state.speed],
+                "reported_wz": float(state.reported_wz), "reported_yaw_deg": math.degrees(float(state.reported_yaw)),
+                "steps": int(state.steps), "last_step": None if state.last_step is None else self.step_summary(state.last_step),
+                "step_now": self.step_summary(travel - mark) if state.moving else None}
+
+    def step_summary(self, travel) -> dict:
+        """A step as the wheels' travel tells it (how the real robot's logs were read): each wheel's travel, the mean
+        (``distance_m``), the right wheels' over the left ones' (``ratio``; None while the left ones stand), and the
+        heading change the difference makes over the track, left positive (``yaw_deg``, odometric)."""
+        travel = np.asarray(travel, dtype=np.float64)
+        y = self.wheel_xy()[:, 1]
+        left, right = y > 1e-9, y < -1e-9
+        out = {"travel_m": [float(v) for v in travel], "distance_m": float(travel.mean()), "ratio": None, "yaw_deg": 0.0}
+        if left.any() and right.any():
+            lt, rt = float(travel[left].mean()), float(travel[right].mean())
+            out["ratio"] = rt / lt if abs(lt) > 1e-9 else None
+            out["yaw_deg"] = math.degrees((rt - lt) / float(y[left].mean() - y[right].mean()))
+        return out
 
     def _step_dynamic(self, state: WheeledState, pose: Transform, dt: float, want_speed: np.ndarray) -> Transform:
         """A planar rigid body on its tyres. Each tyre pushes against its slip over the ground (rim speed minus the

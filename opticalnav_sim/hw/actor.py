@@ -10,6 +10,7 @@ Nothing here renders: ``World`` is the kinematic state. ``sim.SimWorld`` (the sa
 """
 from __future__ import annotations
 
+import zlib
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -120,6 +121,8 @@ class World:
         elif name in taken:
             raise ValueError(f"an actor named {name!r} exists")
         actor = Actor(self, spec, name, attach_to, link, mount or Transform(), at or Transform())
+        if hasattr(actor.state, "seed"):   # a state that draws (a drive's imperfection): its own stream, by its name
+            actor.state.seed = zlib.crc32(name.encode())
         spec.enter(actor.state, self)
         if attach_to is not None:
             attach_to.link_matrix(link)  # an unknown link fails here, not at the first render
