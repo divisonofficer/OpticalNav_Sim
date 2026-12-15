@@ -408,6 +408,34 @@ class Imu(Sensor):
                         "accel": " ".join(f"{v:+.2f}" for v in accel) + " m/s²",
                         "gyro": " ".join(f"{v:+.1f}" for v in np.degrees(gyro)) + " °/s"})
 
+    def read_series(self, actor, times, poses, t0: float | None = None, t1: float | None = None) -> dict:
+        """The readings a recording's poses hold, one every 1 / ``rate_hz`` s from ``t0`` to ``t1`` (default: the poses' span):
+        ``poses`` (K x 4x4, this IMU's frame in the world) at ``times`` through hw.imu_spline (a spline, not the last three
+        poses: what ``read`` does, which stays as it is). The same noise model per sample (white, a bias that walks, the
+        turn-on bias, range, step) and the actor's biases carry on from, and are left at, the last sample. Returns ``t``,
+        ``accel``, ``gyro`` (N x 3), ``accel_true``, ``gyro_true`` and the biases then."""
+        from .imu_spline import imu_from_poses
+        times = np.asarray(times, np.float64)
+        t0, t1 = float(times[0] if t0 is None else t0), float(times[-1] if t1 is None else t1)
+        t = t0 + np.arange(int(math.floor((t1 - t0) * self.rate_hz + 1e-9)) + 1) / self.rate_hz
+        f_true, w_true = imu_from_poses(times, poses, t)
+        st, dt, n = actor.state, 1.0 / self.rate_hz, len(t)
+        if st.bias_accel is None:   # the turn-on bias: once per sensor (as read)
+            first = np.random.default_rng(_seed(actor, "bias"))
+            st.bias_accel = np.clip(first.normal(0.0, 1.0, 3), -2.0, 2.0) * self.accel_bias
+            st.bias_gyro, st.bias_time = np.clip(first.normal(0.0, 1.0, 3), -2.0, 2.0) * self.gyro_bias, float(t[0])
+        rng = np.random.default_rng(_seed(actor, f"series/{t0:.4f}/{t1:.4f}"))
+        walk_a = self.accel_walk * math.sqrt(dt) * rng.standard_normal((n, 3))
+        walk_g = self.gyro_walk * math.sqrt(dt) * rng.standard_normal((n, 3))
+        walk_a[0] = walk_g[0] = 0.0   # the first sample is at the biases as they are
+        ba, bg = st.bias_accel + np.cumsum(walk_a, 0), st.bias_gyro + np.cumsum(walk_g, 0)
+        root = math.sqrt(self.rate_hz)
+        accel = self._digital(f_true + ba + self.accel_noise * root * rng.standard_normal((n, 3)), self.accel_range, self.accel_lsb)
+        gyro = self._digital(w_true + bg + self.gyro_noise * root * rng.standard_normal((n, 3)), self.gyro_range, self.gyro_lsb)
+        st.bias_accel, st.bias_gyro, st.bias_time = ba[-1].copy(), bg[-1].copy(), float(t[-1])
+        return {"t": t, "accel": accel, "gyro": gyro, "accel_true": f_true, "gyro_true": w_true,
+                "bias_accel": ba, "bias_gyro": bg}
+
     def snapshot(self, state):
         return copy.deepcopy(state)
 
