@@ -45,3 +45,24 @@ def test_jai_numbers_worked_out_from_the_datasheet():
     assert abs(10 * np.log10(s.full_well_e) - 39.45) < 0.01                         # SNRmax = sqrt(saturation)
     assert abs((s.read_noise_e + 0.5) / 0.62 - 4.30) < 0.01                        # the sensitivity threshold back
     assert abs((cameras.IMX252_JAI_NIR.read_noise_e + 0.5) / (0.62 * cameras.IMX252_JAI_NIR.sensitivity) - 8.86) < 0.1
+
+
+class Dark(Server):
+    def render(self, views, dtype="float32"):
+        return [{"radiance": np.zeros((v["height"], v["width"], 3), np.float32),
+                 "nir": np.zeros((v["height"], v["width"]), np.float32)} for v in views]
+
+
+def test_in_the_dark_the_picture_is_dark_sensor_noise():
+    """No light: the raw holds the black level and the read noise around it (not clipped at zero); the picture stays dark
+    (the ISP does not stretch the noise to white)."""
+    world = hw.SimWorld(scene="s", client=Dark(), dt=0.1)
+    base = world.spawn(Spec(), at=Transform())
+    cam = world.spawn(config.CAMERAS["jai_fs3200d"](drawn=False), attach_to=base, mount=Transform((0.0, 0.0, 0.5)))
+    for _ in range(10):
+        r = world.sense(cam)
+        world.tick()
+    raw = r.data["raw_nir"]
+    d = np.asarray(raw.data if hasattr(raw, "data") else raw.image, np.float64)
+    assert abs(d.mean() - 16.0) < 1.0 and d.std() > 2.0                              # pedestal, noise both ways
+    assert np.asarray(r.data["picture_nir"], np.float64).mean() < 20.0

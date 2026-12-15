@@ -275,18 +275,22 @@ def FlirBFS51S5PC(lens: LensSpec | None = None, **kw) -> CameraSpec:
 #   NIR response at 810 nm, the same dark noise: eta = (2.17 + 0.5) / 8.86 = 0.301, i.e. 0.486 of the colour channel's
 # The sensors digitise at 10 bits by default (12 only in the bypass mode). Not published: dark current, DSNU, PRNU, the
 # pixel registration between the two sensors, whether the two exposures start or end together when their times differ.
+# A pedestal under the signal (16 of 1023): the read noise below zero is kept in the raw, as a camera's black level
+# keeps it, and the ISP takes it off. JAI's default black level is not published (the setting runs -133 .. 255, units not
+# given): 16 DN is an assumption.
+JAI_BLACK = 16.0 / 1023.0
 IMX252_JAI_COLOUR = SensorSpec("Sony IMX252 (JAI Fusion, visible)", 2048, 1536, 3.45, 10, "RGGB", "global",
                                full_well_e=8810.0, read_noise_e=2.17,
-                               note="saturation and dark noise worked out from JAI's SNRmax and sensitivity threshold")
+                               black_level=JAI_BLACK, note="saturation and dark noise worked out from JAI's SNRmax and sensitivity threshold")
 IMX252_JAI_NIR = SensorSpec("Sony IMX252 (JAI Fusion, NIR 740-1000 nm)", 2048, 1536, 3.45, 10, "mono", "global",
                             full_well_e=7980.0, read_noise_e=2.17, sensitivity=0.486, band="nir",
-                            note="NIR response 0.486 of the colour channel's, worked out from JAI's sensitivity thresholds")
+                            black_level=JAI_BLACK, note="NIR response 0.486 of the colour channel's, worked out from JAI's sensitivity thresholds")
 IMX273_JAI_COLOUR = SensorSpec("Sony IMX273 (JAI Fusion, visible)", 1440, 1080, 3.45, 10, "RGGB", "global",
                                full_well_e=9226.0, read_noise_e=2.51,
-                               note="FS-1600D: SNRmax 39.65 dB, threshold 4.85 p (eta 0.62 assumed)")
+                               black_level=JAI_BLACK, note="FS-1600D: SNRmax 39.65 dB, threshold 4.85 p (eta 0.62 assumed)")
 IMX273_JAI_NIR = SensorSpec("Sony IMX273 (JAI Fusion, NIR 740-1000 nm)", 1440, 1080, 3.45, 10, "mono", "global",
                             full_well_e=8630.0, read_noise_e=2.51, sensitivity=0.45, band="nir",
-                            note="FS-1600D: SNRmax 39.36 dB, threshold 10.8 p at 810 nm")
+                            black_level=JAI_BLACK, note="FS-1600D: SNRmax 39.36 dB, threshold 10.8 p at 810 nm")
 
 
 @dataclass
@@ -353,13 +357,30 @@ class PrismCameraSpec(CameraSpec):
         state.exposure, state.exposure_nir = copy.copy(snap[0]), copy.copy(snap[1])
 
 
+def _jai_isp():
+    """A machine-vision camera's output: the exposure and gain its ALC set, the black level off, the sRGB curve (JAI's
+    gamma 0.45 is close to it), no stretch of each frame to its brightest pixels. In the dark the picture is dark: the
+    read noise, dark current and fixed pattern, not noise stretched to white."""
+    from .isp import Isp
+    return Isp(exposure=1.0, tone="srgb")
+
+
+def _jai(sensor, nir_sensor, model, lens, kw) -> PrismCameraSpec:
+    kw.setdefault("isp", _jai_isp())
+    kw.setdefault("nir_isp", _jai_isp())
+    # ALC per channel (manual: shutter from 100 us, gain 0 .. +24 dB); the longest time is the robot's, not the camera's
+    # (8 s): 30 ms, about 17 px of blur on the full 2048 px picture at an 18 deg/s turn. Darker than 30 ms at +24 dB
+    # reaches: the sensor's own dark noise, as a real one shows.
+    for key in ("exposure", "nir_exposure"):
+        kw.setdefault(key, {"exposure_limits": (1.0e-4, 0.03), "gain_limits": (0.0, 24.0)})
+    return PrismCameraSpec(sensor=sensor, nir_sensor=nir_sensor, lens=lens or FujinonHF6XA5M(), model=model, **kw)
+
+
 def JaiFS3200D(lens: LensSpec | None = None, **kw) -> PrismCameraSpec:
     """JAI FS-3200D-10GE: Fusion RGB-NIR, two IMX252 (2048 x 1536, 3.45 um, global shutter) behind one prism and lens."""
-    return PrismCameraSpec(sensor=IMX252_JAI_COLOUR, nir_sensor=IMX252_JAI_NIR, lens=lens or FujinonHF6XA5M(),
-                           model="JAI FS-3200D-10GE", **kw)
+    return _jai(IMX252_JAI_COLOUR, IMX252_JAI_NIR, "JAI FS-3200D-10GE", lens, kw)
 
 
 def JaiFS1600D(lens: LensSpec | None = None, **kw) -> PrismCameraSpec:
     """JAI FS-1600D-10GE: Fusion RGB-NIR, two IMX273 (1440 x 1080, 3.45 um, 1/2.9") behind one prism and lens."""
-    return PrismCameraSpec(sensor=IMX273_JAI_COLOUR, nir_sensor=IMX273_JAI_NIR, lens=lens or FujinonHF6XA5M(),
-                           model="JAI FS-1600D-10GE", **kw)
+    return _jai(IMX273_JAI_COLOUR, IMX273_JAI_NIR, "JAI FS-1600D-10GE", lens, kw)
