@@ -686,6 +686,12 @@ CROP_TO_RECORDED = os.environ.get("OPTICALNAV_CROP_TO_RECORDED", "1") != "0"
 # of the street (a visibility-aware grid would be the cure). OPTICALNAV_GLASS_NEE=1 compiles it in; a view's
 # "glass_nee" then switches it per view (default on once compiled in).
 GLASS_NEE = os.environ.get("OPTICALNAV_GLASS_NEE", "0") != "0"
+# A view's "quality": "reference" (opt-in, for demos and ground truth): the defaults below for every key the view leaves
+# out (what it gives wins), and at least REFERENCE_MIN_SPP samples. All are runtime settings (rt_ inputs): switching is
+# no new kernel. glass_nee takes effect only on a server started with OPTICALNAV_GLASS_NEE=1 (compiled in).
+QUALITY_REFERENCE = {"caustics": True, "glass_nee": True, "far_albedo": False, "secondary_lod": False,
+                     "max_depth": 12, "rr_depth": 10}
+REFERENCE_MIN_SPP = 1024
 # Fewer noise octaves after a path's first vertex (path_nocaustics secondary_lod + cyclestex): the vertices after the first
 # were three quarters of PH56's GPU time (16 spp at 640 x 480: depth 2 37 ms, full 143 ms) for a sixth of its light. Biased
 # (the indirect light's procedural detail): a view's "secondary_lod": false renders it exact (dataset renders).
@@ -5302,6 +5308,12 @@ class Renderer:
 
     def _check(self, view: dict) -> tuple:
         """Validate one view; returns (group key, camera_to_world)."""
+        quality = view.get("quality", "default")
+        if quality not in ("default", "reference"):
+            raise ValueError("quality must be 'default' or 'reference'")
+        if quality == "reference":
+            view = {**QUALITY_REFERENCE, **view}
+            view["spp"] = max(int(view["spp"]), REFERENCE_MIN_SPP)
         scan, variant = view["scan"], view["variant"]
         mode, denoise = view.get("mode", "polar"), bool(view.get("denoise", False))
         if scan not in self.meta:
