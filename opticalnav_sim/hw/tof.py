@@ -151,7 +151,12 @@ class ToFCamera(DepthCamera):
         r, ret = sub(lidar[..., 0].astype(np.float64)), sub(lidar[..., 1].astype(np.float64))
         hit = r > 0.0
         amp = np.where(hit, self.signal_e_1m * np.clip(ret, 0.0, None) / np.maximum(r, 1e-3) ** 2, 0.0) / (s * s)
-        amb = np.zeros((h, w)) if ambient is None else self.ambient_e * np.clip(np.asarray(ambient, np.float64)[:h, :w], 0.0, None)
+        amb = np.zeros((h, w))
+        if ambient is not None:
+            # a median over 5 x 5: the near-infrared render's fireflies (its light comes from paths of 4+ bounces, a long
+            # tail at a few spp) would be shot noise of thousands of electrons, salt on a wall; ambient light is smooth
+            from scipy import ndimage
+            amb = self.ambient_e * ndimage.median_filter(np.clip(np.nan_to_num(np.asarray(ambient, np.float64)[:h, :w]), 0.0, None), 5)
         full = self.full_well_e
         dn = (2 ** self.adc_bits - 1) / full
         wrapped, amps, raw, sat = [], [], [], np.zeros((h, w), bool)

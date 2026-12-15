@@ -84,3 +84,14 @@ def test_models_and_registry():
     assert (spec.accumulates, spec.denoisable, spec.pool) == (False, False, "geometry")
     with pytest.raises(ValueError):
         config.PARTS["tof"](Cfg, {"name": "tof", "type": "tof", "model": "nope"})
+
+
+def test_ambient_firefly_is_not_salt():
+    c = cam(freqs_hz=(50e6,), read_noise_e=10.0, ambient_e=4000.0)
+    lid = np.zeros((8, 8, 6), np.float32)
+    lid[..., 0], lid[..., 1] = 2.0, 0.5
+    amb = np.full((8, 8), 0.01)
+    amb[4, 4] = 50.0                      # one firefly in the near-infrared render
+    d = c.simulate(lid, amb, np.random.default_rng(0))
+    assert d["valid"].all()
+    assert abs(float(d["range"][4, 4]) - 2.0) < 0.05
