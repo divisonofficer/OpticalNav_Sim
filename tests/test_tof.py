@@ -1,0 +1,86 @@
+"""The iToF camera (hw.tof) on synthetic LiDAR pictures: no render server."""
+import numpy as np
+import pytest
+
+from opticalnav_sim.hw import tof
+from opticalnav_sim.hw.tof import C, ToFCamera
+
+
+class Exact:
+    """No shot or read noise: the tap means as they are."""
+
+    def poisson(self, m):
+        return m
+
+    def normal(self, a, b, shape):
+        return np.zeros(shape)
+
+
+def cam(**kw):
+    base = dict(read_noise_e=0.0, subpixels=1, ambient=False, width=8, height=8, hfov_deg=10.0, range_m=(0.1, 20.0),
+                full_well_e=1e6, adc_bits=32)
+    return ToFCamera(**{**base, **kw})
+
+
+def wall(dist, c, ret=1.0):
+    s = c.subpixels
+    lid = np.zeros((8 * s, 8 * s, 6), np.float32)
+    lid[..., 0], lid[..., 1] = dist, ret
+    return c.simulate(lid, None, Exact())
+
+
+def test_wall_distance():
+    assert float(wall(2.0, cam(freqs_hz=(50e6,)))["range"].mean()) == pytest.approx(2.0, abs=1e-3)
+
+
+def test_phase_wraps_past_the_range():
+    # one frequency repeats every c / 2f (2.998 m at 50 MHz)
+    assert float(wall(3.5, cam(freqs_hz=(50e6,)))["range"].mean()) == pytest.approx(3.5 - C / 1e8, abs=1e-3)
+
+
+def test_two_frequencies_unwrap():
+    assert tof.unambiguous_m((90e6, 72e6)) == pytest.approx(8.3275, abs=1e-3)   # Helios2's 8.3 m mode
+    assert float(wall(7.0, cam(freqs_hz=(90e6, 72e6)))["range"].mean()) == pytest.approx(7.0, abs=1e-3)
+
+
+def test_flying_pixel_at_an_edge():
+    c = cam(freqs_hz=(20e6,), subpixels=2)
+    lid = np.zeros((16, 16, 6), np.float32)
+    lid[..., 1] = 1.0
+    lid[:, :7, 0], lid[:, 7:, 0] = 1.0, 3.0     # pixel column 3 holds ray columns 6 (near) and 7 (far)
+    r = c.simulate(lid, None, Exact())["range"]
+    assert r[0, 0] == pytest.approx(1.0, abs=1e-3) and r[0, 5] == pytest.approx(3.0, abs=1e-3)
+    assert 1.0 < float(r[0, 3]) < 3.0
+
+
+def test_dim_and_saturated_pixels_are_invalid():
+    dim = wall(2.0, cam(freqs_hz=(50e6,), signal_e_1m=100.0))          # amplitude under min_amplitude_e
+    assert not dim["valid"].any() and (dim["range"] == 0).all()
+    hot = wall(0.3, cam(freqs_hz=(50e6,), full_well_e=1e4, adc_bits=12))
+    assert hot["saturated"].all() and not hot["valid"].any()
+
+
+def test_noise_grows_with_distance():
+    c = ToFCamera(subpixels=1, ambient=False, width=64, height=64, hfov_deg=10.0, range_m=(0.1, 20.0), mode="1.25m")
+    rng = np.random.default_rng(0)
+    sd = []
+    for d in (0.8, 1.2):      # (0.5 m saturates the default full well)
+        lid = np.zeros((64, 64, 6), np.float32)
+        lid[..., 0], lid[..., 1] = d, 1.0
+        sd.append(float(c.simulate(lid, None, rng)["range"].std()))
+    assert 0.0 < sd[0] < sd[1]
+
+
+def test_models_and_registry():
+    assert tof.LucidHelios2().freqs() == (90e6, 72e6)
+    assert tof.LucidHelios2(mode="3m").freqs() == (50e6,)
+    assert tof.AnalogADTF3175().width == 1024
+    from opticalnav_sim.hw import config
+
+    class Cfg:
+        name = "test"
+    spec = config.PARTS["tof"](Cfg, {"name": "tof", "type": "tof", "model": "Helios2", "params": {"mode": "5m"}})
+    assert spec.freqs() == (120e6, 90e6) and "tof" in config.SENSOR_TYPES
+    assert (spec.accumulates, spec.denoisable, spec.pool) == (False, False, "geometry")
+    with pytest.raises(ValueError):
+        config.PARTS["tof"](Cfg, {"name": "tof", "type": "tof", "model": "nope"})
