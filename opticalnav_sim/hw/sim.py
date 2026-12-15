@@ -182,6 +182,21 @@ class SimWorld(World):
             out.append({"id": actor.name, "model": name, "links": {link: to_mitsuba(frames[link]) for link in links}})
         return out
 
+    # --- views ----------------------------------------------------------------------------------------------------
+    def scene_view(self, pose, width: int, height: int, hfov_deg: float, **fields) -> dict:
+        """A render server view of this world from ``pose`` (4 x 4, body axes): the scene, its variant, the polarized
+        mode unless ``fields`` say otherwise, the drawn bodies and the pushed objects where they are now. Every sensor's
+        view starts here; ``fields`` add what that sensor asks for (samples, seed, renderer, depth, bands ...)."""
+        view = {"scan": self.scene, "variant": self.variant, "mode": "polar", "camera_to_world": camera_to_world(pose),
+                "width": int(width), "height": int(height), "hfov_deg": float(hfov_deg), **fields}
+        bodies = self.bodies()
+        if bodies:
+            view["bodies"] = bodies
+        objects = getattr(self, "objects_view", None)   # pushed or held objects (hw.physics), as the editor sees them
+        if objects:
+            view["objects"] = objects
+        return view
+
     # --- cameras --------------------------------------------------------------------------------------------------
     def view(self, camera: Actor, spp: int | None = None, scale: float | None = None, oversample: float = 1.0,
              **options) -> tuple[dict, optics.RenderPlan, optics.Intrinsics]:
@@ -192,18 +207,11 @@ class SimWorld(World):
         if key not in self._plans:
             self._plans[key] = optics.render_plan(k, oversample, canvas=canvas)
         plan = self._plans[key]
-        view = {"scan": self.scene, "variant": self.variant, "mode": "polar", "seed": self.seed,
-                "camera_to_world": camera_to_world(camera.link_matrix("camera")), "width": plan.width,
-                "height": plan.height, "hfov_deg": plan.hfov_deg, "spp": int(spp or self.spp), **options}
+        view = self.scene_view(camera.link_matrix("camera"), plan.width, plan.height, plan.hfov_deg, seed=self.seed,
+                               spp=int(spp or self.spp), **options)
         path = self.shutter_path(camera, view)
         if path:
             view["shutter_path"] = path
-        bodies = self.bodies()
-        if bodies:
-            view["bodies"] = bodies
-        objects = getattr(self, "objects_view", None)   # pushed objects (robot_view: hw.physics), as the editor sees them
-        if objects:
-            view["objects"] = objects
         return view, plan, k
 
     def shutter_path(self, camera: Actor, view: dict, exposure_s: float | None = None) -> list | None:

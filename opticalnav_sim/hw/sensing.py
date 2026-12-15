@@ -84,15 +84,7 @@ def _rng(actor, request) -> np.random.Generator:
 
 def _depth_view(world, pose: np.ndarray, width: int, height: int, hfov_deg: float) -> dict:
     """A depth view from a body frame (x along the axis): no light, no samples."""
-    view = {"scan": world.scene, "variant": world.variant, "mode": "polar", "seed": 0, "spp": 1, "renderer": "depth", "depth": True,
-            "preview": False, "camera_to_world": camera_to_world(pose), "width": int(width), "height": int(height), "hfov_deg": float(hfov_deg)}
-    bodies = world.bodies()
-    if bodies:
-        view["bodies"] = bodies
-    objects = getattr(world, "objects_view", None)   # pushed or held objects (hw.physics), where they are now
-    if objects:
-        view["objects"] = objects
-    return view
+    return world.scene_view(pose, width, height, hfov_deg, seed=0, spp=1, renderer="depth", depth=True, preview=False)
 
 
 @dataclass
@@ -622,15 +614,8 @@ class EventCamera(Sensor):
             poses = [_between(m0, m1, (j + 1) / k) for j in range(k)]
             times = [t0 + (t1 - t0) * (j + 1) / k for j in range(k)]
         st.track = (t1, m1)
-        view = {"mode": "polar", **options, "scan": world.scene, "variant": world.variant, "seed": _seed(actor, "render") % 1000003,
-                "spp": self.samples, "denoise": bool(self.denoise), "preview": False, "width": int(w), "height": int(h),
-                "hfov_deg": float(self.hfov_deg)}
-        bodies = world.bodies()
-        if bodies:
-            view["bodies"] = bodies
-        objects = getattr(world, "objects_view", None)
-        if objects:
-            view["objects"] = objects
+        view = world.scene_view(m1, w, h, self.hfov_deg, **{**options, "seed": _seed(actor, "render") % 1000003,
+                                                            "spp": self.samples, "denoise": bool(self.denoise), "preview": False})
         request = {"times": times, "time": t1, "pose": optical_pose(m1)}
         if self.subframes == "render":
             return {"views": [dict(view, camera_to_world=camera_to_world(m)) for m in poses], **request}
