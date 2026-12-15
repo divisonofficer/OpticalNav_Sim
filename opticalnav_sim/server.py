@@ -2361,6 +2361,7 @@ class Look:
     far_albedo_m: tuple = ()         # its band (near, far) in metres; () the server's FAR_ALBEDO_M
     light_scale: tuple = ()          # ((light id, factor), ...): single lights dimmed, brightened or off (0), e.g. clicked
     sun: float = 1.0                 # the scene's sun lamps (directional emitters) times this: 0 at night (lighting scenarios)
+    phasor: tuple = ()               # modulation frequencies (Hz): the flash pass's phasors (path_nocaustics phasor_freqs), else ()
     portal: float = 0.0              # share of diffuse bounces aimed at the glass panes (PORTAL); 0 off
     shutter: tuple = ()              # camera poses (camera_to_world, 16 floats each) over the exposure: motion blur (launch)
 
@@ -3033,7 +3034,8 @@ class Resident:
         import drjit as dr
 
         mi = self.mi
-        key = ("runtime", name, pdf, bool(self.unpolarized))
+        phasor = tuple(getattr(self, "phasor", ())) if name == "flash" else ()
+        key = ("runtime", name, pdf, bool(self.unpolarized)) + (("phasor", phasor) if phasor else ())
         spec = dict(self.depth["passive" if name == "split" else name])
         if name == "split":
             spec["max_depth"] = max(spec["max_depth"], self.depth["flash"]["max_depth"])
@@ -3065,8 +3067,11 @@ class Resident:
                 inner["glass_nee"] = True
             if SECONDARY_LOD:
                 inner["secondary_lod"] = True
-            if FAR_ALBEDO:
+            if FAR_ALBEDO and not phasor:
                 inner["far_albedo"] = True
+            if phasor:
+                inner["phasor_freqs"] = ",".join(repr(float(f)) for f in phasor)
+                inner["phasor_lane"] = 3 if self.rgbn else -1
             if name != "own":
                 inner["assist"] = ASSIST_PREFIX
                 inner["assist_mode"] = "split" if name == "split" else "exclude" if name == "passive" else "only"
@@ -3206,6 +3211,8 @@ class Resident:
             tail += ("split",)
         if self.unpolarized:   # a constant of the traced code (both paths in one recording: 19.5 GB on PH56)
             tail += ("unpolarized",)
+        if getattr(self, "phasor", ()) and pass_name == "flash":   # its own integrator, its own film channels
+            tail += ("phasor", tuple(self.phasor))
         return (int(spp), int(width), int(height), pass_name) + tail
 
     def pass_integrators(self, pass_name: str, sky: float | None = None) -> tuple:
@@ -3821,13 +3828,15 @@ class Resident:
     def intensity_lanes(self, img):
         """An RGBN Stokes film (a Dr.Jit tensor, 19 or 20 channels) cut down on the GPU to R, G, B and the near-infrared
         lane of S0 before it is read back: an unpolarized frame needs nothing else (15 MB -> 3 MB at 512 x 384)."""
-        if not hasattr(img, "shape") or len(img.shape) != 3 or img.shape[2] not in (19, 20):
+        nph = 2 * len(getattr(self, "phasor", ())) + 1 if getattr(self, "phasor", ()) else 0   # phasor channels, last
+        if not hasattr(img, "shape") or len(img.shape) != 3 or img.shape[2] - nph not in (19, 20):
             return img
-        off = img.shape[2] - 16
+        off = img.shape[2] - nph - 16
+        tail = img.shape[2] - nph
         if isinstance(img, np.ndarray):   # already read back (a path that hands numpy here): the same cut on the host
-            return np.concatenate([img[:, :, 0:3], img[:, :, off + 3:off + 4]], axis=2)
+            return np.concatenate([img[:, :, 0:3], img[:, :, off + 3:off + 4], img[:, :, tail:]], axis=2)
         import drjit as dr
-        return dr.concat([img[:, :, 0:3], img[:, :, off + 3:off + 4]], axis=2)
+        return dr.concat([img[:, :, 0:3], img[:, :, off + 3:off + 4], img[:, :, tail:]], axis=2)
 
     def park_bodies(self) -> None:
         """Every body link (and lamp) back where a load puts it, far below the scene: out of sight and out of the light,
@@ -4038,6 +4047,7 @@ class Resident:
         self.glass_nee = bool(look.glass_nee)  # light samples through glass (likewise)
         self.secondary_lod = bool(look.secondary_lod)  # fewer noise octaves after the first vertex (likewise)
         self.portal = float(look.portal)  # the share of bounces aimed at the glass panes (likewise)
+        self.phasor = tuple(look.phasor)  # the flash pass's phasor frequencies (likewise): the film has 2 F + 1 more channels
         self.far_albedo = bool(look.far_albedo)  # far surfaces' indirect light by albedo (likewise)
         self.far_albedo_m = tuple(look.far_albedo_m) or FAR_ALBEDO_M
         # both bands at once: the near-infrared lane of an RGBN variant, else the dual sensor; the sky in the
@@ -5557,6 +5567,24 @@ class Renderer:
         if portal and not PORTAL:
             raise ValueError("portal needs a server started with OPTICALNAV_PORTAL=1")
         far_albedo = bool(view.get("far_albedo", True))   # far surfaces' indirect light by albedo (FAR_ALBEDO)
+        # "phasor": {"freqs_hz": [..]} (1..4): the camera flash's light as phasors per modulation frequency (an iToF sensor's
+        # multipath, hw.tof): outputs "phasor" (F, 2, H, W) Re, Im and "phasor_total" (H, W), the near-infrared lane
+        phasor = ()
+        if view.get("phasor") is not None:
+            ph = view["phasor"]
+            freqs = tuple(float(f) for f in (ph.get("freqs_hz") if isinstance(ph, dict) else None) or ())
+            if not 1 <= len(freqs) <= 4 or not all(1e3 <= f <= 1e10 for f in freqs):
+                raise ValueError('"phasor" is {"freqs_hz": [1..4 frequencies, 1 kHz .. 10 GHz]}')
+            if view.get("renderer", "path") != "path" or str(view.get("bands", "rgb")) != "nir" or denoise:
+                raise ValueError('"phasor" is for the path tracer\'s near-infrared band ("bands": "nir"), not denoised')
+            if view.get("shutter_path") or view.get("render_scale", 1.0) != 1.0 or view.get("upscale") or view.get("temporal"):
+                raise ValueError('"phasor" is not combined with shutter_path, render_scale/upscale or "temporal"')
+            phasor = freqs
+            if "flash_band" not in view:
+                flash_band = "nir"   # the flash that lights the near-infrared band (the default lights RGB only)
+            elif flash_band == "rgb":
+                raise ValueError('"phasor" needs a flash that lights the near-infrared band ("flash_band": "nir")')
+            far_albedo = False   # a far vertex's albedo shortcut has no path length: this view traces them all
         far_albedo_m = tuple(float(v) for v in (view.get("far_albedo_m") or ()))[:2]
         if not 0 <= ris <= 64:
             raise ValueError("ris must be 0 (the server's default) .. 64")
@@ -5662,7 +5690,7 @@ class Renderer:
         look = (lights, env_map, env_scale, env_rot % 360.0, bands, flash_band, tuple(sorted(nir.items())), lighting,
                 mirrors, lamps, flash_scale, flash_pdf, flash_offset, max_depth, caustics, split, nir_range, rr_depth,
                 renderer, raster_aa, placed, moved, solid_filter, light_scale, ris, glass_nee, secondary_lod,
-                far_albedo, far_albedo_m, sun, shutter, portal)
+                far_albedo, far_albedo_m, sun, shutter, portal, phasor)
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None,
@@ -5679,7 +5707,7 @@ class Renderer:
                                                                         renderer, raster_aa, placed, moved,
                                                                         solid_filter, light_scale, ris, glass_nee,
                                                                         secondary_lod, far_albedo, far_albedo_m,
-                                                                        sun, shutter, portal) = key
+                                                                        sun, shutter, portal, phasor) = key
         if renderer == "cycles":  # a Blender process, not a Mitsuba scene: nothing of the path tracer is loaded for it
             return self._cycles_start(key, cams, started - submitted)
         if only_resident and not any(k[0] == scan for k in self.cache):
@@ -5730,13 +5758,13 @@ class Renderer:
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, glass_nee=glass_nee, secondary_lod=secondary_lod,
-                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, portal=portal)}
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, portal=portal, phasor=phasor)}
             else:  # one band per render
                 looks = {b: Look(hidden, lights, env, env_scale, env_rot, band=b, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, glass_nee=glass_nee, secondary_lod=secondary_lod,
-                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, portal=portal)
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, portal=portal, phasor=phasor)
                          for b in {"rgb": (0,), "nir": (1,), "both": (0, 1)}[bands]}
             if renderer in ("raster", "solid"):  # the rasterized preview (raster.py): drawn here, one image a view
                 return self._raster_start(key, resident, cams, next(iter(looks.values())), follow, started - submitted,
@@ -5751,6 +5779,12 @@ class Renderer:
             if len(cams) == 1:  # the pipelined path
                 # a two-pass frame (active = passive + flash, a linear Stokes sum) is one "active" render call
                 run = ("active",) if passes == ("passive", "flash") else passes
+                if phasor and len(cams) != 1:
+                    raise ValueError('"phasor" views are rendered one at a time')
+                if phasor:   # the camera flash alone: its light's paths carry the phase of the illuminated scene
+                    if "flash" not in passes:
+                        raise ValueError('"phasor" needs a variant with the camera flash (an active one)')
+                    run = ("flash",)
                 handles = {b: [resident.launch(cams[0], width, height, hfov, spp, seed, p, follow, look)
                                for p in run] for b, look in looks.items()}
                 if len(run) > 1:  # added on the GPU, read back once
@@ -5790,6 +5824,10 @@ class Renderer:
                 parts: dict[str, float] = {"queue_s": started - submitted, "launch_s": launch_s}
                 if len(cams) == 1:
                     done = {b: [resident.finish(h) for h in hs] for b, hs in handles.items()}
+                    if phasor:   # the last 2 F + 1 channels (Re, Im per frequency, total) are not a band's
+                        nph = 2 * len(phasor) + 1
+                        phasor_raw = next(iter(done.values()))[0][0][..., -nph:].astype(np.float32)
+                        done = {b: [(img[..., :-nph], bd) for img, bd in d] for b, d in done.items()}
                     per_band = {b: [[img] for img, _ in d] for b, d in done.items()}
                     breakdowns = [bd for d in done.values() for _, bd in d]
                 else:
@@ -5828,6 +5866,12 @@ class Renderer:
                     bands_out[0] = [[v[:, m:m + int(width)] for v in views] for views in dual]
                     bands_out[1] = [[v[:, wm + m:wm + m + int(width)] for v in views] for views in dual]
                 outs, *rest = self._assemble(key, cams, bands_out, parts, render_s, guide_maps)
+                if phasor:
+                    for out in outs:
+                        out["phasor"] = np.ascontiguousarray(
+                            phasor_raw[..., :-1].reshape(phasor_raw.shape[0], phasor_raw.shape[1], len(phasor), 2)
+                            .transpose(2, 3, 0, 1))
+                        out["phasor_total"] = np.ascontiguousarray(phasor_raw[..., -1])
                 for out, z in zip(outs, depth_maps or []):
                     out["depth"] = z
                 for out, a in zip(outs, aov_maps or []):

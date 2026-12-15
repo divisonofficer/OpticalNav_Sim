@@ -62,6 +62,13 @@ def taps(range_m: np.ndarray, amp_e: np.ndarray, ambient_e: np.ndarray, freq: fl
     return np.stack([0.5 * (total + contrast * (re * math.cos(t) + im * math.sin(t))) + 0.5 * ambient_e for t in th])
 
 
+def taps_from_phasor(re, im, total, ambient_e, k: int, contrast: float) -> np.ndarray:
+    """Tap means (K x H x W) of a pixel whose light's phasor (re, im at the modulation frequency) and total are given
+    (electrons): what taps sums per ray, for a pixel that has gathered its paths already (multipath included)."""
+    th = 2.0 * math.pi * np.arange(k) / k
+    return np.stack([0.5 * (total + contrast * (re * math.cos(t) + im * math.sin(t))) + 0.5 * ambient_e for t in th])
+
+
 def decode(m: np.ndarray, freq: float) -> tuple[np.ndarray, np.ndarray]:
     """(wrapped distance in [0, c/2f), amplitude in electrons) from K x H x W taps."""
     k = m.shape[0]
@@ -122,6 +129,9 @@ class ToFCamera(DepthCamera):
     adc_bits: int = 12
     min_amplitude_e: float = 15.0      # the confidence threshold: dimmer pixels are invalid
     subpixels: int = 2                 # rays a pixel side (flying pixels at edges)
+    multipath: bool = False            # the path tracer's phasors of the flash (bounces: corners, glass, translucency) instead of
+                                       # the lidar's first returns; the server's "phasor" view (needs a variant with a flash)
+    phasor_k: float = 6.0              # the server's synthetic flash: phasor total x range^2 / lidar "return" (0.3 to 9 m: 6.0)
     body_mm: tuple = (60.0, 60.0, 77.0)
     model: str = "LUCID Helios2 (Sony IMX556)"
 
@@ -132,9 +142,15 @@ class ToFCamera(DepthCamera):
         req = super().request(world, actor, spp, **options)
         v = req["views"][0]
         w, h = v["width"], v["height"]
-        lid = dict(v, renderer="lidar", width=w * self.subpixels, height=h * self.subpixels)
-        lid.pop("depth", None)
-        views = [lid]
+        if self.multipath:
+            ph = dict(v, renderer="path", mode="polar", bands="nir", flash_band="nir", spp=int(spp or 256), denoise=False,
+                      phasor={"freqs_hz": list(self.freqs())})
+            ph.pop("depth", None)
+            views = [ph]
+        else:
+            lid = dict(v, renderer="lidar", width=w * self.subpixels, height=h * self.subpixels)
+            lid.pop("depth", None)
+            views = [lid]
         if self.ambient:
             amb = dict(v, renderer="path", mode="rgb", bands="nir", spp=int(spp or self.ambient_spp), denoise=True)
             amb.pop("depth", None)
@@ -142,15 +158,20 @@ class ToFCamera(DepthCamera):
         req["views"] = views
         return req
 
-    def simulate(self, lidar: np.ndarray, ambient: np.ndarray | None, rng: np.random.Generator) -> dict:
-        """lidar: (H*s) x (W*s) x channels (server LIDAR_CHANNELS: range_m, return, ...); ambient: H x W radiance."""
+    def simulate(self, lidar: np.ndarray | None, ambient: np.ndarray | None, rng: np.random.Generator,
+                 phasor: tuple | None = None) -> dict:
+        """lidar: (H*s) x (W*s) x channels (server LIDAR_CHANNELS: range_m, return, ...); ambient: H x W radiance.
+        ``phasor`` = (phasor (F x 2 x H x W, the server's "phasor" at self.freqs()), total (H x W)) replaces the lidar."""
         s = self.subpixels
-        hs, ws = lidar.shape[:2]
-        h, w = hs // s, ws // s
-        sub = lambda a: a[: h * s, : w * s].reshape(h, s, w, s).transpose(0, 2, 1, 3).reshape(h, w, s * s)
-        r, ret = sub(lidar[..., 0].astype(np.float64)), sub(lidar[..., 1].astype(np.float64))
-        hit = r > 0.0
-        amp = np.where(hit, self.signal_e_1m * np.clip(ret, 0.0, None) / np.maximum(r, 1e-3) ** 2, 0.0) / (s * s)
+        if phasor is not None:
+            h, w = phasor[1].shape
+        else:
+            hs, ws = lidar.shape[:2]
+            h, w = hs // s, ws // s
+            sub = lambda a: a[: h * s, : w * s].reshape(h, s, w, s).transpose(0, 2, 1, 3).reshape(h, w, s * s)
+            r, ret = sub(lidar[..., 0].astype(np.float64)), sub(lidar[..., 1].astype(np.float64))
+            hit = r > 0.0
+            amp = np.where(hit, self.signal_e_1m * np.clip(ret, 0.0, None) / np.maximum(r, 1e-3) ** 2, 0.0) / (s * s)
         amb = np.zeros((h, w))
         if ambient is not None:
             # a median over 5 x 5: the near-infrared render's fireflies (its light comes from paths of 4+ bounces, a long
@@ -160,8 +181,12 @@ class ToFCamera(DepthCamera):
         full = self.full_well_e
         dn = (2 ** self.adc_bits - 1) / full
         wrapped, amps, raw, sat = [], [], [], np.zeros((h, w), bool)
-        for f in self.freqs():
-            m = taps(r, amp, amb, f, self.taps_k, self.contrast)
+        for i, f in enumerate(self.freqs()):
+            if phasor is not None:
+                g = self.signal_e_1m / self.phasor_k
+                m = taps_from_phasor(g * phasor[0][i, 0], g * phasor[0][i, 1], g * phasor[1], amb, self.taps_k, self.contrast)
+            else:
+                m = taps(r, amp, amb, f, self.taps_k, self.contrast)
             m = rng.poisson(m).astype(np.float64) + rng.normal(0.0, self.read_noise_e, m.shape)
             sat |= (m >= full).any(0)
             q = np.clip(np.rint(m * dn), 0, 2 ** self.adc_bits - 1)
@@ -182,9 +207,11 @@ class ToFCamera(DepthCamera):
                 "valid": valid, "saturated": sat, "taps": np.stack(raw), "focal_px": f_px}
 
     def read(self, world, actor, request, outs) -> Reading:
-        lidar = np.asarray(outs[0]["lidar"], np.float32)
         ambient = np.asarray(outs[1]["nir"], np.float32) if self.ambient and len(outs) > 1 else None
-        d = self.simulate(lidar, ambient, _rng(actor, request))
+        if self.multipath:
+            d = self.simulate(None, ambient, _rng(actor, request), (np.asarray(outs[0]["phasor"], np.float64), np.asarray(outs[0]["phasor_total"], np.float64)))
+        else:
+            d = self.simulate(np.asarray(outs[0]["lidar"], np.float32), ambient, _rng(actor, request))
         z, ok = d["depth"], d["valid"]
         lo, hi = math.log(max(self.range_m[0], 0.05)), math.log(self.range_m[1])
         picture = _ramp((np.log(np.maximum(z, 1e-3)) - lo) / (hi - lo))

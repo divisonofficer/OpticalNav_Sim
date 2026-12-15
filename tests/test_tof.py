@@ -95,3 +95,28 @@ def test_ambient_firefly_is_not_salt():
     d = c.simulate(lid, amb, np.random.default_rng(0))
     assert d["valid"].all()
     assert abs(float(d["range"][4, 4]) - 2.0) < 0.05
+
+
+def _phasor(c, paths):
+    """The server's "phasor" of pixels lit by [(range_m, share of the return)]: share * (cos, sin) of 4 pi f r / c, and the total."""
+    fs = c.freqs()
+    ph = np.zeros((len(fs), 2, 8, 8))
+    for i, f in enumerate(fs):
+        for r, a in paths:
+            ph[i, 0] += a * np.cos(4 * np.pi * f * r / C) / r**2 * 6.0
+            ph[i, 1] += a * np.sin(4 * np.pi * f * r / C) / r**2 * 6.0
+    return ph, sum(6.0 * a / r**2 for r, a in paths) * np.ones((8, 8))
+
+
+def test_phasor_direct_matches_lidar():
+    c = cam(freqs_hz=(50e6,), multipath=True)
+    d = c.simulate(None, None, Exact(), _phasor(c, [(2.0, 1.0)]))
+    assert float(d["range"].mean()) == pytest.approx(wall(2.0, cam(freqs_hz=(50e6,)))["range"].mean(), abs=1e-3)
+    assert float(d["amplitude"].mean()) == pytest.approx(float(wall(2.0, cam(freqs_hz=(50e6,)))["amplitude"].mean()), rel=1e-3)
+
+
+def test_phasor_multipath_reads_long():
+    c = cam(freqs_hz=(50e6,), multipath=True)
+    direct = float(c.simulate(None, None, Exact(), _phasor(c, [(1.0, 1.0)]))["range"].mean())
+    corner = float(c.simulate(None, None, Exact(), _phasor(c, [(1.0, 0.7), (1.6, 0.3)]))["range"].mean())
+    assert direct < corner < 1.6

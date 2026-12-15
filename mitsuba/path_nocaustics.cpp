@@ -1,3 +1,4 @@
+#include <sstream>
 #include <mitsuba/core/ray.h>
 #include <mitsuba/core/properties.h>
 #include <mitsuba/core/string.h>
@@ -134,6 +135,23 @@ public:
            A pane is picked by its solid angle seen from the vertex, facing the shading side. rt_portal: the share,
            per frame (0: off, as before). */
         m_portal = props.get<ScalarFloat>("portal", 0.f);
+        /* phasor_freqs: "f1,f2,..." Hz (at most 4): the path integral's phasor per modulation frequency, as extra AOV
+           channels: for each frequency Re and Im of sum c exp(i 2 pi f L / c0) over the light the path brings (c: the
+           contribution's near-infrared lane, or the mean of R, G, B; L: the path's whole length, camera to light, by
+           way of every vertex and the last segment to the sample on the light), and the sum of c. The pixel's value
+           is the mean of the samples', as the radiance is. An indirect time-of-flight sensor's taps follow from them
+           (multipath included). Direct hits on a light and light samples; not the 'split' assist mode. */
+        {
+            std::string pf = props.get<std::string>("phasor_freqs", "");
+            std::stringstream ss(pf);
+            std::string tok;
+            while (std::getline(ss, tok, ','))
+                if (!tok.empty())
+                    m_phasor_w.push_back((ScalarFloat) (2.0 * 3.14159265358979323846 * std::stod(tok) / 299792458.0));
+            m_phasor_lane = props.get<int>("phasor_lane", is_rgbn_v<Spectrum> ? 3 : -1);   // -1: the mean of R, G, B
+            if (m_phasor_w.size() > 4)
+                Throw("phasor_freqs: at most 4 frequencies");
+        }
         if constexpr (dr::is_jit_v<Float>) {
             m_rt_portal = dr::opaque<Float>(m_portal);
             m_rt_max_depth = dr::opaque<UInt32>(m_max_depth);
@@ -525,7 +543,7 @@ public:
                                    Sampler *sampler,
                                    const RayDifferential3f &ray_,
                                    const Medium * /* medium */,
-                                   Float * /* aovs */,
+                                   Float *aovs,
                                    Bool active) const {
         MI_MASKED_FUNCTION(ProfilerPhase::SamplingIntegratorSample, active);
 
@@ -786,12 +804,15 @@ public:
             Bool prev_caustic;
             Bool glass_chain;   // glass_nee: glass transmissions only since the last rough bounce
             Float primary_dist; // far_albedo: the path's length to its first rough vertex
+            Float dist;         // phasor_freqs: the path's length to its last vertex
+            Point3f pos;        // phasor_freqs: that vertex (the ray's origin at first)
+            dr::Array<Float, 9> ph;   // phasor_freqs: Re, Im per frequency, and the total
             Bool active;
             Sampler* sampler;
 
             DRJIT_STRUCT(LoopState, ray, pi, throughput, result, eta, depth, \
                 valid_ray, prev_si, prev_bsdf_pdf, prev_bsdf_delta,
-                prev_nondiffuse, rough_seen, prev_caustic, glass_chain, primary_dist, active, sampler)
+                prev_nondiffuse, rough_seen, prev_caustic, glass_chain, primary_dist, dist, pos, ph, active, sampler)
         } ls = {
             ray,
             pi,
@@ -808,6 +829,9 @@ public:
             /* prev_caustic = */ Bool(false),
             /* glass_chain  = */ Bool(false),
             /* primary_dist = */ Float(0.f),
+            /* dist = */ Float(0.f),
+            /* pos = */ ray.o,
+            /* ph = */ dr::zeros<dr::Array<Float, 9>>(),
             active,
             sampler
         };
@@ -863,6 +887,12 @@ public:
             SurfaceInteraction3f si =
                 ls.pi.compute_surface_interaction(ls.ray, +RayFlags::All);
 
+            if (!m_phasor_w.empty()) {
+                Mask on = si.is_valid();
+                ls.dist += dr::select(on, dr::norm(si.p - ls.pos), 0.f);
+                dr::masked(ls.pos, on) = si.p;
+            }
+
             // ---------------------- Direct emission ----------------------
 
             if (dr::any_or<true>(si.emitter(scene) != nullptr)) {
@@ -900,10 +930,13 @@ public:
                 if (m_glass_nee)
                     hit_active &= !(ls.glass_chain && (m_runtime ? Mask(m_rt_glass != 0u) : Mask(true)));
                 // the environment: daylight's near-infrared share in the near-infrared lane (RGBN) or slot
+                Float ph0 = m_phasor_w.empty() ? Float(0.f) : phasor_scalar(ls.result);
                 ls.result = spec_fma(
                     ls.throughput,
                     sky_nir(lift<S>(ds.emitter->eval(si, hit_active)) * mis_bsdf, !si.is_valid(), ls.ray.time),
                     ls.result);
+                if (!m_phasor_w.empty())
+                    phasor_add(ls.ph, phasor_scalar(ls.result) - ph0, ls.dist, si.is_valid());
             }
 
             // Continue tracing the path at this point?
@@ -1091,8 +1124,11 @@ public:
                     dr::select(ds.delta || glass_through, 1.f, mis_weight(ds.pdf, bsdf_pdf_mis));
 
                 // Accumulate, being careful with polarization (see spec_fma)
+                Float ph1 = m_phasor_w.empty() ? Float(0.f) : phasor_scalar(ls.result);
                 ls.result[active_em] = spec_fma(
                     ls.throughput, bsdf_val * em_weight * mis_em, ls.result);
+                if (!m_phasor_w.empty())
+                    phasor_add(ls.ph, phasor_scalar(ls.result) - ph1, ls.dist + dr::norm(ds.p - si.p), active_em);
             }
 
             // ------------- 'split': the assist emitter's own sample -------------
@@ -1249,6 +1285,10 @@ public:
             }
         });
 
+        if (!m_phasor_w.empty())
+            for (size_t i = 0; i < 2 * m_phasor_w.size() + 1; ++i)
+                *aovs++ = dr::select(ls.valid_ray, ls.ph[i], 0.f);
+
         return {
             /* spec  = */ dr::select(ls.valid_ray, ls.result, 0.f),
             /* valid = */ ls.valid_ray
@@ -1334,6 +1374,8 @@ public:
     UInt32 m_rt_far_on;
     Float m_rt_far_near, m_rt_far_far;
     ScalarFloat m_portal = 0.f;
+    int m_phasor_lane = -1;
+    std::vector<ScalarFloat> m_phasor_w;   // phasor_freqs: 2 pi f / c0 (1/m) each
     Float m_rt_portal;
     Float m_portal_tab;   // portal: 9 floats a window pane (centre, half edge u, half edge v)
     Float m_albedo_tab;   // far_albedo: shape registry id -> 4 floats (R, G, B, N), the server's
@@ -1354,6 +1396,42 @@ public:
     ScalarVector3i m_grid_dims = ScalarVector3i(1);
     uint32_t m_grid_n = 1;
     AssistMode m_assist_mode;
+
+    std::vector<std::string> aov_names() const override {
+        std::vector<std::string> names;
+        for (size_t k = 0; k < m_phasor_w.size(); ++k) {
+            names.push_back("phasor" + std::to_string(k) + ".re");
+            names.push_back("phasor" + std::to_string(k) + ".im");
+        }
+        if (!m_phasor_w.empty())
+            names.push_back("phasor.total");
+        return names;
+    }
+
+    /// phasor_freqs: a contribution's scalar (the near-infrared lane in RGBN variants, else the mean of R, G, B)
+    template <typename S> Float phasor_scalar(const S &x) const {
+        auto u = unpolarized_spectrum(x);
+        if constexpr (is_rgbn_v<Spectrum>) {
+            if (m_phasor_lane >= 0)
+                return u[std::min(m_phasor_lane, 3)];
+            return (u[0] + u[1] + u[2]) * (1.f / 3.f);
+        } else {
+            return dr::mean(u);
+        }
+    }
+
+    /// phasor_freqs: add a contribution ``c`` (scalar) that has travelled ``L`` to the sums ``ph`` (Re, Im per frequency, total)
+    template <typename A> void phasor_add(A &ph, const Float &c, const Float &L, const Mask &m) const {
+        if (m_phasor_w.empty())
+            return;
+        Float cm = dr::select(m, c, 0.f);
+        for (size_t k = 0; k < m_phasor_w.size(); ++k) {
+            auto [sn, cs] = dr::sincos(m_phasor_w[k] * L);
+            ph[2 * k] += cm * cs;
+            ph[2 * k + 1] += cm * sn;
+        }
+        ph[2 * m_phasor_w.size()] += cm;
+    }
 
     MI_DECLARE_CLASS(PathNoCausticsIntegrator)
     MI_TRAVERSE_CB(Base, m_grid_meta, m_grid_pdf, m_grid_prob, m_grid_alias, m_grid_lut, m_hidden_tab, m_rt_max_depth,
