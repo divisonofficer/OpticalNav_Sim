@@ -827,6 +827,9 @@ class RobotSession:
                                    denoise=bool(denoise and spec.lit and not settled and spp >= SENSOR_DENOISE_MIN_SPP),
                                    preview=False)
             looks = [self._sensor_view(v, template, spec.polarized) for v in request["views"]]
+        if not looks:   # a sensor that renders nothing (an IMU): its reading is of the poses alone, one a moment of world time
+            look = f"t={float(request.get('time', 0.0)):.4f}"
+            return None if before is not None and not before(look) else (actor, request, [], 0, look)
         views, look = [v for v, _ in looks], looks[0][1]
         if before is not None and not before(look):
             return None

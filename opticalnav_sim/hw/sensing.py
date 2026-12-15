@@ -7,16 +7,20 @@ viewer and recordings need not know its kind:
 
 ``world.sense(actor)`` is the three in a row. Cameras (hw.cameras.CameraSpec) are sensors whose picture needs light
 (``lit``: many samples, the denoiser); ``DepthCamera`` and ``Lidar`` measure geometry: one exact ray a pixel, their
-noise added after. A new sensor subclasses ``Sensor`` and is named in configurations with hw.config.register_sensor.
+noise added after. ``Imu`` renders nothing (its ``views`` are empty): it measures the motion of the link it is on.
+``EventCamera`` renders the moments between its last reading and this one and turns them into events (hw.events).
+A new sensor subclasses ``Sensor`` and is named in configurations with hw.config.register_sensor.
 """
 from __future__ import annotations
 
+import copy
 import math
 import zlib
 from dataclasses import dataclass, field
 
 import numpy as np
 
+from . import events as event_pixels
 from .actor import Actor, Spec
 from .transform import Transform, camera_to_world, optical_pose
 
@@ -248,3 +252,351 @@ class Lidar(Sensor):
             d.rectangle((px - 1.5, py - 1.5, px + 1.5, py + 1.5), fill=c)
         d.polygon([(side / 2, side / 2 - 9), (side / 2 - 6, side / 2 + 6), (side / 2 + 6, side / 2 + 6)], fill=(63, 201, 212))
         return np.asarray(img)
+
+
+# --- motion and change: an IMU, an event camera ---------------------------------------------------------------------
+G = 9.80665   # standard gravity, m/s^2, along the world's -z
+
+
+def _seed(actor, what: str) -> int:
+    """A sensor's own draw (a turn-on bias, a threshold pattern): the same for the same actor, after a reset too."""
+    return zlib.crc32(f"{actor.name}/{what}".encode())
+
+
+def _between(m0: np.ndarray, m1: np.ndarray, a: float) -> np.ndarray:
+    """The pose a share ``a`` of the way from ``m0`` to ``m1``: the turn by slerp, the position straight."""
+    if a >= 1.0:
+        return np.array(m1, dtype=np.float64)
+    from scipy.spatial.transform import Rotation, Slerp
+    m = np.eye(4)
+    m[:3, :3] = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([m0[:3, :3], m1[:3, :3]])))([a]).as_matrix()[0]
+    m[:3, 3] = m0[:3, 3] + a * (m1[:3, 3] - m0[:3, 3])
+    return m
+
+
+@dataclass
+class ImuState:
+    """An IMU's state between readings: ``track`` (its link's last poses, ``(time, 4x4)`` at distinct times),
+    ``bias_accel`` / ``bias_gyro`` (the biases now: the turn-on bias and the random walk since; None before the first
+    reading) at ``bias_time``, ``history`` (the recent readings ``(t, accel, gyro)``, for the picture)."""
+    track: list = field(default_factory=list)
+    bias_accel: np.ndarray | None = None
+    bias_gyro: np.ndarray | None = None
+    bias_time: float = 0.0
+    history: list = field(default_factory=list)
+
+
+@dataclass
+class Imu(Sensor):
+    """An inertial measurement unit: the specific force (acceleration less gravity, m/s^2) and the angular rate (rad/s)
+    of the link it is on, both in its own frame (link ``imu``: x forward, y left, z up as mounted), one sample of its
+    output at ``rate_hz`` a reading. A level IMU at rest reads (0, 0, +9.81).
+
+    The motion is the link's world pose over world time (finite differences of its last three poses at distinct
+    times: the drive's tilt on rough ground, slip and turns are in it); before there are three, the link is taken as at
+    rest. The world moves its robots at its tick (20 Hz in the viewer): what shakes faster is not in the poses, so
+    not in the readings either; a drive played again with the world's time held (robot_record, robot_dataset) reads
+    gravity and no turn. The noise is the continuous model of IEEE 952 and Kalibr: white noise of density
+    ``*_noise`` (a sample's standard deviation is density * sqrt(rate_hz)), a bias that walks (``*_walk``: its standard
+    deviation grows as sqrt of the world time between readings), a turn-on bias drawn once per sensor (``*_bias``:
+    the standard deviation of each axis), then the range (``*_range``, 0: none) and the converter's step (``*_lsb``,
+    0: none). The biases are the actor's state (``state.bias_accel``, ``state.bias_gyro``): they drift across readings.
+    Not modelled: scale factors, misalignment, g-sensitivity of the gyroscope, temperature, the filter's delay."""
+    modality = "imu"
+    lit = False
+    rate_hz: float = 100.0
+    accel_noise: float = 0.0     # m/s^2/sqrt(Hz)
+    gyro_noise: float = 0.0      # rad/s/sqrt(Hz)
+    accel_walk: float = 0.0      # m/s^3/sqrt(Hz)
+    gyro_walk: float = 0.0       # rad/s^2/sqrt(Hz)
+    accel_bias: float = 0.0      # m/s^2
+    gyro_bias: float = 0.0       # rad/s
+    accel_range: float = 0.0     # m/s^2
+    gyro_range: float = 0.0      # rad/s
+    accel_lsb: float = 0.0       # m/s^2
+    gyro_lsb: float = 0.0        # rad/s
+    max_gap_s: float = 0.25      # poses farther apart make no derivative: an IMU not read for a while starts at rest
+    body_mm: tuple = (25.0, 20.0, 3.0)   # a breakout board (drawn only when ``drawn``: an IMU is usually inside something)
+    drawn: bool = False
+    model: str = "IMU"
+    note: str = ""
+
+    HISTORY_S = 5.0   # seconds of readings the picture shows
+
+    def __post_init__(self):
+        if not self.rate_hz > 0.0:
+            raise ValueError("an IMU's rate_hz is its output data rate (its noise per sample follows from it): > 0")
+
+    def make_state(self):
+        return ImuState()
+
+    def link_frames(self, state) -> dict:
+        return {"imu": np.eye(4)}
+
+    def visuals(self) -> dict:
+        from .robots import Visual
+        if not self.drawn:
+            return {}
+        w, d, h = (v / 1000.0 for v in self.body_mm)
+        return {"imu": [Visual("box", (w, d, h), Transform((0.0, 0.0, -h / 2.0)), ("plastic", (0.05, 0.25, 0.12), 0.4))]}
+
+    def request(self, world, actor, spp=None, **options) -> dict:
+        """Nothing to render: the link's pose now joins its track."""
+        t, m = float(world.time), np.array(actor.link_matrix("imu"), dtype=np.float64)
+        track = actor.state.track
+        if track and t < track[-1][0] - 1e-9:   # time went back (a drive played again): from here on
+            track.clear()
+        if track and t <= track[-1][0] + 1e-9:
+            track[-1] = (t, m)
+        else:
+            track.append((t, m))
+        cut = len(track) - 1
+        while cut > 0 and track[cut][0] - track[cut - 1][0] <= self.max_gap_s:
+            cut -= 1
+        del track[:max(cut, len(track) - 3)]
+        return {"views": [], "time": t, "pose": m, "track": [(a, b.copy()) for a, b in track]}
+
+    @staticmethod
+    def motion(track: list) -> tuple[np.ndarray, np.ndarray]:
+        """(specific force, angular rate) in the frame of the last pose of ``track``: the acceleration is the second
+        difference of the last three positions (at uneven times), the rate the turn between the last two."""
+        t2, m2 = track[-1]
+        r2 = m2[:3, :3]
+        accel, gyro = np.zeros(3), np.zeros(3)
+        if len(track) >= 2:
+            from scipy.spatial.transform import Rotation
+            t1, m1 = track[-2]
+            gyro = Rotation.from_matrix(m1[:3, :3].T @ r2).as_rotvec() / (t2 - t1)
+            if len(track) >= 3:
+                t0, m0 = track[-3]
+                p0, p1, p2 = m0[:3, 3], m1[:3, 3], m2[:3, 3]
+                accel = 2.0 * ((p2 - p1) / (t2 - t1) - (p1 - p0) / (t1 - t0)) / (t2 - t0)
+        return r2.T @ (accel + np.array([0.0, 0.0, G])), gyro
+
+    @staticmethod
+    def _digital(x: np.ndarray, full: float, lsb: float) -> np.ndarray:
+        if full > 0.0:
+            x = np.clip(x, -full, full)
+        if lsb > 0.0:
+            x = np.rint(x / lsb) * lsb
+        return x
+
+    def read(self, world, actor, request, outs) -> Reading:
+        st, t = actor.state, float(request["time"])
+        f_true, w_true = self.motion(request["track"])
+        if st.bias_accel is None:   # the turn-on bias: once per sensor
+            first = np.random.default_rng(_seed(actor, "bias"))
+            st.bias_accel, st.bias_gyro, st.bias_time = first.normal(0.0, 1.0, 3) * self.accel_bias, first.normal(0.0, 1.0, 3) * self.gyro_bias, t
+        step = t - st.bias_time
+        if step > 0.0:              # the random walk since the last reading
+            walk = np.random.default_rng(_seed(actor, f"walk/{t:.4f}"))
+            st.bias_accel = st.bias_accel + self.accel_walk * math.sqrt(step) * walk.standard_normal(3)
+            st.bias_gyro = st.bias_gyro + self.gyro_walk * math.sqrt(step) * walk.standard_normal(3)
+        st.bias_time = t
+        rng, root = _rng(actor, request), math.sqrt(self.rate_hz)
+        accel = self._digital(f_true + st.bias_accel + self.accel_noise * root * rng.standard_normal(3), self.accel_range, self.accel_lsb)
+        gyro = self._digital(w_true + st.bias_gyro + self.gyro_noise * root * rng.standard_normal(3), self.gyro_range, self.gyro_lsb)
+        st.history = [h for h in st.history if t - self.HISTORY_S <= h[0] < t] + [(t, accel.copy(), gyro.copy())]
+        return Reading(actor.name, self.modality, t, request["pose"],
+                       {"accel": accel, "gyro": gyro, "t": t, "bias_accel": st.bias_accel.copy(), "bias_gyro": st.bias_gyro.copy(),
+                        "accel_true": f_true, "gyro_true": w_true}, self._picture(st.history),
+                       {"model": self.model, "rate": f"{self.rate_hz:g} Hz",
+                        "accel": " ".join(f"{v:+.2f}" for v in accel) + " m/s²",
+                        "gyro": " ".join(f"{v:+.1f}" for v in np.degrees(gyro)) + " °/s"})
+
+    def snapshot(self, state):
+        return copy.deepcopy(state)
+
+    def restore(self, state, snap) -> None:
+        state.__dict__.update(copy.deepcopy(snap).__dict__)
+
+    def _picture(self, history: list, width: int = 480, height: int = 270) -> np.ndarray:
+        """The last HISTORY_S seconds as two strips: specific force (m/s^2) above, angular rate (degrees/s) below; x
+        red, y green, z blue; each strip's scale is its largest value."""
+        from PIL import Image, ImageDraw
+        img = Image.new("RGB", (width, height), (8, 11, 13))
+        d = ImageDraw.Draw(img)
+        now = history[-1][0] if history else 0.0
+        ts = np.array([h[0] for h in history])
+        x = (width - 1) - (now - ts) / self.HISTORY_S * (width - 1)
+        for k, (name, unit, values) in enumerate((("accel", "m/s^2", np.array([h[1] for h in history]).reshape(-1, 3)),     # PIL's own font:
+                                                  ("gyro", "deg/s", np.degrees(np.array([h[2] for h in history]).reshape(-1, 3))))):   # ASCII
+            top, bottom = k * height / 2 + 16, (k + 1) * height / 2 - 4
+            mid, span = (top + bottom) / 2.0, max(1.0, float(np.abs(values).max()) if len(values) else 1.0) * 1.1
+            d.line([(0, mid), (width, mid)], fill=(32, 41, 46))
+            for axis, color in enumerate(((230, 85, 70), (95, 200, 110), (85, 145, 240))):
+                y = mid - values[:, axis] / span * (bottom - top) / 2.0
+                if len(y) >= 2:
+                    d.line(list(zip(x.tolist(), y.tolist())), fill=color, width=1)
+            d.text((4, top - 14), f"{name}  ±{span:.3g} {unit}", fill=(160, 170, 175))
+        return np.asarray(img)
+
+
+def BoschBMI270(**kw) -> Imu:
+    """Bosch BMI270: the IMU of the OAK-D Pro on the TurtleBot 4. Luxonis' product page names a BNO086, its spec sheet
+    a BNO085, and says most of the cameras made from Q2 2021 to Q2 2023 carry a BMI270 instead (supply)
+    (https://docs.luxonis.com/hardware/products/OAK-D%20Pro,
+    https://cdn.shopify.com/s/files/1/0630/8950/8583/files/OAK-D-PRO_Spec_Sheet.pdf); the BNO08x's datasheets publish
+    no raw noise densities, the BMI270's does.
+
+    From its datasheet (BST-BMI270-DS000-08, rev 1.6,
+    https://www.bosch-sensortec.com/media/boschsensortec/downloads/datasheets/bst-bmi270-ds000.pdf): accelerometer
+    noise 0.16 mg/sqrt(Hz) (normal mode, +-8 g), gyroscope 0.007 dps/sqrt(Hz) (performance mode; 0.010 in normal
+    mode), zero-g offset +-20 mg and zero-rate offset +-0.5 dps (soldered, over its life), 16 bits. Assumptions: the
+    gyroscope in performance mode (the mode DepthAI sets is not published); the offsets' typical values taken as one
+    standard deviation; the ranges (+-8 g, +-2000 dps: the datasheet's noise conditions; DepthAI's setting is not
+    published) and so the steps; 100 Hz (DepthAI offers 25 to 250 Hz,
+    https://docs.luxonis.com/hardware/platform/sensors/imu/bmi270); the bias random walks, which Bosch does not publish:
+    a stand-in, VINS-Mono's values for the EuRoC dataset's IMU (an ADIS16448; acc_w 4e-5, gyr_w 2e-6,
+    https://github.com/HKUST-Aerial-Robotics/VINS-Mono/blob/master/config/euroc/euroc_config.yaml)."""
+    dps = math.radians(1.0)
+    numbers = dict(rate_hz=100.0, accel_noise=160e-6 * G, gyro_noise=0.007 * dps, accel_walk=4e-5, gyro_walk=2e-6,
+                   accel_bias=20e-3 * G, gyro_bias=0.5 * dps, accel_range=8.0 * G, gyro_range=2000.0 * dps,
+                   accel_lsb=8.0 * G / 32768.0, gyro_lsb=2000.0 * dps / 32768.0, model="Bosch BMI270",
+                   note="noise densities and offsets from the datasheet; ranges, rate and bias random walks are assumptions")
+    return Imu(**{**numbers, **kw})
+
+
+@dataclass
+class EventCameraState:
+    """An event camera's state between readings: ``track`` (``(time, 4x4)`` of its last request: where the next one's
+    views start from) and ``pixels`` (hw.events.EventState: the reference levels, the last events, the thresholds)."""
+    track: tuple | None = None
+    pixels: object = None
+
+
+@dataclass
+class EventCamera(Sensor):
+    """An event camera (DVS): each pixel reports when the log of its light has changed by a threshold since its last
+    report (hw.events). Between its last reading and this one it renders the camera at K poses along the way (the turn
+    by slerp, the position straight; K as many as the apparent motion is long in pixels over ``subframe_px``, at a
+    surface 2 m away, a power of two up to ``max_subframes``), as one request of consecutive views of one size and samples (the server
+    renders them in one call), and runs the pixels over them from the last reading's image. A pinhole of ``hfov_deg``
+    (no distortion), ``render_scale`` of the sensor's pixels. Link ``camera`` (x along the axis), ``optical``.
+
+    ``spp``, ``denoise`` and the seed are the sensor's own (a viewer's samples do not apply): every view of it renders
+    with one seed, so a still scene renders the same and makes no event (if the server's render, denoiser included, is
+    the same for the same seed: checked here only against a stand-in server); the render's noise moving with the camera
+    does (fewer when denoised, more at fewer samples). The world's time must move between readings: a drive played
+    again with the time held (robot_record, robot_dataset) makes none. ``lit`` is False on purpose: it is never accumulated at rest (passes of
+    other seeds, as a camera's clean picture is made, would be changes, and events). A reading's data: ``events`` (a
+    structured array: t float64 s, x, y uint16, p int8 +-1; time sorted, from ``t0`` to ``t1`` plus the pixel's
+    latency), ``count_on``, ``count_off``; its picture the interval's events on white, ON red, OFF blue. The first
+    reading (and one after more than ``max_gap_s``) only sets the reference. Not modelled: the lens's distortion and
+    blur, the robot's bodies moving within an interval (drawn where they are at its end), flicker."""
+    modality = "events"
+    lit = False
+    width: int = 1280
+    height: int = 720
+    hfov_deg: float = 41.4
+    render_scale: float = 0.25
+    pixel: event_pixels.EventSpec = event_pixels.IMX636
+    spp: int = 16
+    denoise: bool = True
+    max_subframes: int = 8
+    subframe_px: float = 1.5
+    max_gap_s: float = 2.0                   # readings farther apart: the reference starts again (a viewer's frames come at 1 to 5 a second)
+    body_mm: tuple = (30.0, 30.0, 36.0)      # width, height, length of the housing (drawn behind the lens)
+    lens_mm: tuple = (30.0, 30.0)            # diameter, length of the lens (an estimate)
+    drawn: bool = True
+    model: str = "event camera"
+
+    def make_state(self):
+        return EventCameraState()
+
+    def link_frames(self, state) -> dict:
+        from .transform import BODY_TO_OPTICAL
+        return {"camera": np.eye(4), "optical": BODY_TO_OPTICAL.copy()}
+
+    def image_size(self) -> tuple[int, int]:
+        w = max(16, 2 * round(self.width * self.render_scale / 2))
+        return w, max(16, 2 * round(w * self.height / self.width / 2))
+
+    def focal_px(self, width: int) -> float:
+        return width / 2.0 / math.tan(math.radians(self.hfov_deg) / 2.0)
+
+    def visuals(self) -> dict:
+        from .robots import Visual
+        if not self.drawn:
+            return {}
+        d, length = (v / 1000.0 for v in self.lens_mm)
+        w, h, body = (v / 1000.0 for v in self.body_mm)
+        black, grey = ("plastic", (0.02, 0.02, 0.02), 0.3), ("metal", (0.25, 0.25, 0.27), 0.35)
+        return {"camera": [
+            Visual("cylinder", (d / 2.0, length), Transform((-0.002 - length / 2.0, 0.0, 0.0), (0.0, 0.0, 90.0)), black),
+            Visual("box", (body, w, h), Transform((-0.002 - length - body / 2.0, 0.0, 0.0)), grey)]}
+
+    def subframes(self, m0: np.ndarray, m1: np.ndarray, width: int) -> int:
+        """How many views from ``m0`` to ``m1``: the apparent motion in pixels (the turn, and the move at a surface 2 m
+        away) over ``subframe_px``, rounded up to a power of two (1, 2, 4, 8 ...), at most ``max_subframes``."""
+        from scipy.spatial.transform import Rotation
+        turn = float(np.linalg.norm(Rotation.from_matrix(m0[:3, :3].T @ m1[:3, :3]).as_rotvec()))
+        px = self.focal_px(width) * (turn + float(np.linalg.norm(m1[:3, 3] - m0[:3, 3])) / 2.0)
+        k = 1
+        while k < self.max_subframes and k < math.ceil(px / self.subframe_px):   # a power of two: few batch sizes on the server
+            k *= 2
+        return min(k, max(1, self.max_subframes))
+
+    def request(self, world, actor, spp=None, **options) -> dict:
+        st = actor.state
+        m1, t1 = np.array(actor.link_matrix("camera"), dtype=np.float64), float(world.time)
+        w, h = self.image_size()
+        poses, times = [m1], [t1]
+        if st.track is not None and 0.0 < t1 - st.track[0] <= self.max_gap_s:
+            t0, m0 = st.track
+            k = self.subframes(m0, m1, w)
+            poses = [_between(m0, m1, (j + 1) / k) for j in range(k)]
+            times = [t0 + (t1 - t0) * (j + 1) / k for j in range(k)]
+        st.track = (t1, m1)
+        view = {"mode": "polar", **options, "scan": world.scene, "variant": world.variant, "seed": _seed(actor, "render") % 1000003,
+                "spp": int(self.spp), "denoise": bool(self.denoise), "preview": False, "width": int(w), "height": int(h),
+                "hfov_deg": float(self.hfov_deg)}
+        bodies = world.bodies()
+        if bodies:
+            view["bodies"] = bodies
+        objects = getattr(world, "objects_view", None)
+        if objects:
+            view["objects"] = objects
+        views = [dict(view, camera_to_world=camera_to_world(m)) for m in poses]
+        return {"views": views, "times": times, "time": t1, "pose": optical_pose(m1)}
+
+    @staticmethod
+    def luminance(out: dict) -> np.ndarray:
+        """A render's linear luminance (H x W): of ``s0`` (polarized) or ``radiance``."""
+        from ..stokes import LUMA
+        image = np.asarray(out["s0"] if "s0" in out else out["radiance"], dtype=np.float64)
+        return np.maximum(image[..., :3] @ LUMA.astype(np.float64), 0.0)
+
+    def read(self, world, actor, request, outs) -> Reading:
+        st, t1 = actor.state, float(request["time"])
+        light = [self.luminance(o) for o in outs]
+        px = st.pixels
+        if px is None or px.shape != light[-1].shape or t1 - px.time > self.max_gap_s or t1 < px.time - 1e-9:
+            st.pixels = event_pixels.start(light[-1], request["times"][-1], self.pixel, _seed(actor, "pixels"))
+            ev, t0 = np.zeros(0, event_pixels.EVENT), t1
+        else:
+            t0 = min(px.time, t1)
+            ev, st.pixels = event_pixels.emulate(light, request["times"], px, self.pixel, _rng(actor, request))
+        h, w = light[-1].shape
+        on = int((ev["p"] > 0).sum())
+        rate = f"{len(ev) / (t1 - t0) / 1e6:.3f} Mev/s" if t1 > t0 else "-"
+        return Reading(actor.name, self.modality, t1, request["pose"],
+                       {"events": ev, "t0": t0, "t1": t1, "count_on": on, "count_off": len(ev) - on, "width": w, "height": h},
+                       event_pixels.picture(ev, w, h),
+                       {"model": self.model, "size": f"{w}x{h}", "events": f"{len(ev)} (ON {on}, OFF {len(ev) - on})", "rate": rate,
+                        "views": str(len(outs))})
+
+    def snapshot(self, state):
+        return copy.deepcopy(state)
+
+    def restore(self, state, snap) -> None:
+        state.__dict__.update(copy.deepcopy(snap).__dict__)
+
+
+def PropheseeEVK4(**kw) -> EventCamera:
+    """Prophesee EVK4 HD (Sony IMX636: 1280 x 720, 4.86 um pixels) with its 8 mm lens (H-FOV 41.4 degrees), housing 30 x
+    30 x 36 mm: its camera manual (rev 1.1,
+    https://prophesee.ai/wp-content/uploads/2023/01/EVK4-HD-Prophesee-Evaluation-Kit-Camera-Manual-1.1.pdf). The pixel:
+    hw.events.IMX636 (its published and assumed numbers there)."""
+    return EventCamera(**{**dict(width=1280, height=720, hfov_deg=41.4, pixel=event_pixels.IMX636, body_mm=(30.0, 30.0, 36.0),
+                                 model="Prophesee EVK4 HD"), **kw})

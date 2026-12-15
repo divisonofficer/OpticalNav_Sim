@@ -616,6 +616,42 @@ register_sensor("lidar", _plain(sensing.Lidar))
 register_sensor("ouster", _plain(ouster.OusterLidar))
 register_part("arm", _plain(arm.MjcfArm))
 
+IMUS = {"bmi270": sensing.BoschBMI270, "ideal": sensing.Imu}                     # model -> (**params) -> sensing.Imu
+EVENT_CAMERAS = {"evk4": sensing.PropheseeEVK4, "ideal": sensing.EventCamera}    # model -> (**params) -> sensing.EventCamera
+
+
+def _imu(cfg: RobotConfig, entry: dict) -> Spec:
+    """An IMU: a ``model`` of IMUS (default ``bmi270``, the OAK-D Pro's) with its ``params`` over the model's numbers."""
+    where = f"{cfg.name}.{entry.get('name')}"
+    model = str(entry.get("model") or "bmi270")
+    if model not in IMUS:
+        raise ValueError(f"{where}: no IMU model {model!r} (have: {', '.join(sorted(IMUS))})")
+    return IMUS[model](**_params(sensing.Imu, entry, where))
+
+
+def _event_camera(cfg: RobotConfig, entry: dict) -> Spec:
+    """An event camera: a ``model`` of EVENT_CAMERAS (default ``evk4``) with its ``params``; ``pixel``: numbers of
+    hw.events.EventSpec over the model's pixel (``{contrast_on: 0.3, leak_hz: 0}``)."""
+    import dataclasses
+
+    from . import events
+    where = f"{cfg.name}.{entry.get('name')}"
+    model = str(entry.get("model") or "evk4")
+    if model not in EVENT_CAMERAS:
+        raise ValueError(f"{where}: no event camera model {model!r} (have: {', '.join(sorted(EVENT_CAMERAS))})")
+    kw = _params(sensing.EventCamera, entry, where)
+    if "pixel" in kw:
+        raise ValueError(f"{where}: the pixel's numbers are the part's own key (pixel: {{...}}), not a param")
+    spec = EVENT_CAMERAS[model](**kw)
+    if entry.get("pixel") is not None:
+        _known(entry["pixel"], [f.name for f in dataclasses.fields(events.EventSpec)], f"{where}.pixel")
+        spec.pixel = dataclasses.replace(spec.pixel, **entry["pixel"])
+    return spec
+
+
+register_sensor("imu", _imu, ("model",))
+register_sensor("event", _event_camera, ("model", "pixel"))
+
 
 def _oak_d_pro_rgb(**kw):
     """The colour camera of a Luxonis OAK-D Pro (Sony IMX378, 12 MP, HFOV 69 degrees: its spec sheet). The sensor's

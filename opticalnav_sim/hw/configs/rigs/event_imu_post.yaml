@@ -1,0 +1,18 @@
+# An event camera and an IMU on a post: a visual-inertial pair for fast motion. The camera is a Prophesee EVK4 HD (Sony
+# IMX636, its 8 mm lens), the IMU a Bosch BMI270 (the one in the OAK-D Pro) on the camera bar under it. Their numbers,
+# their sources and what is assumed: hw/events.py (IMX636) and hw/sensing.py (BoschBMI270). Where they stand on the
+# post, and the mass, are estimates.
+kind: rig
+label: 이벤트 카메라 + IMU
+description: 20 mm 프로파일 기둥 0.2 m, Prophesee EVK4 HD(이벤트 카메라), Bosch BMI270(IMU)
+mass: 0.5
+parts:
+  - name: post
+    type: frame
+    params:
+      profile: 0.02
+      bars: [{from: [0.0, 0.0, 0.0], to: [0.0, 0.0, 0.2]}]
+      plates: [{size: [0.08, 0.08, 0.004], at: [0.0, 0.0, 0.002]}]
+      points: {top: {xyz: [0.0, 0.0, 0.2]}}
+  - {name: events, type: event, model: evk4, label: 이벤트 카메라, parent: post, link: top, mount: {xyz: [0.07, 0.0, 0.02]}}
+  - {name: imu, type: imu, model: bmi270, label: IMU, parent: post, link: top, mount: {xyz: [0.03, 0.0, 0.002]}}

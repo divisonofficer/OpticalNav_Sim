@@ -300,9 +300,10 @@ class SimWorld(World):
         return self.expose(camera, request, self.client.render([request["view"]], "float32")[0], exposure_s, gain_db, noise, binning)
 
     def sense(self, actor: Actor, **quality):
-        """A measurement of any sensor now (hw.sensing.Reading): its request, the render, its reading."""
+        """A measurement of any sensor now (hw.sensing.Reading): its request, the render, its reading. A sensor with no
+        views (an IMU) renders nothing."""
         request = actor.spec.request(self, actor, **quality)
-        return actor.spec.read(self, actor, request, self.client.render(request["views"], "float32"))
+        return actor.spec.read(self, actor, request, self.client.render(request["views"], "float32") if request["views"] else [])
 
     def expose(self, camera: Actor, request: dict, out: dict, exposure_s: float | None = None, gain_db: float | None = None,
                noise: bool = True, binning: bool = False) -> tuple:
