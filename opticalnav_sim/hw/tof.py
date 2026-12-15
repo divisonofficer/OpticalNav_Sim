@@ -112,14 +112,15 @@ class ToFCamera(DepthCamera):
     freqs_hz: tuple = ()
     taps_k: int = 4
     contrast: float = 0.8              # demodulation contrast
-    signal_e_1m: float = 20000.0       # e- a white Lambertian surface head-on at 1 m gives (all taps; estimate)
+    signal_e_1m: float = 60000.0       # e- a white Lambertian surface head-on at 1 m gives (all taps; estimate: a grey 0.1
+                                       # wall at 8 m still reads, as a Helios2 in its 8.3 m mode does; white saturates under ~1 m)
     ambient: bool = True               # near-infrared ambient light rendered (bands "nir")
     ambient_e: float = 4000.0          # e- per unit of rendered near-infrared radiance (estimate; band-pass filtered)
     ambient_spp: int = 16
     full_well_e: float = 50000.0
     read_noise_e: float = 10.0
     adc_bits: int = 12
-    min_amplitude_e: float = 60.0      # the confidence threshold: dimmer pixels are invalid
+    min_amplitude_e: float = 15.0      # the confidence threshold: dimmer pixels are invalid
     subpixels: int = 2                 # rays a pixel side (flying pixels at edges)
     body_mm: tuple = (60.0, 60.0, 77.0)
     model: str = "LUCID Helios2 (Sony IMX556)"

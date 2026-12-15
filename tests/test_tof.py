@@ -64,7 +64,7 @@ def test_noise_grows_with_distance():
     c = ToFCamera(subpixels=1, ambient=False, width=64, height=64, hfov_deg=10.0, range_m=(0.1, 20.0), mode="1.25m")
     rng = np.random.default_rng(0)
     sd = []
-    for d in (0.8, 1.2):      # (0.5 m saturates the default full well)
+    for d in (1.5, 2.5):      # (a white wall under ~1 m saturates the default full well)
         lid = np.zeros((64, 64, 6), np.float32)
         lid[..., 0], lid[..., 1] = d, 1.0
         sd.append(float(c.simulate(lid, None, rng)["range"].std()))
