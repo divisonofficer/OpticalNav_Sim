@@ -453,3 +453,17 @@ def test_reprojection_carries_the_last_image_and_takes_what_changed():
     moved = np.where(depth < 2.0, 1.0, depth)                             # the panel came nearer: its surface is new
     _, kept = events.reproject((one, depth, _pose()), (two, moved, _pose()), [_pose()], [1.0], 50.0, history=0.75)
     assert np.allclose(kept[depth < 2.0], two[depth < 2.0]) and np.allclose(kept[depth > 2.0], (0.75 * one + 0.25 * two)[depth > 2.0])
+
+
+def test_viewer_keeps_what_a_sensor_asks_of_the_renderer():
+    """The viewer's sensor view adds the editor's look and mode but keeps a sensor's own depth, band and renderer (the
+    reprojecting event camera needs depth; a NIR camera its band; a LiDAR its renderer)."""
+    from types import SimpleNamespace
+    from opticalnav_sim import robot_view
+    session = SimpleNamespace(scene="s", camera_mode=lambda polarized: "rgb")
+    ev, _ = robot_view.RobotSession._sensor_view(session, {"depth": True, "spp": 64}, None)
+    assert ev["depth"] is True and ev["renderer"] == "path" and ev["bands"] == "rgb" and ev["mode"] == "rgb"
+    nir, _ = robot_view.RobotSession._sensor_view(session, {"bands": "nir"}, {"scan": "s", "lights": 0.5})
+    assert nir["bands"] == "nir" and nir["lights"] == 0.5 and nir["depth"] is False
+    lidar, _ = robot_view.RobotSession._sensor_view(session, {"renderer": "lidar"}, None)
+    assert lidar["renderer"] == "lidar"

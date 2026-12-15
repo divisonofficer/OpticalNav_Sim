@@ -628,9 +628,11 @@ class RobotSession:
                 if k in template:
                     view[k] = template[k]
         view["mode"] = self.camera_mode(polarized)
-        view["bands"] = "rgb"
-        if view.get("renderer") not in ("depth", "lidar"):   # geometry sensors keep their own renderer
-            view["renderer"], view["depth"] = "path", False
+        # what the sensor asked for stays (an event camera's depth, a NIR camera's band, a LiDAR's renderer); the rest
+        # gets the defaults (the editor's look never carries these)
+        view.setdefault("bands", "rgb")
+        view.setdefault("renderer", "path")
+        view.setdefault("depth", False)
         return view, json.dumps({k: view.get(k) for k in (*LOOK, "mode")}, sort_keys=True, default=str)
 
     def camera_mode(self, polarized: bool) -> str:
