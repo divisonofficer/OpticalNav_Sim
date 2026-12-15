@@ -138,6 +138,26 @@
   - 실제 촬영과 비교한 검증이 없습니다.
   - 서버 하나가 요청을 한 번에 하나씩 처리합니다.
 
+### 2.4 VisionSIM (센서 에뮬레이터, 2026-12-15 추가)
+
+Wision Lab(UW–Madison, CMU, Portland State)의 VisionSIM은 CoRL 2026 논문입니다 [81][82]. 코드는 GPL-3.0입니다 [83]. 실사 렌더와 센서 에뮬레이션을 분리하는 구조입니다. Blender로 정답 프레임을 렌더하고 [82][84], 모달리티마다 물리 측정 모델을 씌웁니다.
+
+| 항목 | VisionSIM | 우리 |
+|---|---|---|
+| 렌더러 | Blender(Cycles 여부 명시 없음), RPC 서버 [84] | Mitsuba 3 경로 추적 |
+| 정답 라벨 | 깊이, 노멀, 광류(정·역), 분할, 재질, 포인트 맵, 직접·간접 조명, 알베도, 자세, 온도 [82] | 깊이(노멀·알베도는 내부만) |
+| RGB 센서 | 샷·읽기 잡음, 포화, 양자화, ISP, 모션 블러, 노출·게인 [82] | 같은 항목 + 자동 노출, 렌즈 왜곡, 편광 모자이크 |
+| 그 밖의 센서 | 고속 카메라, 스테레오, IMU, 수동 단일광자, SPAD dToF, iToF, 이벤트, 열화상(LWIR) [82] | NIR, 편광, Ouster LiDAR |
+| 시간 효과 | 고유 프레임률로 렌더하고 RIFE로 보간해 고속 하위 프레임 생성 [82][84] | 노출 동안 포즈 2–16개 |
+| 데이터 | 실내 100장면, 정답 뷰 48만, 센서 8종(문서에는 "곧 공개") [84] | 수십 장면 |
+| 로봇·행동 | 개루프 지각 평가, 행동 공간 없음 [82] | 이산 그래프, 연속 로봇 |
+| sim-to-real | 센서 단위 비교: 열화상(FLIR Boson), iToF(Chronoptics), 이벤트(Prophesee EVK4), SPAD, dToF 디지털 트윈 [82]. **수치는 논문 뒷부분 요약에서만 봐서 미확인** | 없음 |
+
+읽히는 것:
+- 모달리티 폭은 VisionSIM이 가장 넓습니다.
+- 편광, NIR, 조명 시나리오, VLN·로봇 연동은 우리에게만 있습니다.
+- VisionSIM은 센서마다 실제 장비와 비교해 검증했습니다. 우리에게 없는 것이 바로 이 검증입니다.
+
 ---
 
 ## 3. 비교 기준 제안
@@ -472,3 +492,9 @@ VLN·체화 AI
 78. Kondo et al., "Accurate Polarimetric BRDF for Real Polarization Scene Rendering," ECCV 2020. https://www.ecva.net/papers/eccv_2020/papers_ECCV/papers/123640222.pdf
 79. Baek et al., "Simultaneous Acquisition of Polarimetric SVBRDF and Normals," ACM TOG (SIGGRAPH Asia) 2018. https://vclab.kaist.ac.kr/siggraphasia2018p2/
 80. (1차 출처 아님) Genesis 속도 재현 블로그. https://stoneztao.substack.com/p/the-new-hyped-genesis-simulator-is
+
+VisionSIM
+81. VisionSIM 프로젝트 페이지(Wision Lab). https://wisionlab.com/project/visionsim/
+82. Jungerman et al., "VisionSIM: Beyond Idealized Sensors — A Multi-Modal Simulator for Robot Perception," CoRL 2026, arXiv:2611.08368. https://arxiv.org/abs/2611.08368
+83. VisionSIM GitHub. https://github.com/WISION-Lab/visionsim
+84. VisionSIM 문서. https://visionsim.readthedocs.io/en/latest/
