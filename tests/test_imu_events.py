@@ -493,3 +493,97 @@ def test_event_camera_start_moves_only_when_a_reading_is_read():
     world.tick(); base.set_pose(Transform((0.0, 0.0, 0.0), (0.0, 0.0, 4.0)))
     req = cam.spec.request(world, cam)
     assert req["times"][0] > start[0] and len(req["views"]) >= len(dropped["views"])   # the interval runs from the last read
+
+
+# --- an IMU from poses recorded at uneven times (hw.imu_spline), the photoreceptor's low-pass (events.EventSpec.cutoff_hz) ---
+def _rot_pose(rot, pos=(0.0, 0.0, 0.0)):
+    m = np.eye(4)
+    m[:3, :3], m[:3, 3] = rot, pos
+    return m
+
+
+def test_imu_from_poses_matches_the_analytic_motion():
+    from scipy.spatial.transform import Rotation as R
+    from opticalnav_sim.hw.imu_spline import imu_from_poses
+    t = np.sort(np.random.default_rng(0).uniform(0, 2, 120))   # uneven times
+    t[0], t[-1] = 0.0, 2.0
+    pose = lambda s: _rot_pose(R.from_euler("ZX", [0.5 * s, 1.5 * s]).as_matrix(), (0.3 * math.sin(3 * s), 0.0, 0.0))
+    q = np.array([0.5, 1.0, 1.5])
+    f, w = imu_from_poses(t, np.stack([pose(s) for s in t]), q)
+    acc = np.stack([-2.7 * np.sin(3 * q), 0 * q, 0 * q], 1) + [0, 0, G]
+    want_f = np.stack([R.from_euler("ZX", [0.5 * s, 1.5 * s]).inv().apply(a) for s, a in zip(q, acc)])
+    rate = lambda b: np.array([1.5, 0.5 * math.sin(b), 0.5 * math.cos(b)])   # the intrinsic Z then X turn, in the body frame
+    assert np.allclose(f, want_f, atol=0.05)
+    assert np.allclose(w, [rate(1.5 * s) for s in q], atol=0.01)
+
+
+def test_imu_from_poses_at_rest_and_bad_input():
+    from opticalnav_sim.hw.imu_spline import imu_from_poses
+    t = np.linspace(0, 1, 10)
+    f, w = imu_from_poses(t, np.stack([np.eye(4)] * 10), np.array([0.2, 0.9]))
+    assert np.allclose(f, (0, 0, G)) and np.allclose(w, 0)
+    with pytest.raises(ValueError):
+        imu_from_poses(t[:2], np.stack([np.eye(4)] * 2), [0.5])
+    with pytest.raises(ValueError):
+        imu_from_poses(t, np.stack([np.eye(4)] * 10), [1.5])
+
+
+def test_read_series_rate_noise_and_bias_carry_on():
+    world, base = _world()
+    imu = world.spawn(sensing.Imu(rate_hz=200.0, accel_noise=0.02, gyro_noise=0.002, accel_walk=0.001, gyro_walk=1e-4,
+                                  accel_bias=0.05, gyro_bias=0.005), attach_to=base)
+    t = np.linspace(0, 1, 21)
+    out = imu.spec.read_series(imu, t, np.stack([np.eye(4)] * 21))
+    assert len(out["t"]) == 201 and np.isclose(out["t"][1] - out["t"][0], 0.005)
+    assert np.allclose(out["accel_true"], (0, 0, G)) and np.allclose(out["gyro_true"], 0)
+    err = out["accel"] - out["accel_true"] - out["bias_accel"]
+    assert abs(err.std() - 0.02 * math.sqrt(200.0)) < 0.03          # the white noise per sample: density * sqrt(rate)
+    assert np.allclose(imu.state.bias_accel, out["bias_accel"][-1])  # the biases carry on past the series
+    again = imu.spec.read_series(imu, t, np.stack([np.eye(4)] * 21))
+    assert np.allclose(again["bias_accel"][0], out["bias_accel"][-1] + 0.0, atol=0.01)
+
+
+def _event_run(spec, seed=9):
+    rng = np.random.default_rng(5)
+    imgs = [np.exp(rng.normal(-1, 1, (12, 16))) for _ in range(6)]
+    ts = [0.01 * i for i in range(6)]
+    st = events.start(imgs[0], ts[0], spec, seed=3)
+    return events.emulate(imgs[1:], ts[1:], st, spec, np.random.default_rng(seed))
+
+
+def test_cutoff_zero_is_the_emulator_as_it_was():
+    """Bit for bit: a hash of the events and the final references, made before the low-pass was written."""
+    import hashlib
+    spec = events.EventSpec(contrast_on=0.2, contrast_off=0.25, mismatch=0.1, refractory_s=1e-3, latency_s=1e-4, leak_hz=0.5,
+                            shot_noise_hz=2.0, shot_noise_white_hz=0.5)
+    ev, st = _event_run(spec)
+    assert len(ev) == 3531
+    assert hashlib.sha1(ev.tobytes()).hexdigest() == "47111ccdb323116519062f3cd483716cb8d0cb04"
+    assert hashlib.sha1(st.ref.tobytes()).hexdigest() == "d6ea8be9c0176318252a6baff95eb80b1031c4b1"
+    assert st.raw is None   # the filter's state is not touched
+    ev2, _ = _event_run(dataclasses.replace(spec, cutoff_hz=0.0, cutoff_dark_hz=3.0, cutoff_steps=2))
+    assert ev2.tobytes() == ev.tobytes()
+
+
+def test_lowpass_step_response_is_the_first_order_one():
+    spec = events.EventSpec(cutoff_hz=100.0, white=1.0, eps=1e-4)
+    x0, x1 = np.full((1, 1), -1.0), np.full((1, 1), -1.0)          # a constant input (log intensity)
+    y0 = np.full((1, 1), -2.0)                                      # the filter starts a unit below it
+    tau = 1.0 / (2 * math.pi * 100.0)                               # cutoff_dark_hz None: the same 100 Hz at every light
+    ys = events.lowpass_log(x0, x1, y0, dt=tau, spec=spec, n=1)[-1, 0, 0]
+    assert ys == pytest.approx(-1.0 - math.exp(-1.0), abs=1e-9)    # one time constant: 63 % of the way
+
+
+def test_lowpass_dark_is_slower_and_delays_the_events():
+    base = events.EventSpec(contrast_on=0.3, contrast_off=0.3, cutoff_hz=2000.0, cutoff_dark_hz=100.0, white=1.0, eps=1e-4)
+    dark, bright = np.full((1, 1), 2e-3), np.full((1, 1), 0.8)
+    times = {}
+    for name, level in (("dark", dark), ("bright", bright)):
+        st = events.start(level, 0.0, base, seed=0)
+        ev, _ = events.emulate([level * 4.0], [1e-3], st, base)       # the light x4 in 1 ms
+        ev0, _ = events.emulate([level * 4.0], [1e-3], events.start(level, 0.0, dataclasses.replace(base, cutoff_hz=0.0), seed=0),
+                                dataclasses.replace(base, cutoff_hz=0.0))
+        times[name] = (ev["t"].mean() if len(ev) else np.inf, ev0["t"].mean(), len(ev), len(ev0))
+    assert times["bright"][0] >= times["bright"][1] - 1e-9            # the filter only delays
+    assert times["dark"][0] - times["dark"][1] > times["bright"][0] - times["bright"][1]   # more in the dark
+    assert times["dark"][2] <= times["dark"][3]                       # and a change is smaller by the end of the interval
