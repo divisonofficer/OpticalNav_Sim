@@ -651,6 +651,7 @@ def _event_camera(cfg: RobotConfig, entry: dict) -> Spec:
 
 register_sensor("imu", _imu, ("model",))
 register_sensor("event", _event_camera, ("model", "pixel"))
+register_sensor("tof", lambda cfg, e: __import__(__package__ + ".tof", fromlist=["build"]).build(cfg, e), ("model",))
 register_sensor("wheel_encoders", _plain(sensing.WheelEncoders))
 
 
