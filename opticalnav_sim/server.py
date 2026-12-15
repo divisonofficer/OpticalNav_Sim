@@ -2015,7 +2015,13 @@ def grid_visibility_cached(mi, scene, cells: np.ndarray, cell: float, centre: np
     return vis
 
 
-def grid_tables(geo: np.ndarray, power: np.ndarray) -> tuple:
+# the environment's share of every cell's light samples, at least (when it is lit): the power weights give the sky one
+# emitter's weight among a building's lamps (BUNDANG11_08: 1 of 124), but it is the near-infrared band's only light
+# (indoor LEDs have none), so that band's light samples were 99 % lost and its walls lit by rare BSDF paths
+GRID_SKY_SHARE = float(os.environ.get("OPTICALNAV_GRID_SKY_SHARE", "0"))
+
+
+def grid_tables(geo: np.ndarray, power: np.ndarray, sky: int | None = None) -> tuple:
     """(pdf, prob, alias) per cell from the geometry's share (build_light_grid's ``geo``, cells x lights) and each light's
     power now: the pdf mixed with GRID_MIX of the plain power weights, so a light the geometry gives nothing keeps a chance.
     A light at power 0 (a scenario turned it off) gets none: its samples went to the lights that are on."""
@@ -2026,6 +2032,12 @@ def grid_tables(geo: np.ndarray, power: np.ndarray) -> tuple:
     w = geo.astype(np.float64) * power[None]
     w = w / np.maximum(w.sum(1, keepdims=True), 1e-30)
     pdf = (1.0 - GRID_MIX) * w + GRID_MIX * (power / power.sum())[None]
+    if sky is not None and GRID_SKY_SHARE > 0 and power[sky] > 0:
+        have = pdf[:, sky:sky + 1]
+        rest = np.maximum(1.0 - have, 1e-30)
+        want = np.maximum(have, GRID_SKY_SHARE)
+        pdf = pdf * (1.0 - want) / rest
+        pdf[:, sky:sky + 1] = want
     prob, al = alias.tables(pdf)
     return pdf, prob, al
 
@@ -2094,7 +2106,9 @@ def build_light_grid(mi, scene, stamp=None) -> dict | None:
     if GRID_VIS_RAYS > 0:
         w *= grid_visibility_cached(mi, scene, cells, cell, centre, radius, GRID_VIS_RAYS, stamp)
     geo = w.astype(np.float32)
-    pdf, prob, alias = grid_tables(geo, base)
+    env = scene.environment()
+    sky = next((i for i, e in enumerate(emitters) if env is not None and e is env), None)
+    pdf, prob, alias = grid_tables(geo, base, sky)
     ids = np.array(dr.reinterpret_array(mi.UInt32, scene.emitters_dr()), np.int64)
     lut = np.zeros(int(ids.max()) + 1, np.uint32)
     lut[ids] = np.arange(n, dtype=np.uint32)
@@ -2102,7 +2116,7 @@ def build_light_grid(mi, scene, stamp=None) -> dict | None:
     return {"grid_meta": mi.Float(np.array(meta, np.float32)), "grid_pdf": mi.Float(pdf.astype(np.float32).ravel()),
             "grid_prob": mi.Float(prob.ravel()),
             "grid_alias": mi.UInt32(alias.ravel()), "grid_lut": mi.UInt32(lut),
-            "geo": geo, "base": base, "emitter_shapes": [None if shape_of.get(id(e)) is None else shape_of[id(e)].id()
+            "geo": geo, "base": base, "sky": sky, "emitter_shapes": [None if shape_of.get(id(e)) is None else shape_of[id(e)].id()
                                                          for e in emitters],
             "emitter_kinds": ["sun" if mi.has_flag(e.flags(), mi.EmitterFlags.DeltaDirection) else
                               "env" if e.is_environment() else "" for e in emitters],
@@ -3930,7 +3944,7 @@ class Resident:
         if np.allclose(power, last, rtol=1e-4, atol=1e-12):
             return
         t = time.monotonic()
-        pdf, prob, al = grid_tables(self.light_grid["geo"], power)
+        pdf, prob, al = grid_tables(self.light_grid["geo"], power, self.light_grid.get("sky"))
         mi = self.mi
         self.light_grid.update({"grid_pdf": mi.Float(pdf.astype(np.float32).ravel()), "grid_prob": mi.Float(prob.ravel()),
                                 "grid_alias": mi.UInt32(al.ravel())})
