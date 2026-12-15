@@ -147,3 +147,10 @@ def test_finish_passes_a_new_modality_through():
     pol["rgb_src"] = np.ones((4, 5, 3), np.float32)
     got = Renderer._finish("polar", pol, np.float16, preview=False, s3=False)
     assert "s3" not in got and "s0" in got                       # what _finish leaves out on request stays out
+
+
+def test_intensity_lanes_takes_a_numpy_film():
+    from opticalnav_sim.server import Resident
+    img = np.arange(4 * 5 * 20, dtype=np.float32).reshape(4, 5, 20)
+    got = Resident.intensity_lanes(object(), img)
+    assert got.shape == (4, 5, 4) and np.array_equal(got[..., 3], img[..., 7])

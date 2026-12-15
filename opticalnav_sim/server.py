@@ -3747,10 +3747,12 @@ class Resident:
     def intensity_lanes(self, img):
         """An RGBN Stokes film (a Dr.Jit tensor, 19 or 20 channels) cut down on the GPU to R, G, B and the near-infrared
         lane of S0 before it is read back: an unpolarized frame needs nothing else (15 MB -> 3 MB at 512 x 384)."""
-        import drjit as dr
         if not hasattr(img, "shape") or len(img.shape) != 3 or img.shape[2] not in (19, 20):
             return img
         off = img.shape[2] - 16
+        if isinstance(img, np.ndarray):   # already read back (a path that hands numpy here): the same cut on the host
+            return np.concatenate([img[:, :, 0:3], img[:, :, off + 3:off + 4]], axis=2)
+        import drjit as dr
         return dr.concat([img[:, :, 0:3], img[:, :, off + 3:off + 4]], axis=2)
 
     def park_bodies(self) -> None:
