@@ -16,12 +16,18 @@ moves one threshold, so a large change is several events in one interval, spread
 * the reference leaks down (``leak_hz``): a pixel under constant light makes ON events at that rate, each pixel at a
   phase of its own;
 * shot noise (``shot_noise_hz``): events of either sign at random, at that rate in the dark and a quarter of it at
-  ``white``, linear in between (v2e's rule); they do not move the reference;
+  ``white``, linear in between (v2e's rule), or, given ``shot_noise_white_hz``, falling as a power of the light from
+  ``shot_noise_hz`` at ``eps`` (and under it) to ``shot_noise_white_hz`` at ``white`` (a line in log-log through a
+  sensor's two published figures); they do not move the reference;
 * ``latency_s`` is added to every timestamp (an event is reported after the change that made it).
 
 Not modelled: the photoreceptor's bandwidth at low light (v2e's ``cutoff_hz``), the readout's arbiter and its limit on
 the event rate, flicker, temperature. An image is luminance in the render's own units (no physical unit): ``white`` and
 ``eps`` are in those units.
+
+``reproject`` makes the images between two renders from the renders themselves (``warp``: each pixel moved by its
+depth to where another pose sees it), so a render's noise stays on the surfaces it was drawn on instead of being
+drawn anew for every image (hw.sensing.EventCamera, ``subframes="reproject"``).
 """
 from __future__ import annotations
 
@@ -37,8 +43,9 @@ class EventSpec:
     """An event sensor's pixel. ``contrast_on`` / ``contrast_off``: the change of log intensity (natural log) that makes
     an event. ``mismatch``: the standard deviation of a pixel's thresholds, as a share of them. ``refractory_s``: dead
     time after an event. ``latency_s``: added to each timestamp. ``leak_hz``: ON events a second of a pixel under
-    constant light. ``shot_noise_hz``: noise events a second of a pixel in the dark (a quarter of it at ``white``).
-    ``eps``: added to the intensity before the log (the darkest light the pixel tells from none)."""
+    constant light. ``shot_noise_hz``: noise events a second of a pixel in the dark (a quarter of it at ``white``;
+    or ``shot_noise_white_hz`` there, when given, and a power law down to ``eps``, ``shot_noise_hz`` under it). ``eps``: added to the intensity before
+    the log (the darkest light the pixel tells from none)."""
     name: str = "event pixel"
     contrast_on: float = 0.25
     contrast_off: float = 0.25
@@ -50,19 +57,34 @@ class EventSpec:
     white: float = 1.0
     eps: float = 1e-4
     note: str = ""
+    shot_noise_white_hz: float | None = None
+
+    def shot_noise(self, light: np.ndarray) -> np.ndarray:
+        """Shot noise events a second of pixels under ``light`` (linear intensity)."""
+        light = np.maximum(np.asarray(light, dtype=np.float64), 0.0)
+        if self.shot_noise_white_hz is None:
+            return self.shot_noise_hz * (1.0 - 0.75 * np.clip(light / self.white, 0.0, 1.0))
+        slope = np.log(self.shot_noise_hz / self.shot_noise_white_hz) / np.log(self.white / self.eps)
+        return self.shot_noise_hz * (np.maximum(light, self.eps) / self.eps) ** -slope
 
 
 # Sony IMX636 in the Prophesee EVK4 HD (its camera manual, rev 1.1,
 # https://prophesee.ai/wp-content/uploads/2023/01/EVK4-HD-Prophesee-Evaluation-Kit-Camera-Manual-1.1.pdf: "nominal
 # contrast threshold 25%(ln)", read here as 0.25 in natural log (as a 25 % change of intensity it would be ln 1.25 =
-# 0.223); typical pixel latency 220 us; dynamic range > 86 dB from 5 lux). ``eps`` puts the darkest light the pixel
-# resolves 86 dB under ``white``. Not published: the threshold mismatch, the dead time (the sensor has a "dead time
-# adjustment", Sony's product brief), the leak and shot noise rates. Assumptions: mismatch 0.15 of the threshold (v2e's
-# defaults, sigma 0.03 on thresholds of 0.2: https://github.com/SensorsINI/v2e/blob/master/v2ecore/emulator.py), leak
-# 0.1 Hz (v2e's default), refractory 0.5 ms, shot noise 0.1 Hz in the dark; and ``white`` (1.0, a white surface in
-# the render's units: they have no physical unit, as hw.sensor.RESPONSIVITY says), so ``eps`` too.
-IMX636 = EventSpec("Sony IMX636", 0.25, 0.25, 0.15, 5e-4, 220e-6, 0.1, 0.1, 1.0, 10.0 ** (-86.0 / 20.0),
-                   note="threshold, latency and dynamic range from the EVK4 manual; mismatch, dead time, leak, shot noise and white (so eps) are assumptions")
+# 0.223); typical pixel latency 220 us; dynamic range > 86 dB, 5 lux being "the minimum light condition that
+# guarantees imaging", 0.08 lux the low light cutoff). Sony's EVS page
+# (https://www.sony-semicon.com/en/products/is/industry/evs.html): 86 dB over 5-100,000 lux, background event rate
+# "0.1Hz@1klux/10Hz@5lux". The render's units have no lux (hw.sensor.RESPONSIVITY), so one assumption ties them:
+# ``white`` (1.0, a white surface) is 1 klux, Sony's condition for its 0.1 Hz. Then ``eps`` is 5 lux (5e-3 of white:
+# under it imaging is not guaranteed; until 2026-12-15 the 86 dB were counted down from white: 5e-5), and the shot
+# noise runs through Sony's two points: 10 Hz at eps (and under), 0.1 Hz at white (a still EVK4 in PH64, whose median
+# pixel is 0.07 of white, made 1.1-1.4 events a pixel a second with the leak). Not published: the threshold mismatch,
+# the dead time (the sensor has a "dead time adjustment", Sony's product brief), the leak. Assumptions: mismatch 0.15
+# of the threshold (v2e's defaults, sigma 0.03 on thresholds of 0.2:
+# https://github.com/SensorsINI/v2e/blob/master/v2ecore/emulator.py), leak 0.1 Hz (v2e's default), refractory 0.5 ms.
+IMX636 = EventSpec("Sony IMX636", 0.25, 0.25, 0.15, 5e-4, 220e-6, 0.1, 10.0, 1.0, 5.0 / 1000.0, shot_noise_white_hz=0.1,
+                   note="threshold, latency, dynamic range and background rate from the EVK4 manual and Sony; white = 1 klux "
+                        "(so eps = 5 lux), mismatch, dead time and leak are assumptions")
 
 
 @dataclass
@@ -140,9 +162,7 @@ def emulate(images, times, state: EventState, spec: EventSpec, rng: np.random.Ge
             ts.append(st.time + s * dt)
             ps.append(np.full(len(at), int(sign), np.int8))
         if spec.shot_noise_hz > 0.0:
-            light = 0.5 * (np.exp(st.log) + np.exp(log)) - spec.eps
-            bright = np.clip(light / spec.white, 0.0, 1.0)
-            n = rng.poisson(spec.shot_noise_hz * dt * (1.0 - 0.75 * bright)).ravel()
+            n = rng.poisson(spec.shot_noise(0.5 * (np.exp(st.log) + np.exp(log)) - spec.eps) * dt).ravel()
             at = np.repeat(np.arange(h * w), n)
             pix.append(at)
             ts.append(st.time + rng.random(len(at)) * dt)
@@ -170,6 +190,111 @@ def emulate(images, times, state: EventState, spec: EventSpec, rng: np.random.Ge
     out = np.zeros(len(pix), EVENT)
     out["t"], out["x"], out["y"], out["p"] = ts + spec.latency_s, pix % w, pix // w, ps
     return out[np.argsort(out["t"], kind="stable")], st
+
+
+# --- the moments between two renders, by reprojection -----------------------------------------------------------------
+def rays(width: int, height: int, hfov_deg: float) -> np.ndarray:
+    """Each pixel centre's ray in a camera's frame (the render server's: x right, y up, looking along -z), per metre
+    of depth along the axis: (u, v, -1), H x W x 3. Square pixels, ``hfov_deg`` across the width."""
+    t = np.tan(np.radians(hfov_deg) / 2.0)
+    u = (2.0 * (np.arange(width) + 0.5) / width - 1.0) * t
+    v = (1.0 - 2.0 * (np.arange(height) + 0.5) / height) * t * height / width
+    uu, vv = np.meshgrid(u, v)
+    return np.stack([uu, vv, -np.ones_like(uu)], -1)
+
+
+def inverse_depth(depth) -> np.ndarray:
+    """1 / depth; 0 where the depth is 0 or not finite (nothing there: as far as can be)."""
+    z = np.asarray(depth, dtype=np.float64)
+    return np.where(np.isfinite(z) & (z > 0.0), 1.0 / np.where(z > 0.0, z, 1.0), 0.0)
+
+
+def warp(image, depth, source, target, hfov_deg: float) -> tuple[np.ndarray, np.ndarray]:
+    """``image`` (H x W) and its ``depth`` (m along the axis, 0: nothing there), seen from the pose ``source``, as a
+    camera at ``target`` sees them (poses: 4x4 camera-to-world of the render server's convention), by forward
+    splatting: every pixel goes to the pixel centre nearest to where it lands, and where several land on one, the
+    nearest of them is seen (a z-buffer). ``(image, inverse depth)`` at ``target``; NaN where none landed (a crack
+    between pixels spread apart, or what ``source`` did not see). No resampling: a pixel's value moves whole, so the
+    image's noise stays on the surfaces it was rendered on."""
+    image = np.asarray(image, dtype=np.float64)
+    h, w = image.shape
+    q = inverse_depth(depth)
+    a = np.linalg.solve(np.asarray(target, dtype=np.float64), np.asarray(source, dtype=np.float64))
+    # a point at depth z along ray r: (r z, 1) in the source's frame; divided by z: (r, q), so far points need no z
+    p = rays(w, h, hfov_deg) @ a[:3, :3].T + q[..., None] * a[:3, 3]
+    s = -p[..., 2]                                         # depth at the target, over the depth at the source
+    ok = s > 1e-9
+    s = np.where(ok, s, 1.0)
+    t = np.tan(np.radians(hfov_deg) / 2.0)
+    x = np.rint((p[..., 0] / s / t + 1.0) * w / 2.0 - 0.5)
+    y = np.rint((1.0 - p[..., 1] / s / (t * h / w)) * h / 2.0 - 0.5)
+    ok &= (x >= 0) & (x < w) & (y >= 0) & (y < h)
+    at = (y * w + x)[ok].astype(np.int64)
+    inv = (q / s)[ok]
+    order = np.lexsort((-inv, at))                         # by target pixel, the nearest first
+    at, first = at[order], order[np.r_[True, at[order][1:] != at[order][:-1]]]
+    at = np.unique(at)
+    out, out_inv = np.full(h * w, np.nan), np.full(h * w, np.nan)
+    out[at], out_inv[at] = image[ok][first], inv[first]
+    return out.reshape(h, w), out_inv.reshape(h, w)
+
+
+def fill(image) -> np.ndarray:
+    """``image`` with each NaN pixel given the value of the nearest pixel that has one."""
+    from scipy import ndimage
+    image = np.asarray(image, dtype=np.float64)
+    hole = np.isnan(image)
+    if not hole.any() or hole.all():
+        return np.where(hole, 0.0, image)
+    return image[tuple(ndimage.distance_transform_edt(hole, return_distances=False, return_indices=True))]
+
+
+def reproject(before, now, poses, shares, hfov_deg: float, history: float = 0.5, tolerance: float = 0.05,
+              change: float = np.inf, eps: float = 0.0) -> tuple[list, np.ndarray]:
+    """What a camera sees at ``poses`` (4x4 camera-to-world) between two rendered views, each ``(image, depth, pose)``:
+    ``before`` (the last call's kept image, None: there is none) and ``now`` (one render at the last pose).
+    ``shares``: how far along the interval each pose is (0..1, the last 1). Returns ``(images, kept)``: an image for
+    each pose and the image to give the next call as ``before`` (the last of ``images``).
+
+    ``kept`` is ``now``'s image with ``before``'s carried over where they see the same surface (``before`` warped to
+    the new pose; its inverse depth within ``tolerance`` of ``now``'s), ``history`` of it: a render's noise is a new
+    draw at every render, so a surface's level would step by the noise from one reading to the next; carried over,
+    the step is (1 - history) of that, and a change of light is followed over a few readings (all of it in the
+    end). Elsewhere (a surface just uncovered, a body that moved, and where log(I + ``eps``) differs by more than
+    ``change``: a light switched, a reflection that moved): ``now`` alone. An image between: ``before`` and
+    ``kept``, both warped to its pose, mixed by its share where they see the same surface, the nearer where they do
+    not, the one that covers it where the other does not, and the nearest covered pixel where neither does. The
+    noise of an interval is thus fixed to the surfaces, and a still camera's images are ``kept`` itself."""
+    image1, depth1, pose1 = now
+    image1 = np.asarray(image1, dtype=np.float64)
+    inv1 = inverse_depth(depth1)
+
+    def same(i0, i1):
+        return np.abs(i0 - i1) <= tolerance * np.maximum(i0, i1)
+
+    kept = image1
+    if before is not None:
+        back, back_inv = warp(*before, pose1, hfov_deg)
+        carry = np.isfinite(back) & same(back_inv, inv1)
+        if np.isfinite(change):
+            carry &= np.abs(np.log(np.where(carry, back, 1.0) + eps + 1e-300) - np.log(image1 + eps + 1e-300)) <= change
+        kept = np.where(carry, history * np.where(carry, back, 0.0) + (1.0 - history) * image1, image1)
+    images = []
+    for pose, a in zip(poses, shares):
+        if a >= 1.0 or before is None and np.allclose(pose, pose1):
+            images.append(kept)
+            continue
+        f1, i1 = warp(kept, depth1, pose1, pose, hfov_deg)
+        if before is None:
+            images.append(fill(f1))
+            continue
+        f0, i0 = warp(*before, pose, hfov_deg)
+        both = np.isfinite(f0) & np.isfinite(f1)
+        mix = np.where(np.isfinite(f1), f1, f0)
+        near0 = both & ~same(i0, i1) & (i0 > i1)
+        mix = np.where(both & same(i0, i1), (1.0 - a) * f0 + a * f1, np.where(near0, f0, mix))
+        images.append(fill(mix))
+    return images, kept
 
 
 def picture(ev: np.ndarray, width: int, height: int) -> np.ndarray:

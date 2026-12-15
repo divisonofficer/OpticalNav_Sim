@@ -8,7 +8,8 @@ viewer and recordings need not know its kind:
 ``world.sense(actor)`` is the three in a row. Cameras (hw.cameras.CameraSpec) are sensors whose picture needs light
 (``lit``: many samples, the denoiser); ``DepthCamera`` and ``Lidar`` measure geometry: one exact ray a pixel, their
 noise added after. ``Imu`` renders nothing (its ``views`` are empty): it measures the motion of the link it is on.
-``EventCamera`` renders the moments between its last reading and this one and turns them into events (hw.events).
+``EventCamera`` renders the moment now, sees the moments since its last reading by reprojecting it (or renders
+them too) and turns them into events (hw.events).
 ``WheelEncoders`` renders nothing either: it reads the robot's own wheel odometry from its drive.
 A new sensor subclasses ``Sensor`` and is named in configurations with hw.config.register_sensor.
 """
@@ -519,30 +520,44 @@ class WheelEncoders(Sensor):
 @dataclass
 class EventCameraState:
     """An event camera's state between readings: ``track`` (``(time, 4x4)`` of its last request: where the next one's
-    views start from) and ``pixels`` (hw.events.EventState: the reference levels, the last events, the thresholds)."""
+    views start from), ``pixels`` (hw.events.EventState: the reference levels, the last events, the thresholds) and
+    ``kept`` (reprojecting: the last reading's image, its depth and its pose, ``(H x W, H x W, 4x4 camera_to_world)``;
+    the next interval starts from it)."""
     track: tuple | None = None
     pixels: object = None
+    kept: tuple | None = None
 
 
 @dataclass
 class EventCamera(Sensor):
     """An event camera (DVS): each pixel reports when the log of its light has changed by a threshold since its last
-    report (hw.events). Between its last reading and this one it renders the camera at K poses along the way (the turn
+    report (hw.events). Between its last reading and this one it sees the camera at K poses along the way (the turn
     by slerp, the position straight; K as many as the apparent motion is long in pixels over ``subframe_px``, at a
-    surface 2 m away, a power of two up to ``max_subframes``), as one request of consecutive views of one size and samples (the server
-    renders them in one call), and runs the pixels over them from the last reading's image. A pinhole of ``hfov_deg``
-    (no distortion), ``render_scale`` of the sensor's pixels. Link ``camera`` (x along the axis), ``optical``.
+    surface 2 m away, a power of two up to ``max_subframes``) and runs the pixels over them from the last reading's
+    image. A pinhole of ``hfov_deg`` (no distortion), ``render_scale`` of the sensor's pixels. Link ``camera`` (x along
+    the axis), ``optical``.
 
-    ``spp``, ``denoise`` and the seed are the sensor's own (a viewer's samples do not apply): every view of it renders
-    with one seed, so a still scene renders the same and makes no event (if the server's render, denoiser included, is
-    the same for the same seed: checked here only against a stand-in server); the render's noise moving with the camera
-    does (fewer when denoised, more at fewer samples). The world's time must move between readings: a drive played
-    again with the time held (robot_record, robot_dataset) makes none. ``lit`` is False on purpose: it is never accumulated at rest (passes of
-    other seeds, as a camera's clean picture is made, would be changes, and events). A reading's data: ``events`` (a
-    structured array: t float64 s, x, y uint16, p int8 +-1; time sorted, from ``t0`` to ``t1`` plus the pixel's
-    latency), ``count_on``, ``count_off``; its picture the interval's events on white, ON red, OFF blue. The first
-    reading (and one after more than ``max_gap_s``) only sets the reference. Not modelled: the lens's distortion and
-    blur, the robot's bodies moving within an interval (drawn where they are at its end), flicker."""
+    ``subframes``: how the K images are made. ``"reproject"`` (default): one view is rendered, at the pose now, with its
+    depth; the images along the way are it and the last reading's image moved pixel by pixel to their poses
+    (hw.events.reproject), so the render's noise stays on the surfaces and makes no events of its own. The last
+    reading's image is carried into this one's (``history`` of it, where both see the same surface and differ by less
+    than ``change`` in log): a new render is a new draw of the noise, and the step from one draw to the next would be
+    events. The cost: a change of light under ``change`` is followed over a few readings, and what the warp does not
+    know moves with the surfaces within an interval (reflections, the robot's bodies: drawn where they are at its end).
+    ``"render"``: the K views are rendered, one request of consecutive views of one size and samples (the server
+    renders them in one call); each is a new draw of the noise where the image moved, and the noise makes events
+    (PH64, a still camera whose noise is drawn anew 8 times a 0.05 s reading, as a turning one's is: 44 Hz a pixel at
+    16 spp; drawn anew once a reading and reprojected, at 64 spp: 1.1 Hz).
+
+    ``spp`` (None: 64 reprojecting, 16 rendering K views), ``denoise`` and the seed are the sensor's own (a viewer's
+    samples do not apply): every view of it renders with one seed, so a still scene renders the same and makes no
+    event (if the server's render, denoiser included, is the same for the same seed: checked on the render server
+    with PH64). The world's time must move between readings: a drive played again with the time held (robot_record,
+    robot_dataset) makes none. ``lit`` is False on purpose: it is never accumulated at rest (passes of other seeds, as
+    a camera's clean picture is made, would be changes, and events). A reading's data: ``events`` (a structured array:
+    t float64 s, x, y uint16, p int8 +-1; time sorted, from ``t0`` to ``t1`` plus the pixel's latency), ``count_on``,
+    ``count_off``; its picture the interval's events on white, ON red, OFF blue. The first reading (and one after more
+    than ``max_gap_s``) only sets the reference. Not modelled: the lens's distortion and blur, flicker."""
     modality = "events"
     lit = False
     width: int = 1280
@@ -550,8 +565,11 @@ class EventCamera(Sensor):
     hfov_deg: float = 41.4
     render_scale: float = 0.25
     pixel: event_pixels.EventSpec = event_pixels.IMX636
-    spp: int = 16
+    subframes: str = "reproject"
+    spp: int | None = None
     denoise: bool = True
+    history: float = 0.5
+    change: float = 0.5
     max_subframes: int = 8
     subframe_px: float = 1.5
     max_gap_s: float = 2.0                   # readings farther apart: the reference starts again (a viewer's frames come at 1 to 5 a second)
@@ -585,8 +603,12 @@ class EventCamera(Sensor):
             Visual("cylinder", (d / 2.0, length), Transform((-0.002 - length / 2.0, 0.0, 0.0), (0.0, 0.0, 90.0)), black),
             Visual("box", (body, w, h), Transform((-0.002 - length - body / 2.0, 0.0, 0.0)), grey)]}
 
-    def subframes(self, m0: np.ndarray, m1: np.ndarray, width: int) -> int:
-        """How many views from ``m0`` to ``m1``: the apparent motion in pixels (the turn, and the move at a surface 2 m
+    def __post_init__(self):
+        if self.subframes not in ("reproject", "render"):
+            raise ValueError(f'an event camera\'s subframes are "reproject" or "render", not {self.subframes!r}')
+
+    def steps(self, m0: np.ndarray, m1: np.ndarray, width: int) -> int:
+        """How many images from ``m0`` to ``m1``: the apparent motion in pixels (the turn, and the move at a surface 2 m
         away) over ``subframe_px``, rounded up to a power of two (1, 2, 4, 8 ...), at most ``max_subframes``."""
         from scipy.spatial.transform import Rotation
         turn = float(np.linalg.norm(Rotation.from_matrix(m0[:3, :3].T @ m1[:3, :3]).as_rotvec()))
@@ -596,19 +618,24 @@ class EventCamera(Sensor):
             k *= 2
         return min(k, max(1, self.max_subframes))
 
+    @property
+    def samples(self) -> int:
+        """Samples a pixel of each rendered view: ``spp``, or 64 reprojecting (one view a reading), 16 rendering K."""
+        return int(self.spp) if self.spp else (64 if self.subframes == "reproject" else 16)
+
     def request(self, world, actor, spp=None, **options) -> dict:
         st = actor.state
         m1, t1 = np.array(actor.link_matrix("camera"), dtype=np.float64), float(world.time)
         w, h = self.image_size()
-        poses, times = [m1], [t1]
+        poses, times, k = [m1], [t1], 1
         if st.track is not None and 0.0 < t1 - st.track[0] <= self.max_gap_s:
             t0, m0 = st.track
-            k = self.subframes(m0, m1, w)
+            k = self.steps(m0, m1, w)
             poses = [_between(m0, m1, (j + 1) / k) for j in range(k)]
             times = [t0 + (t1 - t0) * (j + 1) / k for j in range(k)]
         st.track = (t1, m1)
         view = {"mode": "polar", **options, "scan": world.scene, "variant": world.variant, "seed": _seed(actor, "render") % 1000003,
-                "spp": int(self.spp), "denoise": bool(self.denoise), "preview": False, "width": int(w), "height": int(h),
+                "spp": self.samples, "denoise": bool(self.denoise), "preview": False, "width": int(w), "height": int(h),
                 "hfov_deg": float(self.hfov_deg)}
         bodies = world.bodies()
         if bodies:
@@ -616,8 +643,12 @@ class EventCamera(Sensor):
         objects = getattr(world, "objects_view", None)
         if objects:
             view["objects"] = objects
-        views = [dict(view, camera_to_world=camera_to_world(m)) for m in poses]
-        return {"views": views, "times": times, "time": t1, "pose": optical_pose(m1)}
+        request = {"times": times, "time": t1, "pose": optical_pose(m1)}
+        if self.subframes == "render":
+            return {"views": [dict(view, camera_to_world=camera_to_world(m)) for m in poses], **request}
+        # one view now, with its depth; the images along the way are warped from it (read)
+        return {"views": [dict(view, camera_to_world=camera_to_world(m1), depth=True)],
+                "warp": [camera_to_world(m) for m in poses], "shares": [(j + 1) / k for j in range(k)], **request}
 
     @staticmethod
     def luminance(out: dict) -> np.ndarray:
@@ -630,7 +661,14 @@ class EventCamera(Sensor):
         st, t1 = actor.state, float(request["time"])
         light = [self.luminance(o) for o in outs]
         px = st.pixels
-        if px is None or px.shape != light[-1].shape or t1 - px.time > self.max_gap_s or t1 < px.time - 1e-9:
+        fresh = px is None or px.shape != light[-1].shape or t1 - px.time > self.max_gap_s or t1 < px.time - 1e-9
+        if "warp" in request:   # one render: the images along the way by reprojection
+            depth, pose = np.asarray(outs[-1]["depth"], dtype=np.float64), request["warp"][-1]
+            before = None if fresh or st.kept is None or st.kept[0].shape != light[-1].shape else st.kept
+            light, kept = event_pixels.reproject(before, (light[-1], depth, pose), request["warp"], request["shares"], self.hfov_deg,
+                                                 self.history, change=self.change, eps=self.pixel.eps)
+            st.kept = (kept, depth, pose)
+        if fresh:
             st.pixels = event_pixels.start(light[-1], request["times"][-1], self.pixel, _seed(actor, "pixels"))
             ev, t0 = np.zeros(0, event_pixels.EVENT), t1
         else:
@@ -643,7 +681,7 @@ class EventCamera(Sensor):
                        {"events": ev, "t0": t0, "t1": t1, "count_on": on, "count_off": len(ev) - on, "width": w, "height": h},
                        event_pixels.picture(ev, w, h),
                        {"model": self.model, "size": f"{w}x{h}", "events": f"{len(ev)} (ON {on}, OFF {len(ev) - on})", "rate": rate,
-                        "views": str(len(outs))})
+                        "views": f"{len(outs)}, {len(light)} reprojected" if "warp" in request else str(len(outs))})
 
     def snapshot(self, state):
         return copy.deepcopy(state)

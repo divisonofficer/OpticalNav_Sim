@@ -1,10 +1,12 @@
 """The IMU (hw.sensing.Imu) and the event camera (hw.events, hw.sensing.EventCamera), on poses set by hand and on
 synthetic images: no render server."""
+import dataclasses
 import math
 import threading
 
 import numpy as np
 import pytest
+from scipy import ndimage
 
 from opticalnav_sim import hw
 from opticalnav_sim.hw import Spec, Transform, events, sensing
@@ -239,6 +241,17 @@ def test_leak_and_shot_noise_rates():
     assert abs(n[0.0] / (1e4 * 10.0) - 1.0) < 0.02 and abs(n[1.0] / n[0.0] - 0.25) < 0.02
 
 
+def test_shot_noise_through_two_published_rates():
+    spec = events.IMX636                                                  # Sony: 10 Hz at 5 lux, 0.1 Hz at 1 klux (white)
+    assert np.allclose(spec.shot_noise([0.0, spec.eps, spec.white]), [10.0, 10.0, 0.1])
+    mid = spec.shot_noise(np.sqrt(spec.eps * spec.white))                 # half way in log light: half way in log rate
+    assert abs(mid - 1.0) < 1e-9
+    image = np.full((100, 100), 0.05)
+    ev, _ = events.emulate([image] * 10, np.arange(1, 11) * 1.0, events.start(image, 0.0, spec, 1),
+                           dataclasses.replace(spec, leak_hz=0.0), np.random.default_rng(7))
+    assert abs(len(ev) / (image.size * 10.0) / float(spec.shot_noise(0.05)) - 1.0) < 0.03
+
+
 def test_events_are_deterministic_for_a_seed_and_carry_the_latency():
     spec = events.EventSpec(mismatch=0.1, shot_noise_hz=50.0, leak_hz=1.0, refractory_s=1e-4, latency_s=220e-6)
     rng = np.random.default_rng(6)
@@ -273,6 +286,8 @@ class _Stripes:
             d = np.stack([u, r, -np.ones_like(u)], -1) @ c2w[:3, :3].T
             lum = 0.3 * (1.5 + np.sin(24.0 * np.arctan2(d[..., 2], d[..., 0])))
             out.append({"s0": np.repeat(lum[..., None], 3, -1).astype(np.float32)})
+            if v.get("depth"):
+                out[-1]["depth"] = np.zeros((h, w), np.float32)          # the sky: nothing there, as far as can be
         return out
 
 
@@ -281,7 +296,8 @@ def test_event_camera_renders_the_way_between_readings_in_one_call():
     world = hw.SimWorld(scene="", client=server, dt=0.05)
     base = world.spawn(Spec(), at=Transform())
     pixel = events.EventSpec(contrast_on=0.25, contrast_off=0.25, latency_s=220e-6)
-    cam = world.spawn(sensing.EventCamera(pixel=pixel, render_scale=0.1, drawn=False), attach_to=base, mount=Transform((0.0, 0.0, 0.5)))
+    cam = world.spawn(sensing.EventCamera(pixel=pixel, render_scale=0.1, drawn=False, subframes="render"), attach_to=base,
+                      mount=Transform((0.0, 0.0, 0.5)))
     first = world.sense(cam)
     assert len(server.calls[-1]) == 1 and len(first.data["events"]) == 0 and first.picture.shape == (72, 128, 3)
     assert np.all(first.picture == 255)
@@ -317,3 +333,123 @@ def test_event_camera_renders_the_way_between_readings_in_one_call():
     once = world.sense(cam).data["events"]
     cam.spec.restore(cam.state, snap)
     assert np.array_equal(world.sense(cam).data["events"], once)         # a frame done twice: the same events
+
+
+def test_event_camera_reprojects_one_render_a_reading():
+    def drive(subframes):
+        server = _Stripes()
+        world = hw.SimWorld(scene="", client=server, dt=0.05)
+        base = world.spawn(Spec(), at=Transform())
+        pixel = events.EventSpec(contrast_on=0.25, contrast_off=0.25, latency_s=220e-6)
+        cam = world.spawn(sensing.EventCamera(pixel=pixel, render_scale=0.1, drawn=False, subframes=subframes), attach_to=base,
+                          mount=Transform((0.0, 0.0, 0.5)))
+        world.sense(cam)
+        got = []
+        for turn in (4.0, 6.0, 7.0):
+            world.tick()
+            base.set_pose(Transform((0.0, 0.0, 0.0), (0.0, 0.0, turn)))
+            got.append(world.sense(cam))
+        return server, cam, world, base, got
+    server, cam, world, base, got = drive("reproject")
+    views = server.calls[-1]
+    assert len(views) == 1 and views[0]["depth"] and views[0]["spp"] == 64 and got[0].info["views"] == "1, 8 reprojected"
+    ev = got[0].data["events"]
+    assert got[0].data["count_on"] > 0 and got[0].data["count_off"] > 0 and len(np.unique(np.round(ev["t"], 9))) > 8
+    _, _, _, _, rendered = drive("render")
+    for a, b in zip(got, rendered):                                      # a turn under the sky: the same image, moved whole
+        assert abs(len(a.data["events"]) / len(b.data["events"]) - 1.0) < 0.15
+    still = []
+    for _ in range(4):                                                    # standing still: the same render; what the last
+        world.tick()                                                      # reading carried over goes, then nothing
+        still.append(len(world.sense(cam).data["events"]))
+    assert still[0] < 0.02 * len(got[-1].data["events"]) and still[-1] == 0
+    snap = cam.spec.snapshot(cam.state)
+    world.tick()
+    base.set_pose(Transform((0.0, 0.0, 0.0), (0.0, 0.0, 9.0)))
+    once = world.sense(cam).data["events"]
+    cam.spec.restore(cam.state, snap)
+    assert np.array_equal(world.sense(cam).data["events"], once)
+    with pytest.raises(ValueError, match="reproject"):
+        sensing.EventCamera(subframes="warp")
+
+
+# --- reprojection ------------------------------------------------------------------------------------------------------
+def _room(c2w, w=96, h=64, hfov=50.0):
+    """A wall 3 m ahead (render frame: -z) and a square panel 1.5 m ahead, both painted with smooth waves of where they
+    are: (luminance, depth along the axis) as a camera at ``c2w`` sees them."""
+    c2w = np.asarray(c2w, dtype=np.float64)
+    d = events.rays(w, h, hfov) @ c2w[:3, :3].T
+    o = c2w[:3, 3]
+    t_wall = (-3.0 - o[2]) / d[..., 2]
+    hit = o + t_wall[..., None] * d
+    lum = 0.5 + 0.3 * np.sin(2 * np.pi * hit[..., 0] / 0.7) * np.cos(2 * np.pi * hit[..., 1] / 0.9)
+    t_panel = (-1.5 - o[2]) / d[..., 2]
+    p = o + t_panel[..., None] * d
+    on = (np.abs(p[..., 0]) < 0.3) & (np.abs(p[..., 1]) < 0.25) & (t_panel > 0)
+    lum = np.where(on, 0.15 + 0.05 * np.sin(2 * np.pi * p[..., 1] / 0.3), lum)
+    t = np.where(on, t_panel, t_wall)                                     # along the ray, with the axis -z: depth = t
+    return lum, t
+
+
+def _pose(x=0.0, yaw_deg=0.0):
+    from scipy.spatial.transform import Rotation
+    m = np.eye(4)
+    m[:3, :3] = Rotation.from_euler("y", yaw_deg, degrees=True).as_matrix()
+    m[0, 3] = x
+    return m
+
+
+def test_warp_by_a_known_turn_and_move_is_the_image_seen_there():
+    a = _pose()
+    lum, depth = _room(a)
+    for b in (_pose(yaw_deg=1.5), _pose(x=0.04), _pose(x=-0.03, yaw_deg=-1.0)):
+        want, want_depth = _room(b)
+        got, inv = events.warp(lum, depth, a, b, 50.0)
+        edge = np.abs(np.diff(want_depth, axis=1, prepend=want_depth[:, :1])) > 0.1
+        edge |= np.abs(np.diff(want_depth, axis=1, append=want_depth[:, -1:])) > 0.1
+        away = np.isfinite(got) & ~ndimage.binary_dilation(edge, iterations=2)
+        away[:, :3] = away[:, -3:] = False                                # what the first camera did not see
+        assert away.mean() > 0.8
+        # a pixel's value moves whole: off by at most half a pixel's change of the waves
+        assert np.abs(got - want)[away].max() < 0.06 and np.abs(got - want)[away].mean() < 0.01
+        assert np.allclose(1.0 / inv[away], want_depth[away], rtol=0.02)
+    # the panel hides the wall behind it: the nearer surface is the one seen, and what it uncovers is a hole
+    got, inv = events.warp(lum, depth, a, _pose(x=0.1), 50.0)
+    want, want_depth = _room(_pose(x=0.1))
+    seen = np.isfinite(got)
+    panel = want_depth < 2.0
+    assert np.allclose(1.0 / inv[seen & panel], want_depth[seen & panel], rtol=0.02)
+    assert (~seen).sum() > 20 and seen[ndimage.binary_erosion(panel, iterations=3)].all()
+    filled = events.fill(got)
+    assert np.all(np.isfinite(filled)) and np.array_equal(filled[seen], got[seen])
+
+
+def test_a_still_noisy_image_warped_by_no_motion_makes_no_events():
+    rng = np.random.default_rng(3)
+    lum, depth = _room(_pose())
+    noisy = lum * rng.lognormal(0.0, 0.4, lum.shape)                     # a render's noise, far over a threshold
+    got, inv = events.warp(noisy, depth, _pose(), _pose(), 50.0)
+    assert np.array_equal(got, noisy) and np.allclose(1.0 / inv, depth)
+    spec = events.EventSpec(mismatch=0.2, eps=1e-3)
+    state = events.start(noisy, 0.0, spec, seed=1)
+    before = (noisy, depth, _pose())
+    for k in range(1, 4):
+        images, kept = events.reproject(before, (noisy, depth, _pose()), [_pose()] * 4, [0.25, 0.5, 0.75, 1.0], 50.0, history=0.5)
+        assert all(np.array_equal(i, noisy) for i in images)
+        ev, state = events.emulate(images, k * 0.05 + np.array([0.25, 0.5, 0.75, 1.0]) * 0.05 - 0.05, state, spec)
+        assert len(ev) == 0
+        before = (kept, depth, _pose())
+
+
+def test_reprojection_carries_the_last_image_and_takes_what_changed():
+    rng = np.random.default_rng(4)
+    lum, depth = _room(_pose())
+    one, two = (lum * rng.lognormal(0.0, 0.1, lum.shape) for _ in range(2))   # two draws of a render's noise
+    _, kept = events.reproject((one, depth, _pose()), (two, depth, _pose()), [_pose()], [1.0], 50.0, history=0.75)
+    assert np.allclose(kept, 0.75 * one + 0.25 * two)                    # the step from draw to draw: a quarter of it
+    lit = two * 3.0                                                       # a light switched on: more than ``change``
+    _, kept = events.reproject((one, depth, _pose()), (lit, depth, _pose()), [_pose()], [1.0], 50.0, history=0.75, change=0.5)
+    assert np.allclose(kept, lit)
+    moved = np.where(depth < 2.0, 1.0, depth)                             # the panel came nearer: its surface is new
+    _, kept = events.reproject((one, depth, _pose()), (two, moved, _pose()), [_pose()], [1.0], 50.0, history=0.75)
+    assert np.allclose(kept[depth < 2.0], two[depth < 2.0]) and np.allclose(kept[depth > 2.0], (0.75 * one + 0.25 * two)[depth > 2.0])
