@@ -5727,12 +5727,53 @@ class Renderer:
         return "quick" if p == "quick" else bool(p)
 
     @staticmethod
+    def camera_motion_path(view: dict) -> tuple[list | None, float]:
+        """A view's ``"camera": {"motion": {"velocity": [x, y, z] m/s, "angular_velocity": [x, y, z] rad/s}}`` (the
+        scene's frame, as camera_to_world; the turn about the camera's own centre) as its shutter path: the camera's poses
+        while the shutter is open, the exposure ending at camera_to_world. The exposure: the camera's ``exposure_s`` when
+        set, else ``previous_exposure_s`` (the last frame's "exposure"[0], as a camera's auto exposure meters the frame
+        before), else the auto exposure's longest time (30 ms: where a room's light puts it). Poses as hw.sim.SimWorld picks
+        them: the blur in pixels (a surface 2 m away) over 1.5, a power of two up to 8 leaving each pose 8 samples or more;
+        None under 0.75 px. Returns (path or None, exposure seconds)."""
+        from scipy.spatial.transform import Rotation
+        from .hw.sensor import ExposureControl
+        cam = view.get("camera")
+        motion = cam.get("motion") if isinstance(cam, dict) else None
+        t_exp = float((cam or {}).get("exposure_s") or (cam or {}).get("previous_exposure_s")
+                      or ExposureControl().exposure_limits[1]) if isinstance(cam, dict) else 0.0
+        if not motion:
+            return None, t_exp
+        v = np.asarray(motion.get("velocity", (0.0, 0.0, 0.0)), dtype=np.float64).reshape(3)
+        w = np.asarray(motion.get("angular_velocity", (0.0, 0.0, 0.0)), dtype=np.float64).reshape(3)
+        if not (np.all(np.isfinite(v)) and np.all(np.isfinite(w)) and 0.0 < t_exp <= 1.0):
+            raise ValueError("camera motion: finite velocity, angular_velocity; exposure 0..1 s")
+        f_px = float(view["width"]) / (2.0 * math.tan(math.radians(float(view["hfov_deg"])) / 2.0))
+        blur_px = f_px * (float(np.linalg.norm(w)) * t_exp + float(np.linalg.norm(v)) * t_exp / 2.0)
+        spp = int(view.get("spp", 1))
+        k = 1
+        while k < 8 and k < math.ceil(blur_px / 1.5) and spp % (2 * k) == 0 and spp // (2 * k) >= 8:
+            k *= 2
+        if blur_px < 0.75 or k == 1:
+            return None, t_exp
+        M = np.asarray(view["camera_to_world"], dtype=np.float64).reshape(4, 4)
+        out = []
+        for j in range(k):
+            t = -t_exp * (1.0 - (j + 0.5) / k)      # seconds before the end of the exposure (< 0)
+            m = M.copy()
+            m[:3, :3] = Rotation.from_rotvec(w * t).as_matrix() @ M[:3, :3]
+            m[:3, 3] = M[:3, 3] + v * t
+            out.append(m.tolist())
+        return out, t_exp
+
+    @staticmethod
     def _camera_image(view: dict, out: dict) -> dict[str, np.ndarray]:
         """A view's ``"camera"``: its "rgb" as the robot's camera takes it, in place of the preview's per-frame exposure
         (which makes a dark room as bright as a lit one, without noise). ``true`` or a model name (hw.cameras, default
-        "LucidTRI032S"), or {"model", "exposure_s", "gain_db", "noise", "seed"}: exposure_s null (default) is the camera's
-        settled auto exposure (time up to 30 ms, then gain up to 24 dB), so dim light is darker and noisier. The reply adds
-        "exposure": [seconds, gain dB]. Noise follows the view's seed."""
+        "LucidTRI032S"), or {"model", "exposure_s", "gain_db", "noise", "seed", "isp_exposure", "isp_gain"}: exposure_s null
+        (default) is the camera's settled auto exposure (time up to 30 ms, then gain up to 24 dB), so dim light is darker
+        and noisier. The ISP maps the raw to 8 bits with a fixed gain (``isp_gain``, 1: saturation is white) unless
+        ``isp_exposure`` is "auto" (the 99th percentile to white, as a phone would). The reply adds "exposure": [seconds,
+        gain dB]. Noise follows the view's seed."""
         from types import SimpleNamespace
         from .hw import cameras, isp, sensor
         from .hw.optics import Intrinsics
@@ -5750,9 +5791,19 @@ class Renderer:
         fx = (w / 2) / math.tan(math.radians(float(view.get("hfov_deg", 60.0))) / 2)
         frame = SimpleNamespace(s0=s0, s1=out.get("s1"), s2=out.get("s2"), s3=None, pose=None, time=0.0,
                                 intrinsics=Intrinsics(w, h, fx, fx, (w - 1) / 2, (h - 1) / 2))
-        raw = sensor.expose(frame, spec, exposure_s=cam.get("exposure_s"), gain_db=float(cam.get("gain_db", 0.0)),
+        exposure_s, gain_db = cam.get("exposure_s"), float(cam.get("gain_db", 0.0))
+        if exposure_s and cam.get("auto_gain"):   # a time the motion blur fixed: the auto exposure's gain for it
+            t = float(exposure_s)
+            gain_db += sensor.ExposureControl(exposure_limits=(t, t)).settle(frame, spec)[1]
+        raw = sensor.expose(frame, spec, exposure_s=exposure_s, gain_db=gain_db,
                             noise=bool(cam.get("noise", True)), seed=int(cam.get("seed", view.get("seed", 0))))
-        img = np.asarray(isp.process(raw, spec.processing()))
+        cfg = spec.processing()
+        if cfg.tone == "srgb" and cam.get("isp_exposure", "fixed") != "auto":
+            # a machine vision camera's output is its raw scaled to 8 bits: no digital re-exposure after the sensor's
+            # own (the ISP's "auto" stretches the 99th percentile to white, which lifts a dark frame again)
+            import dataclasses
+            cfg = dataclasses.replace(cfg, exposure=float(cam.get("isp_gain", 1.0)))
+        img = np.asarray(isp.process(raw, cfg))
         if img.dtype != np.uint8:
             img = (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)
         return {"rgb": img, "exposure": np.array([raw.exposure_s, raw.gain_db], np.float32)}
@@ -5788,6 +5839,15 @@ class Renderer:
     def render_views(self, views: list[dict], dtype) -> tuple[list[dict[str, np.ndarray]], dict[str, float]]:
         """Consecutive views with the same scan, variant, mode, size, spp, seed and denoiser share one
         render call (see Resident.render_many). Timing sums over calls."""
+        blur = {}   # a moving camera's motion blur (its "camera": {"motion"}), unless the view brings its own shutter_path
+        for n, v in enumerate(views):
+            if isinstance(v.get("camera"), dict) and v["camera"].get("motion") and not v.get("shutter_path"):
+                path, t_exp = self.camera_motion_path(v)
+                blur[n] = (t_exp, len(path) if path else 1)
+                if path:
+                    views[n] = v = dict(v, shutter_path=path)
+                if not v["camera"].get("exposure_s"):   # the sensor's exposure is the one the blur was made with
+                    views[n] = dict(v, camera=dict(v["camera"], exposure_s=t_exp, auto_gain=True))
         checked = [self._check(v) for v in views]
         results, total = [], {}
 
@@ -5811,6 +5871,8 @@ class Renderer:
                 result = self._finish(key[2], out, dtype, self._preview_of(views[i + n]), bool(views[i + n].get("s3", True)))
                 if views[i + n].get("camera"):
                     result.update(self._camera_image(views[i + n], out))
+                if i + n in blur:   # [exposure seconds the blur spans, poses rendered (1: under a pixel, a still frame)]
+                    result["motion_blur"] = np.array(blur[i + n], np.float32)
                 results.append(result)
             timing = {"render_s": render_s, "denoise_s": denoise_s if key[8] else 0.0,
                       "post_s": time.perf_counter() - t0, **kernels, "calls": 1,

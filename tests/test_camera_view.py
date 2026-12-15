@@ -30,3 +30,30 @@ def test_fixed_exposure_and_seed():
 def test_unknown_model():
     with pytest.raises(ValueError):
         Renderer._camera_image({"camera": "Webcam", "hfov_deg": 70}, {"radiance": room(1.0)})
+
+
+def test_motion_blur_path_from_the_camera_velocity():
+    import math
+    from scipy.spatial.transform import Rotation
+    M = np.eye(4); M[:3, 3] = (1.0, 2.0, 1.2)
+    view = {"camera_to_world": M.tolist(), "width": 512, "height": 384, "hfov_deg": 70.0, "spp": 128,
+            "camera": {"motion": {"angular_velocity": [0.0, math.radians(30.0), 0.0], "velocity": [0.5, 0.0, 0.0]}}}
+    path, t = Renderer.camera_motion_path(view)
+    assert t == pytest.approx(0.03)                       # no exposure given: the auto exposure's longest time
+    assert len(path) == 8                                 # 8.5 px of blur at 2 m: 8 poses of 16 samples
+    last, first = np.array(path[-1]), np.array(path[0])
+    # the exposure ends at camera_to_world: the poses sit at the middles of eight equal parts of it
+    assert np.allclose(last[:3, 3], M[:3, 3] - np.array([0.5, 0, 0]) * t / 16)
+    turn = Rotation.from_matrix(first[:3, :3]).as_rotvec()[1]
+    assert turn == pytest.approx(-math.radians(30.0) * t * 15 / 16)
+    still = dict(view, camera={"motion": {"velocity": [0.0, 0.0, 0.0]}})
+    assert Renderer.camera_motion_path(still)[0] is None
+    slow = dict(view, camera={"motion": {"velocity": [0.01, 0.0, 0.0]}, "exposure_s": 0.005})
+    assert Renderer.camera_motion_path(slow) == (None, 0.005)    # under 0.75 px
+
+
+def test_fixed_time_keeps_auto_gain():
+    dark = {"radiance": room(0.0005)}
+    free = Renderer._camera_image({"camera": True, "hfov_deg": 70, "seed": 1}, dark)
+    fixed = Renderer._camera_image({"camera": {"exposure_s": 0.03, "auto_gain": True}, "hfov_deg": 70, "seed": 1}, dark)
+    assert np.allclose(free["exposure"], fixed["exposure"], atol=0.05)

@@ -174,3 +174,25 @@ def test_cameras_give_render_views_of_the_cameras():
     assert v["width"] > hdr["picture"][0] and v["height"] > hdr["picture"][1]          # the pinhole holds the distortion
     assert 20.0 < v["hfov_deg"] < 140.0 and len(hdr["distortion"]) >= 4 and hdr["intrinsics"]["fx"] > 100
     json.dumps(out)                                                                     # and is plain JSON
+
+
+def test_cameras_carry_the_camera_motion():
+    """A driving, turning robot: each camera's ``motion`` is its velocity in the scene's frame (Y up): the turn about Y,
+    the forward speed plus the turn's sweep of the camera's lever arm."""
+    import math
+    from opticalnav_sim.hw import config as robot_config
+    from opticalnav_sim.hw.sim import World
+    from opticalnav_sim.hw.transform import pose2d
+    host = robot_host.RobotHost("http://127.0.0.1:1", None, None, "ranger_mini", modes=["polar", "rgb"])
+    robot = host.robot
+    robot.use("ranger_mini", "hdr_12bit_mast_ouster")
+    built = robot_config.spawn(World(dt=0.05), robot.config, at=pose2d(1.0, 2.0, 0.0, 90.0), name="robot")
+    robot.scene, robot.robot, robot.sensors = "scene_a", built.base, dict(built.sensors)
+    still = host.cameras()["cameras"][0]["motion"]
+    assert still == {"velocity": [0.0, 0.0, 0.0], "angular_velocity": [0.0, 0.0, 0.0]}
+    built.base.state.twist.vx, built.base.state.twist.wz = 0.5, 0.3
+    m = host.cameras()["cameras"][0]["motion"]
+    assert m["angular_velocity"] == [0.0, 0.3, 0.0]          # world z up is the scene's Y
+    # facing +y (yaw 90): forward is world +y, the scene's -Z; the lever arm's sweep adds to it
+    assert m["velocity"][2] < -0.4 and m["velocity"][1] == 0.0
+    json.dumps(m)

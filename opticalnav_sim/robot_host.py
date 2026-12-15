@@ -18,6 +18,7 @@ The robot is built on the first request (it asks this server for scenes and rend
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 
@@ -87,12 +88,18 @@ class RobotHost:
         (``width`` x ``height``, ``hfov_deg``: larger than the picture, which holds the lens's distortion: hw.optics.render_plan),
         at its pose in the converted scene's frame, with the robot's links; set ``spp``, ``seed``, ``denoise`` and send it.
         ``picture``/``intrinsics``/``distortion``: the camera's own picture (OpenCV model) that the sensor resamples the pinhole
-        image into. Only the cameras (depth sensors and LiDARs are rendered by their own models)."""
+        image into. Only the cameras (depth sensors and LiDARs are rendered by their own models).
+        ``motion``: the camera's velocity now in the scene's frame ({"velocity" m/s, "angular_velocity" rad/s}, from the
+        robot's twist); a view with ``"camera": {"motion": <it>}`` is rendered with the blur its exposure gives."""
         from .hw import optics
+        from .hw.drive import Drive
         from .hw.sim import camera_to_world
+        from .hw.transform import WORLD_TO_MITSUBA
         robot = self.robot
         with robot.lock:
             scene, sensors, spawned = robot.scene, dict(robot.sensors), robot.robot is not None
+            body = robot.robot
+            twist = body.state.twist if spawned and isinstance(body.spec, Drive) else None
             out = []
             for name, actor in sensors.items():
                 spec = actor.spec
@@ -107,10 +114,20 @@ class RobotHost:
                 bodies = _json_links(robot.bodies(scene))
                 if bodies:
                     view["bodies"] = bodies
+                motion = {"velocity": [0.0, 0.0, 0.0], "angular_velocity": [0.0, 0.0, 0.0]}
+                if twist is not None:   # the base's twist (planar: forward, left, turn) carried to the camera's centre
+                    yaw = math.radians(body.pose.rpy_deg[2])
+                    w = np.array([0.0, 0.0, twist.wz])
+                    v = np.array([twist.vx * math.cos(yaw) - twist.vy * math.sin(yaw),
+                                  twist.vx * math.sin(yaw) + twist.vy * math.cos(yaw), 0.0])
+                    lever = np.asarray(actor.link_matrix("camera"), dtype=np.float64)[:3, 3] - np.asarray(body.pose.xyz, dtype=np.float64)
+                    to_scene = WORLD_TO_MITSUBA[:3, :3]
+                    motion = {"velocity": (to_scene @ (v + np.cross(w, lever))).round(4).tolist(),
+                              "angular_velocity": (to_scene @ w).round(4).tolist()}
                 out.append({"name": name, "label": robot.labels().get(name, name), "polarized": polarized,
                             "picture": [int(v) for v in spec.image_size()],
                             "intrinsics": {"fx": k.fx, "fy": k.fy, "cx": k.cx, "cy": k.cy, "width": k.width, "height": k.height},
-                            "distortion": list(k.dist), "view": view})
+                            "distortion": list(k.dist), "view": view, "motion": motion})
         return {"scene": scene, "spawned": spawned, "cameras": out}
 
     def models(self) -> dict:
