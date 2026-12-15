@@ -43,12 +43,27 @@ class Reading:
 
 @dataclass
 class Sensor(Spec):
-    """``rate_hz``: measurements a second at most (0: as often as asked). ``lit``: the measurement depends on light (it
-    is rendered with many samples and denoised), else on geometry alone. ``polarized``: it needs polarized light."""
+    """``rate_hz``: measurements a second at most (0: as often as asked). ``lit``: the measurement depends on light, else
+    on geometry alone; what a viewer does with a sensor follows from it unless the sensor says otherwise:
+    ``accumulates`` (passes add up while the robot stands still: a camera's picture gets clean), ``denoisable`` (its
+    renders may go through the denoiser), ``pool`` (which of the viewer's measuring loops reads it: "light" or
+    "geometry"). ``polarized``: it needs polarized light."""
     kind = "sensor"
     modality = "sensor"
     lit = True
     rate_hz: float = 0.0
+
+    @property
+    def accumulates(self) -> bool:
+        return self.lit
+
+    @property
+    def denoisable(self) -> bool:
+        return self.lit
+
+    @property
+    def pool(self) -> str:
+        return "light" if self.lit else "geometry"
 
     @property
     def polarized(self) -> bool:
@@ -543,7 +558,10 @@ class EventCamera(Sensor):
     ``count_off``; its picture the interval's events on white, ON red, OFF blue. The first reading (and one after more
     than ``max_gap_s``) only sets the reference. Not modelled: the lens's distortion and blur, flicker."""
     modality = "events"
-    lit = False
+    lit = False             # (compatibility: what follows says what the viewer does with it)
+    accumulates = False     # passes of other seeds at rest would be changes, and events
+    denoisable = True       # its own renders are denoised (its ``denoise``), never a viewer's passes
+    pool = "light"
     width: int = 1280
     height: int = 720
     hfov_deg: float = 41.4

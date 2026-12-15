@@ -688,7 +688,7 @@ class RobotSession:
                    # a camera's sensor model and ISP (False: the render itself, lens distortion and a tone alone)
                    "isp": True if getattr(spec, "kind", None) == "camera" else None,
                    # the denoiser on this camera's renders (from SENSOR_DENOISE_MIN_SPP samples on); geometry sensors have none
-                   "denoise": True if spec.lit else None,
+                   "denoise": True if spec.denoisable else None,
                    # what its picture shows, of the model's VIEWS (a LiDAR: 3D points, depth, intensity, all): the sub viewer's buttons
                    "view": getattr(spec, "display", None) if getattr(spec, "VIEWS", None) else None,
                    "views": [list(v) for v in getattr(spec, "VIEWS", ())] or None}
@@ -752,7 +752,7 @@ class RobotSession:
             if "accumulate" in changes:
                 own["accumulate"] = bool(changes["accumulate"])
             if "denoise" in changes:
-                if not actor.spec.lit:
+                if not actor.spec.denoisable:
                     raise ValueError(f"{name} measures geometry: nothing to denoise")
                 own["denoise"] = bool(changes["denoise"])
             if "lidar_mode" in changes:   # columns x rotation rate, as the sensor's lidar_mode setting
@@ -826,7 +826,7 @@ class RobotSession:
             spec = actor.spec
             # moving: one pass, denoised when the camera's switch is on (SENSOR_DENOISE_MIN_SPP)
             request = spec.request(world, actor, spp=spp,
-                                   denoise=bool(denoise and spec.lit and not settled and spp >= SENSOR_DENOISE_MIN_SPP),
+                                   denoise=bool(denoise and spec.denoisable and not settled and spp >= SENSOR_DENOISE_MIN_SPP),
                                    preview=False)
             looks = [self._sensor_view(v, template, spec.polarized) for v in request["views"]]
         if not looks:   # a sensor that renders nothing (an IMU): its reading is of the poses alone, one a moment of world time
@@ -836,7 +836,7 @@ class RobotSession:
         if before is not None and not before(look):
             return None
         client = client or world.client
-        if spec.lit and settled:
+        if spec.accumulates and settled:
             # a one-view camera shows its picture growing (progress: actor, request, outs, spp, look)
             grow = (lambda out, n: progress(actor, request, [out], n, look)) if progress is not None and len(views) == 1 else None
             outs = [clean_render(client, v, passes, abort, denoise, grow) for v in views]
@@ -844,7 +844,7 @@ class RobotSession:
                 return None
         else:
             outs = client.render(views, "float32")
-        return actor, request, outs, (spp * (passes if settled else 1) if spec.lit else 0), look
+        return actor, request, outs, (spp * (passes if settled and spec.accumulates else 1) if spec.denoisable else 0), look
 
     def _read(self, name: str, actor, request: dict, outs: list, isp: bool = True):
         """sense's second half: the sensor's reading of the render (its model, a camera's ISP), or with ``isp`` off a
@@ -969,7 +969,7 @@ class RobotSession:
                     continue
                 wanted = self.rendering()   # a sensor nobody shows is not rendered
                 with self.lock:
-                    order = [n for n, a in self.sensors.items() if n in wanted and a.spec.lit == lit]
+                    order = [n for n, a in self.sensors.items() if n in wanted and (a.spec.pool == "light") == lit]
                 for n in list(under_way):
                     under_way[n] = [f for f in under_way[n] if not f.done()]
                     if not under_way[n]:

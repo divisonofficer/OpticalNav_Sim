@@ -467,3 +467,12 @@ def test_viewer_keeps_what_a_sensor_asks_of_the_renderer():
     assert nir["bands"] == "nir" and nir["lights"] == 0.5 and nir["depth"] is False
     lidar, _ = robot_view.RobotSession._sensor_view(session, {"renderer": "lidar"}, None)
     assert lidar["renderer"] == "lidar"
+
+
+def test_what_the_viewer_does_with_each_sensor():
+    from opticalnav_sim.hw import cameras
+    cam, ev, lidar, imu = cameras.LucidTRI032S(), sensing.PropheseeEVK4(), sensing.Lidar(), sensing.BoschBMI270()
+    assert (cam.accumulates, cam.denoisable, cam.pool) == (True, True, "light")
+    assert (ev.accumulates, ev.denoisable, ev.pool) == (False, True, "light")     # renders light, never adds up passes
+    assert (lidar.accumulates, lidar.denoisable, lidar.pool) == (False, False, "geometry")
+    assert (imu.accumulates, imu.denoisable, imu.pool) == (False, False, "geometry")
