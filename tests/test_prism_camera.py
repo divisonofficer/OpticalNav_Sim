@@ -66,3 +66,22 @@ def test_in_the_dark_the_picture_is_dark_sensor_noise():
     d = np.asarray(raw.data if hasattr(raw, "data") else raw.image, np.float64)
     assert abs(d.mean() - 16.0) < 1.0 and d.std() > 2.0                              # pedestal, noise both ways
     assert np.asarray(r.data["picture_nir"], np.float64).mean() < 20.0
+
+
+def test_nir_seeing_cameras_render_at_least_256_spp():
+    """The NIR lane's light comes by long indirect paths: a camera that sees it asks for 256 spp unless told otherwise;
+    a visible camera takes the world's samples as before."""
+    from opticalnav_sim.hw import cameras
+    world = hw.SimWorld(scene="s", client=Server(), dt=0.05, spp=64)
+    base = world.spawn(Spec(), at=Transform())
+    mount = Transform((0.0, 0.0, 0.5))
+    for spec, want in ((config.CAMERAS["jai_fs3200d"](), 256), (config.CAMERAS["lucid_tri032s_nir"](), 256),
+                       (config.CAMERAS["lucid_tri032s"](), 64), (cameras.LucidTRI032S_NIR(nir_spp=0), 64)):
+        cam = world.spawn(spec, attach_to=base, mount=mount)
+        assert spec.request(world, cam)["view"]["spp"] == want, spec.model
+    cam = world.spawn(config.CAMERAS["jai_fs3200d"](), attach_to=base, mount=mount)
+    assert cam.spec.request(world, cam, spp=32)["view"]["spp"] == 32                 # what the caller asks for wins
+    big = hw.SimWorld(scene="s", client=Server(), dt=0.05, spp=512)
+    b2 = big.spawn(Spec(), at=Transform())
+    c2 = big.spawn(config.CAMERAS["jai_fs3200d"](), attach_to=b2, mount=mount)
+    assert c2.spec.request(big, c2)["view"]["spp"] == 512                              # never below the world's

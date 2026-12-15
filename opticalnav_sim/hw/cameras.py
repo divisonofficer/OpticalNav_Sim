@@ -158,6 +158,7 @@ class CameraSpec(Sensor):
     sensor: SensorSpec = IMX265
     lens: LensSpec = field(default_factory=FujinonHF6XA5M)
     model: str = "camera"
+    nir_spp: int = 256                   # least samples a pixel for a camera that sees the NIR lane (0: the world's)
     render_scale: float = 0.25
     body_mm: tuple = (29.0, 29.0, 45.0)      # width, height, length of the housing (drawn behind the lens)
     calibration: Intrinsics | None = None    # measured intrinsics, at the size they were measured: replaces the lens model
@@ -174,8 +175,17 @@ class CameraSpec(Sensor):
         return self.isp if self.isp is not None else Isp(tone="reinhard" if self.sensor.bit_depth > 16 else "srgb")
 
     def request(self, world, actor, spp=None, **options) -> dict:
-        r = world.request(actor, spp=spp, **options)
+        r = world.request(actor, spp=self.samples(world, spp), **options)
         return dict(r, views=[r["view"]])
+
+    def samples(self, world, spp: int | None) -> int | None:
+        """Samples a pixel for this camera's render: the caller's ``spp`` when given, else the world's, and at least
+        ``nir_spp`` for a camera that sees the near-infrared lane (that lane's light comes by long indirect paths: 64 spp
+        denoised leaves streaks and reads 14 % low, 256 spp is steady: PH64 wall, hw tests). Cameras of the visible band
+        take the world's, as before."""
+        if spp is None and self.nir_spp and (self.sensor.band != "rgb" or isinstance(self, PrismCameraSpec)):
+            return max(int(world.spp), int(self.nir_spp))
+        return spp
 
     def read(self, world, actor, request, outs, develop=None) -> Reading:
         """The render through the camera's sensor (SimWorld.expose) and its ISP. ``develop``: what runs the pure part
@@ -333,7 +343,7 @@ class PrismCameraSpec(CameraSpec):
                           calibration=self.calibration, drawn=False, isp=self.nir_isp, exposure=self.nir_exposure)
 
     def request(self, world, actor, spp=None, **options) -> dict:
-        r = world.request(actor, spp=spp, **dict(options, bands="both"))
+        r = world.request(actor, spp=self.samples(world, spp), **dict(options, bands="both"))
         return dict(r, views=[r["view"]])
 
     def read(self, world, actor, request, outs, develop=None) -> Reading:
