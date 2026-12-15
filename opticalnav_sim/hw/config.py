@@ -669,6 +669,8 @@ register_camera("oak_d_pro_rgb", _oak_d_pro_rgb, "OAK-D Pro (colour)")
 register_camera("lucid_tdr054s", camera_models.LucidTDR054S, "LUCID TDR054S")
 register_camera("lucid_tri032s", camera_models.LucidTRI032S, "LUCID TRI032S")
 register_camera("lucid_tri032s_nir", camera_models.LucidTRI032S_NIR, "LUCID TRI032S-M (850 nm)")
+register_camera("jai_fs3200d", camera_models.JaiFS3200D, "JAI FS-3200D-10GE (RGB + NIR)")
+register_camera("jai_fs1600d", camera_models.JaiFS1600D, "JAI FS-1600D-10GE (RGB + NIR)")
 register_camera("flir_bfs_51s5pc", camera_models.FlirBFS51S5PC, "FLIR BFS-U3-51S5PC-C")
 
 

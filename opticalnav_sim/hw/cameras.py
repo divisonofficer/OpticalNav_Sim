@@ -259,3 +259,107 @@ def FlirBFS51S5PC(lens: LensSpec | None = None, **kw) -> CameraSpec:
     """Teledyne FLIR Blackfly S BFS-U3-51S5PC-C (Sony IMX250MYR, 5.0 MP, colour polarization)."""
     kw.setdefault("body_mm", (29.0, 29.0, 30.0))
     return CameraSpec(sensor=IMX250MYR, lens=lens or FujinonHF6XA5M(), model="FLIR BFS-U3-51S5PC-C", **kw)
+
+
+# --- JAI Fusion: two sensors behind one lens (a dichroic prism) ----------------------------------------------------------
+# JAI FS-3200D-10GE / FS-1600D-10GE: a Bayer and a monochrome Sony Pregius sensor behind a two-channel dichroic prism, one
+# C-mount lens, "same optical path" (datasheets, https://www.jai.com/uploads/documents/English-Manual-Datasheet/Fusion-Series/
+# Datasheet_FS-3200D-10GE.pdf; manual v1.5 pp.21-34, 82). Visible about 400-670 nm to the colour sensor, about 740-1000 nm
+# to the NIR one. Each channel (GenICam SourceSelector: Source0 colour, Source1 NIR) has its own exposure (14.73 us .. 8 s),
+# analogue gain (0 .. +24 dB), black level, gamma/LUT and auto exposure (ALC); white balance and de-Bayer are the colour
+# channel's. JAI publishes no full EMVA 1288 report, only the maximum SNR and the absolute sensitivity threshold per
+# channel; the numbers below are worked out from those:
+#   saturation = 10^(2 SNRmax / 20): FS-3200D 39.45 dB -> 8 810 e- (colour), 39.02 dB -> 7 980 e- (NIR)
+#   temporal dark noise = eta mu_p,min - 1/2 with the colour channel's eta = 0.62 at 525 nm (an assumption: LUCID's numbers
+#     for the same Pregius pixel, IMX265, give 0.62): 0.62 x 4.30 - 0.5 = 2.17 e- (LUCID's IMX265: 2.11 e-)
+#   NIR response at 810 nm, the same dark noise: eta = (2.17 + 0.5) / 8.86 = 0.301, i.e. 0.486 of the colour channel's
+# The sensors digitise at 10 bits by default (12 only in the bypass mode). Not published: dark current, DSNU, PRNU, the
+# pixel registration between the two sensors, whether the two exposures start or end together when their times differ.
+IMX252_JAI_COLOUR = SensorSpec("Sony IMX252 (JAI Fusion, visible)", 2048, 1536, 3.45, 10, "RGGB", "global",
+                               full_well_e=8810.0, read_noise_e=2.17,
+                               note="saturation and dark noise worked out from JAI's SNRmax and sensitivity threshold")
+IMX252_JAI_NIR = SensorSpec("Sony IMX252 (JAI Fusion, NIR 740-1000 nm)", 2048, 1536, 3.45, 10, "mono", "global",
+                            full_well_e=7980.0, read_noise_e=2.17, sensitivity=0.486, band="nir",
+                            note="NIR response 0.486 of the colour channel's, worked out from JAI's sensitivity thresholds")
+IMX273_JAI_COLOUR = SensorSpec("Sony IMX273 (JAI Fusion, visible)", 1440, 1080, 3.45, 10, "RGGB", "global",
+                               full_well_e=9226.0, read_noise_e=2.51,
+                               note="FS-1600D: SNRmax 39.65 dB, threshold 4.85 p (eta 0.62 assumed)")
+IMX273_JAI_NIR = SensorSpec("Sony IMX273 (JAI Fusion, NIR 740-1000 nm)", 1440, 1080, 3.45, 10, "mono", "global",
+                            full_well_e=8630.0, read_noise_e=2.51, sensitivity=0.45, band="nir",
+                            note="FS-1600D: SNRmax 39.36 dB, threshold 10.8 p at 810 nm")
+
+
+@dataclass
+class PrismState:
+    exposure: object        # the colour channel's (ExposureControl)
+    exposure_nir: object    # the NIR channel's: its own auto exposure, time and gain
+
+
+@dataclass
+class PrismCameraSpec(CameraSpec):
+    """A camera of two sensors behind one lens and a dichroic prism (JAI Fusion): one pose, one field of view, one render
+    (the server's RGB and near-infrared lanes together, "bands": "both"), two channels each with its own exposure time,
+    gain, auto exposure, noise, fixed pattern and ISP. ``sensor``: the colour channel's, ``nir_sensor``: the NIR channel's;
+    ``nir_isp`` and ``nir_exposure`` its settings (as ``isp`` and ``exposure`` are the colour channel's). A reading's data:
+    ``raw`` and ``frame`` (colour), ``raw_nir``, ``frame_nir``, ``picture_nir``; its picture the two side by side. One render
+    serves both: a moving camera's blur is the colour channel's exposure (a NIR exposure much longer than it is not
+    blurred more)."""
+    nir_sensor: SensorSpec = IMX252_JAI_NIR
+    nir_isp: object = None
+    nir_exposure: dict = field(default_factory=dict)
+
+    def make_state(self):
+        from .sensor import ExposureControl
+        return PrismState(ExposureControl(**self.exposure), ExposureControl(**self.nir_exposure))
+
+    def nir_spec(self) -> CameraSpec:
+        """The NIR channel as a camera of its own (the same lens and picture)."""
+        return CameraSpec(sensor=self.nir_sensor, lens=self.lens, model=f"{self.model} (NIR)", render_scale=self.render_scale,
+                          calibration=self.calibration, drawn=False, isp=self.nir_isp, exposure=self.nir_exposure)
+
+    def request(self, world, actor, spp=None, **options) -> dict:
+        r = world.request(actor, spp=spp, **dict(options, bands="both"))
+        return dict(r, views=[r["view"]])
+
+    def read(self, world, actor, request, outs, develop=None) -> Reading:
+        import zlib
+        from types import SimpleNamespace
+        from . import offload, sensor as sensor_model
+        out = outs[0]
+        channels = []
+        for name, spec, state_exposure, band in (("colour", self, actor.state.exposure, "rgb"),
+                                                 ("nir", self.nir_spec(), actor.state.exposure_nir, "nir")):
+            # the colour sensor's light from the render's RGB, the NIR sensor's from its near-infrared lane
+            frame = world.frame(dict(request, band=band), out, ("s0",))
+            light = sensor_model.irradiance(frame, spec)
+            exposure_s, gain_db = state_exposure.next(frame, spec, light)
+            unit = zlib.crc32(f"{actor.name}/{name}".encode()) & 0xFFFF
+            raw, picture = (develop or offload.develop)(spec, light, exposure_s, gain_db, world.seed, 1.0, frame.intrinsics,
+                                                        frame.pose, frame.time, unit=unit)
+            channels.append((raw, np.asarray(picture), frame))
+        (raw, pic, frame), (raw_nir, pic_nir, frame_nir) = channels
+        picture = np.concatenate([pic, pic_nir if pic_nir.ndim == 3 else np.repeat(pic_nir[..., None], 3, axis=2)], axis=1)
+        return Reading(actor.name, self.modality, raw.time, raw.pose,
+                       {"raw": raw, "frame": frame, "raw_nir": raw_nir, "frame_nir": frame_nir, "picture_nir": pic_nir},
+                       picture,
+                       {"model": self.model, "size": f"{pic.shape[1]}x{pic.shape[0]} x2",
+                        "exposure": f"RGB {raw.exposure_s * 1e3:.2f} ms +{raw.gain_db:.1f} dB, NIR {raw_nir.exposure_s * 1e3:.2f} ms "
+                                    f"+{raw_nir.gain_db:.1f} dB"})
+
+    def snapshot(self, state):
+        return (copy.copy(state.exposure), copy.copy(state.exposure_nir))
+
+    def restore(self, state, snap) -> None:
+        state.exposure, state.exposure_nir = copy.copy(snap[0]), copy.copy(snap[1])
+
+
+def JaiFS3200D(lens: LensSpec | None = None, **kw) -> PrismCameraSpec:
+    """JAI FS-3200D-10GE: Fusion RGB-NIR, two IMX252 (2048 x 1536, 3.45 um, global shutter) behind one prism and lens."""
+    return PrismCameraSpec(sensor=IMX252_JAI_COLOUR, nir_sensor=IMX252_JAI_NIR, lens=lens or FujinonHF6XA5M(),
+                           model="JAI FS-3200D-10GE", **kw)
+
+
+def JaiFS1600D(lens: LensSpec | None = None, **kw) -> PrismCameraSpec:
+    """JAI FS-1600D-10GE: Fusion RGB-NIR, two IMX273 (1440 x 1080, 3.45 um, 1/2.9") behind one prism and lens."""
+    return PrismCameraSpec(sensor=IMX273_JAI_COLOUR, nir_sensor=IMX273_JAI_NIR, lens=lens or FujinonHF6XA5M(),
+                           model="JAI FS-1600D-10GE", **kw)

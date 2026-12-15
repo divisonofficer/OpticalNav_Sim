@@ -1,0 +1,47 @@
+"""JAI Fusion: two sensors behind one prism and lens, one render, two channels with their own exposure and ISP."""
+import numpy as np
+
+from opticalnav_sim import hw
+from opticalnav_sim.hw import cameras, config
+from opticalnav_sim.hw.sim import Spec
+from opticalnav_sim.hw.transform import Transform
+
+
+class Server:
+    """RGB radiance bright, the NIR lane dark: the two channels must settle at different exposures."""
+    last_timing: dict = {}
+
+    def __init__(self):
+        self.views = []
+
+    def meta(self, scene):
+        return {}
+
+    def register_body(self, *a, **k):
+        pass
+
+    def render(self, views, dtype="float32"):
+        self.views += views
+        return [{"radiance": np.full((v["height"], v["width"], 3), 0.2, np.float32),
+                 "nir": np.full((v["height"], v["width"]), 0.004, np.float32)} for v in views]
+
+
+def test_one_render_two_channels_with_their_own_exposure():
+    server = Server()
+    world = hw.SimWorld(scene="s", client=server, dt=0.05)
+    base = world.spawn(Spec(), at=Transform())
+    cam = world.spawn(config.CAMERAS["jai_fs3200d"](), attach_to=base, mount=Transform((0.0, 0.0, 0.5)))
+    r = world.sense(cam)
+    assert len(server.views) == 1 and server.views[0]["bands"] == "both"            # one render for both sensors
+    raw, raw_nir = r.data["raw"], r.data["raw_nir"]
+    assert raw.cfa == "RGGB" and raw_nir.cfa == "mono" and raw.bit_depth == 10
+    assert raw_nir.exposure_s * 10 ** (raw_nir.gain_db / 20) > 5 * raw.exposure_s * 10 ** (raw.gain_db / 20)   # dark NIR: more
+    assert r.picture.shape[1] == 2 * r.data["picture_nir"].shape[1]                  # the two side by side
+    assert cam.state.exposure is not cam.state.exposure_nir
+
+
+def test_jai_numbers_worked_out_from_the_datasheet():
+    s = cameras.IMX252_JAI_COLOUR
+    assert abs(10 * np.log10(s.full_well_e) - 39.45) < 0.01                         # SNRmax = sqrt(saturation)
+    assert abs((s.read_noise_e + 0.5) / 0.62 - 4.30) < 0.01                        # the sensitivity threshold back
+    assert abs((cameras.IMX252_JAI_NIR.read_noise_e + 0.5) / (0.62 * cameras.IMX252_JAI_NIR.sensitivity) - 8.86) < 0.1
