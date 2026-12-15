@@ -476,3 +476,20 @@ def test_what_the_viewer_does_with_each_sensor():
     assert (ev.accumulates, ev.denoisable, ev.pool) == (False, True, "light")     # renders light, never adds up passes
     assert (lidar.accumulates, lidar.denoisable, lidar.pool) == (False, False, "geometry")
     assert (imu.accumulates, imu.denoisable, imu.pool) == (False, False, "geometry")
+
+
+def test_event_camera_start_moves_only_when_a_reading_is_read():
+    """A request the viewer drops (its look changed) must not move where the next interval starts."""
+    server = _Stripes()
+    world = hw.SimWorld(scene="", client=server, dt=0.05)
+    base = world.spawn(Spec(), at=Transform())
+    cam = world.spawn(sensing.EventCamera(pixel=events.EventSpec(), render_scale=0.1, drawn=False, subframes="render"),
+                      attach_to=base, mount=Transform((0.0, 0.0, 0.5)))
+    world.sense(cam)
+    start = cam.state.track
+    world.tick(); base.set_pose(Transform((0.0, 0.0, 0.0), (0.0, 0.0, 2.0)))
+    dropped = cam.spec.request(world, cam)                 # asked for, never rendered nor read
+    assert cam.state.track is start
+    world.tick(); base.set_pose(Transform((0.0, 0.0, 0.0), (0.0, 0.0, 4.0)))
+    req = cam.spec.request(world, cam)
+    assert req["times"][0] > start[0] and len(req["views"]) >= len(dropped["views"])   # the interval runs from the last read

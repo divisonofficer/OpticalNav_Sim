@@ -631,10 +631,11 @@ class EventCamera(Sensor):
             k = self.steps(m0, m1, w)
             poses = [_between(m0, m1, (j + 1) / k) for j in range(k)]
             times = [t0 + (t1 - t0) * (j + 1) / k for j in range(k)]
-        st.track = (t1, m1)
+        # the pose this reading ends at becomes the next one's start when the reading is read (read), not here: a request
+        # a viewer then drops (its look changed) must not move the start to a pose nothing was rendered at
         view = world.scene_view(m1, w, h, self.hfov_deg, **{**options, "seed": _seed(actor, "render") % 1000003,
                                                             "spp": self.samples, "denoise": bool(self.denoise), "preview": False})
-        request = {"times": times, "time": t1, "pose": optical_pose(m1)}
+        request = {"times": times, "time": t1, "pose": optical_pose(m1), "track": (t1, m1)}
         if self.subframes == "render":
             return {"views": [dict(view, camera_to_world=camera_to_world(m)) for m in poses], **request}
         # one view now, with its depth; the images along the way are warped from it (read)
@@ -650,6 +651,8 @@ class EventCamera(Sensor):
 
     def read(self, world, actor, request, outs) -> Reading:
         st, t1 = actor.state, float(request["time"])
+        if "track" in request:
+            st.track = request["track"]
         light = [self.luminance(o) for o in outs]
         px = st.pixels
         fresh = px is None or px.shape != light[-1].shape or t1 - px.time > self.max_gap_s or t1 < px.time - 1e-9
