@@ -21,7 +21,12 @@ moves one threshold, so a large change is several events in one interval, spread
   sensor's two published figures); they do not move the reference;
 * ``latency_s`` is added to every timestamp (an event is reported after the change that made it).
 
-Not modelled: the photoreceptor's bandwidth at low light (v2e's ``cutoff_hz``), the readout's arbiter and its limit on
+* the photoreceptor's bandwidth (``cutoff_hz``, off by default): the log intensity goes through a first-order low-pass whose
+  3 dB frequency falls with the light, from ``cutoff_hz`` at ``white`` to ``cutoff_dark_hz`` at ``eps`` (a line in log
+  intensity, in log frequency): a fast change reaches the comparator late and smaller, in the dark later than in the light
+  (the filter's step: 1 / (2 pi f)); written in closed form for the linear ramp between two images, in ``cutoff_steps`` pieces.
+
+Not modelled: the readout's arbiter and its limit on
 the event rate, flicker, temperature. An image is luminance in the render's own units (no physical unit): ``white`` and
 ``eps`` are in those units.
 
@@ -31,6 +36,7 @@ drawn anew for every image (hw.sensing.EventCamera, ``subframes="reproject"``).
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -58,6 +64,9 @@ class EventSpec:
     eps: float = 1e-4
     note: str = ""
     shot_noise_white_hz: float | None = None
+    cutoff_hz: float = 0.0              # the photoreceptor's 3 dB bandwidth at ``white`` (0: none, the pixel follows the light at once)
+    cutoff_dark_hz: float | None = None  # ... at ``eps`` (and under): None, the same as ``cutoff_hz``
+    cutoff_steps: int = 8               # pieces of an interval the filtered log intensity is cut into (the crossings are found per piece)
 
     def shot_noise(self, light: np.ndarray) -> np.ndarray:
         """Shot noise events a second of pixels under ``light`` (linear intensity)."""
@@ -98,13 +107,15 @@ class EventState:
     time: float
     c_on: np.ndarray
     c_off: np.ndarray
+    raw: np.ndarray | None = None       # the last image's log intensity before the photoreceptor's filter (``log`` is after it); cutoff_hz > 0 only
 
     @property
     def shape(self) -> tuple:
         return self.ref.shape
 
     def copy(self) -> "EventState":
-        return EventState(self.ref.copy(), self.last.copy(), self.log.copy(), float(self.time), self.c_on.copy(), self.c_off.copy())
+        return EventState(self.ref.copy(), self.last.copy(), self.log.copy(), float(self.time), self.c_on.copy(), self.c_off.copy(),
+                          None if self.raw is None else self.raw.copy())
 
 
 def log_intensity(image, spec: EventSpec) -> np.ndarray:
@@ -121,6 +132,21 @@ def start(image, time: float, spec: EventSpec, seed: int = 0) -> EventState:
     c_off = spec.contrast_off * np.maximum(1.0 + spec.mismatch * rng.standard_normal(log.shape), 0.2)
     phase = rng.random(log.shape) if spec.leak_hz > 0.0 else np.zeros(log.shape)
     return EventState(log - phase * c_on, np.full(log.shape, -np.inf), log, float(time), c_on, c_off)
+
+
+def lowpass_log(raw0: np.ndarray, raw1: np.ndarray, y0: np.ndarray, dt: float, spec: EventSpec, n: int | None = None) -> np.ndarray:
+    """The photoreceptor's filtered log intensity at ``n`` equal steps of an interval of ``dt`` s (K x H x W, the last at its end):
+    a first-order low-pass of time constant 1 / (2 pi f), f from ``cutoff_hz`` (at ``spec.white``) down to ``cutoff_dark_hz`` (at
+    ``eps``) by the interval's mean light, fed by the log intensity going linearly from ``raw0`` to ``raw1``, starting at ``y0``:
+    y(s) = x(s) - a tau + (y0 - x0 + a tau) exp(-s / tau), a = (x1 - x0) / dt."""
+    n = int(n or spec.cutoff_steps)
+    hi = spec.cutoff_hz
+    lo = hi if spec.cutoff_dark_hz is None else spec.cutoff_dark_hz
+    u = np.clip((0.5 * (raw0 + raw1) - math.log(spec.eps)) / (math.log(spec.white + spec.eps) - math.log(spec.eps)), 0.0, 1.0)
+    tau = 1.0 / (2.0 * math.pi * lo * (hi / lo) ** u)
+    a = (raw1 - raw0) / dt
+    s = (np.arange(1, n + 1) / n * dt)[:, None, None]
+    return raw0 + a * s - a * tau + (y0 - raw0 + a * tau) * np.exp(-s / tau)
 
 
 def _crossings(d0: np.ndarray, d1: np.ndarray, c: np.ndarray, n: np.ndarray, sign: float) -> tuple[np.ndarray, np.ndarray]:
@@ -144,13 +170,24 @@ def emulate(images, times, state: EventState, spec: EventSpec, rng: np.random.Ge
     rng = rng if rng is not None else np.random.default_rng(0)
     h, w = st.shape
     pix, ts, ps = [], [], []
+    seq = []   # (log intensity the comparator sees, time) in order
     for image, t in zip(images, times):
         t = float(t)
-        if t <= st.time:
+        t_prev = seq[-1][1] if seq else st.time
+        if t <= t_prev:
             continue
         log = log_intensity(image, spec)
         if log.shape != st.shape:
             raise ValueError(f"an image of {log.shape[1]} x {log.shape[0]} for pixels of {w} x {h}")
+        if spec.cutoff_hz > 0.0:   # the photoreceptor's low-pass: the interval in pieces of the filtered log intensity
+            raw0, y0 = (st.raw if st.raw is not None else st.log) if not seq else seq[-1][2], seq[-1][0] if seq else st.log
+            ys = lowpass_log(raw0, log, y0, t - t_prev, spec)
+            seq += [(ys[k], t_prev + (k + 1) / len(ys) * (t - t_prev), log) for k in range(len(ys))]
+        else:
+            seq.append((log, t, log))
+    for log, t, raw in seq:
+        if spec.cutoff_hz > 0.0:
+            st.raw = raw
         dt = t - st.time
         drift = spec.leak_hz * st.c_on * dt           # the reference leaks down by this over the interval
         d0, d1 = st.log - st.ref, log - st.ref + drift  # linear in between: the change since the reference
