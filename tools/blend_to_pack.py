@@ -1753,6 +1753,42 @@ def run_inside(cfg: dict) -> None:
                 shader = next(b for b in branches if b.type in DIFFUSE_LIKE)
                 stat["mix"] = "diffuse + glossy coat"
             # else: shade() takes it (a blend of two surfaces, or its first non-transparent branch)
+        def fresnel_share(sock, stat: dict) -> float | None:
+            """A Mix factor c * Fresnel(ior) through Math nodes, Backfacing read as 0 (the front: architectural glass,
+            ``Fresnel * (1 - Backfacing)``, BUNDANG11_02's and SEOUL9_06's panes): c times Fresnel's cosine-weighted mean
+            over the hemisphere, as a constant share. None for any other factor."""
+            ops = {"ADD": lambda x, y: x + y, "SUBTRACT": lambda x, y: x - y, "MULTIPLY": lambda x, y: x * y,
+                   "DIVIDE": lambda x, y: x / y if y else 0.0, "MINIMUM": min, "MAXIMUM": max}
+            ior = []
+
+            def ev(s, F, depth=0):   # the factor's value for Fresnel = F, or None
+                s = skip_reroute(s)
+                if not s.is_linked:
+                    return float(s.default_value)
+                n_, out = s.links[0].from_node, s.links[0].from_socket.name
+                if depth > 8:
+                    return None
+                if n_.type == "FRESNEL" and not n_.inputs["IOR"].is_linked:
+                    ior.append(float(n_.inputs["IOR"].default_value))
+                    return F
+                if n_.type == "NEW_GEOMETRY" and out == "Backfacing":
+                    return 0.0
+                if n_.type == "MATH" and n_.operation in ops and not n_.use_clamp:
+                    x, y = (ev(i, F, depth + 1) for i in n_.inputs[:2])
+                    return None if x is None or y is None else ops[n_.operation](x, y)
+                return None
+
+            f0, f1 = ev(sock, 0.0), ev(sock, 1.0)
+            if f0 is None or f1 is None or abs(f0) > 1e-6 or not ior or len(set(ior)) > 1 or ior[0] <= 1.0:
+                return None
+            n = ior[0]
+            ci = np.linspace(1e-4, 1.0, 2000)   # cos of the incidence angle; unpolarized dielectric Fresnel
+            ct = np.sqrt(np.clip(1 - (1 - ci ** 2) / n ** 2, 0, 1))
+            fr = 0.5 * (((ci - n * ct) / (ci + n * ct)) ** 2 + ((n * ci - ct) / (n * ci + ct)) ** 2)
+            mean = float(np.trapz(fr * 2 * ci, ci))
+            stat["fresnel_share"] = {"scale": round(f1, 4), "ior": n, "mean_fresnel": round(mean, 4)}
+            return f1 * mean
+
         def thin_sheet(node, stat: dict) -> str | None:
             """Mix(constant, Transparent, a smooth Glossy), mostly transparent: a window pane made of one face (Infinigen's
             ``shader_window_glass``, the GEN scenes' ``ir_bg_glass``). A ``mask`` over a mirror, which is that mix: the ray
@@ -1761,10 +1797,12 @@ def run_inside(cfg: dict) -> None:
             non-transparent branch, as other Transparent mixes are, every such window was a perfect mirror that kept the
             daylight out.)"""
             fs, a, b = (skip_reroute(i) for i in node.inputs[:3])
-            if fs.is_linked or not (a.is_linked and b.is_linked):
+            if not (a.is_linked and b.is_linked):
                 return None
             n1, n2 = a.links[0].from_node, b.links[0].from_node
-            share = float(fs.default_value)
+            share = float(fs.default_value) if not fs.is_linked else fresnel_share(fs, stat)
+            if share is None:
+                return None
             if n1.type != "BSDF_TRANSPARENT":
                 n1, n2, share = n2, n1, 1.0 - share
             rough = scalar_const(n2.inputs["Roughness"], 1.0)[0] if n2.type in ("BSDF_GLOSSY", "BSDF_ANISOTROPIC") else 1.0
