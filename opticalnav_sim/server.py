@@ -3089,12 +3089,15 @@ class Resident:
                     tab = build_portal_tab(mi, self.scene)
                     self._portal_tab = mi.Float(tab) if len(tab) else None
                     print(f"[resident] portal: {len(tab) // 9} glass panes", flush=True)
+                pt = mi.traverse(it)
+                kt = next((k for k in pt.keys() if k.endswith("portal_tab")), None)
+                if kt is None or not any(k.endswith("rt_portal") for k in pt.keys()):
+                    # a plugin without the portal ignored the view's "portal" silently (the same picture as 0)
+                    raise RuntimeError("OPTICALNAV_PORTAL=1, but this Mitsuba build's path_nocaustics has no portal "
+                                       "(mitsuba/path_nocaustics.cpp, build it again)")
                 if self._portal_tab is not None:
-                    pt = mi.traverse(it)
-                    kt = next((k for k in pt.keys() if k.endswith("portal_tab")), None)
-                    if kt:
-                        pt[kt] = self._portal_tab
-                        pt.update()
+                    pt[kt] = self._portal_tab
+                    pt.update()
             if FAR_ALBEDO:   # the shapes' albedo, once per scene (its kernels traced and compiled here, not in a recording)
                 if getattr(self, "_albedo", None) is None:
                     self._albedo = mi.Float(self._albedo_cached().ravel())
