@@ -664,7 +664,7 @@ callables (one per BSDF, texture, shape and emitter method; 310 in BUNDANG11_08'
 rest, all in parallel, and links them in one pipeline. The code is the same, so the frame is the same (bitwise, below); OptiX's disk
 cache then keeps each callable on its own, so a kernel that differs in a few callables (another seed, a scene sharing materials)
 compiles only those. `DRJIT_OPTIX_SPLIT=0` compiles one module as before. BUNDANG11_08, cold caches, 3090 / 32 cores (Device 2;
-the 5090 is not measured yet):
+the 5090 below):
 
 | | one module | split |
 |---|---|---|
@@ -675,6 +675,19 @@ the 5090 is not measured yet):
 Albedo tables of both bitwise equal; the spawn-0 view, 512 x 384, 16 spp, same seed, box filter (`stokes`/`path` of base.xml),
 bitwise equal (max abs diff 0, PSNR inf); a Cornell box with six BSDFs too. The OptiX cache of the split
 kernels took 49 MB for this scene.
+
+The 5090 machine (32 threads, 2026-12-15, through the render server: load, albedo table and a first 512 x 384, 16 spp
+view, cold Dr.Jit, OptiX and albedo caches; `/mnt/d/opticalnav_goldpass/b11_test`). b10 is one module, b11 the split:
+
+| first view, cold | b10 | b11 | albedo table b10 / b11 | render kernel build b10 |
+|---|---|---|---|---|
+| BUNDANG11_08 | 236.6 s, 231.6 s | 99.7 s, 99.5 s | 75.9 s / 20.5 s | 98 s |
+| SEOUL9_07 (1495 meshes) | 1367.8 s | 353.4 s | 580.6 s / 118.3 s | 649 s |
+
+Another seed costs 0.1 s on both: the seed is a runtime value of the frozen kernel, not a constant. The frames of b10 and
+b11 are not bitwise equal here, but neither are two cold runs of one build (BUNDANG11_08: b10 against b10 mean abs diff
+0.0105, b10 against b11 0.0072): the albedo table changes from run to run (395 to 401 shapes met by the same rays), a
+nondeterminism older than the patch, not yet traced.
 
 ### Pipelining and the frame-rate ceiling
 
