@@ -5901,16 +5901,39 @@ class Renderer:
         """A view's ``"camera": {"lens": true}``: the camera model's intrinsics at the view's width x height (its lens
         distortion; the aspect must be the camera's: 4:3 for the TRI032S) and the wider pinhole render that holds every
         ray of it (hw.optics.render_plan). The view's own hfov_deg is ignored: the lens sets the field of view."""
-        from .hw import cameras, optics
+        from .hw import optics
         cam = view["camera"]
         model = cam.get("model", "LucidTRI032S")
-        spec = getattr(cameras, model)()
+        spec = Renderer.camera_spec(cam)
         full = spec.full_intrinsics()
         w, h = int(view["width"]), int(view["height"])
         if abs(w / h - full.width / full.height) > 0.01:
             raise ValueError(f'"lens": {model} pictures are {full.width}:{full.height}; {w} x {h} is another aspect')
         k = full.scaled(w, h)
         return k, optics.render_plan(k)
+
+    # the factory names "camera" took first, as the configuration's registry names them
+    CAMERA_ALIASES = {"LucidTRI032S": "lucid_tri032s", "LucidTDR054S": "lucid_tdr054s", "FlirBFS51S5PC": "flir_bfs_51s5pc"}
+
+    @staticmethod
+    def camera_spec(cam: dict):
+        """A view's "camera" model (default the TRI032S) from the robot configurations' camera registry (hw.config.CAMERAS:
+        lucid_tri032s, lucid_tdr054s, flir_bfs_51s5pc, oak_d_pro_rgb, and any a robot file registers; the factory names
+        LucidTRI032S, LucidTDR054S, FlirBFS51S5PC too). "profile": "datasheet": the maker's numbers in full where the
+        model has them (the TRI032S: EMVA 1288 K, dark current, DSNU, PRNU, the lens's published relative illumination);
+        the default stays as the VLN runs of 2026-12 had it."""
+        from .hw import config
+        name = cam.get("model", "LucidTRI032S")
+        key = Renderer.CAMERA_ALIASES.get(name, name)
+        if key not in config.CAMERAS:
+            raise ValueError(f"camera model {name!r}: one of {', '.join(sorted(config.CAMERAS))}")
+        factory = config.CAMERAS[key]
+        if cam.get("profile", "default") == "datasheet":
+            try:
+                return factory(datasheet=True)
+            except TypeError:   # a model without datasheet numbers beyond its default
+                pass
+        return factory()
 
     @staticmethod
     def _camera_image(view: dict, out: dict, intrinsics=None) -> dict[str, np.ndarray]:
@@ -5926,13 +5949,7 @@ class Renderer:
         from .hw.optics import Intrinsics
         cam = view["camera"]
         cam = {"model": cam} if isinstance(cam, str) else (dict(cam) if isinstance(cam, dict) else {})
-        model = cam.get("model", "LucidTRI032S")
-        if not model.startswith("Lucid") and not model.startswith("Flir") or not hasattr(cameras, model):
-            raise ValueError(f"camera model {model!r}: one of LucidTRI032S, LucidTDR054S, FlirBFS51S5PC")
-        # "profile": "datasheet": the maker's numbers in full where the model has them (TRI032S: EMVA 1288 K, dark current,
-        # DSNU, PRNU; the lens's published relative illumination); the default stays as the VLN runs of 2026-12 had it
-        datasheet = cam.get("profile", "default") == "datasheet"
-        spec = getattr(cameras, model)(datasheet=True) if datasheet and model == "LucidTRI032S" else getattr(cameras, model)()
+        spec = Renderer.camera_spec(cam)
         s0 = out.get("radiance") if out.get("radiance") is not None else out.get("s0")
         if s0 is None:
             raise ValueError('"camera" needs an image (rgb or polar mode)')
@@ -5941,7 +5958,11 @@ class Renderer:
         if intrinsics is None:   # a pinhole of the view's field of view
             fx = (w / 2) / math.tan(math.radians(float(view.get("hfov_deg", 60.0))) / 2)
             intrinsics = Intrinsics(w, h, fx, fx, (w - 1) / 2, (h - 1) / 2)
-        frame = SimpleNamespace(s0=s0, s1=out.get("s1"), s2=out.get("s2"), s3=None, pose=None, time=0.0, intrinsics=intrinsics)
+        if spec.polarized and (out.get("s1") is None or out.get("s2") is None):
+            raise ValueError(f'"camera" {spec.model} is a polarization camera: render the view in mode "polar"')
+        from .hw.transform import camera_from_render, optical_pose
+        pose = optical_pose(camera_from_render(view["camera_to_world"])) if view.get("camera_to_world") is not None else None
+        frame = SimpleNamespace(s0=s0, s1=out.get("s1"), s2=out.get("s2"), s3=None, pose=pose, time=0.0, intrinsics=intrinsics)
         exposure_s, gain_db = cam.get("exposure_s"), float(cam.get("gain_db", 0.0))
         if exposure_s and cam.get("auto_gain"):   # a time the motion blur fixed: the auto exposure's gain for it
             t = float(exposure_s)

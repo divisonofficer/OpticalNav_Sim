@@ -85,6 +85,13 @@ def camera_to_world(world_from_camera: np.ndarray) -> np.ndarray:
     return WORLD_TO_MITSUBA @ np.asarray(world_from_camera, dtype=np.float64) @ _BODY_TO_RENDER
 
 
+def camera_from_render(camera_to_world_matrix) -> np.ndarray:
+    """The inverse of camera_to_world: a render server view's ``camera_to_world`` (dataset convention, Y-up world) as
+    the camera's pose in the world frame with body axes (x along the optical axis): what optical_pose takes."""
+    c2w = np.asarray(camera_to_world_matrix, dtype=np.float64).reshape(4, 4)
+    return np.linalg.inv(WORLD_TO_MITSUBA) @ c2w @ np.linalg.inv(_BODY_TO_RENDER)
+
+
 def optical_pose(world_from_camera: np.ndarray) -> np.ndarray:
     """World pose of a camera's optical frame (z forward, x right, y down): what a calibration's extrinsics refer to."""
     return np.asarray(world_from_camera, dtype=np.float64) @ BODY_TO_OPTICAL

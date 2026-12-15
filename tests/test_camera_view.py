@@ -100,3 +100,27 @@ def test_rescale_brings_a_smaller_render_to_the_size_asked_for():
     assert np.allclose(got["depth"], 2.0)
     assert got["instance"].dtype == np.int32 and set(np.unique(got["instance"])) <= set(range(7))   # labels never blended
     assert abs(float(got["radiance"].mean()) - float(out["radiance"].mean())) < 0.01
+
+
+def test_camera_models_from_the_configuration_registry():
+    for name in ("LucidTRI032S", "lucid_tri032s", "oak_d_pro_rgb", "lucid_tdr054s"):
+        got = Renderer._camera_image({"camera": name, "hfov_deg": 70, "seed": 1}, {"radiance": room(0.01)})
+        assert got["rgb"].dtype == np.uint8 and got["rgb"].shape == (96, 128, 3)
+
+
+def test_polarization_camera_needs_the_polar_mode_and_gets_the_pose():
+    import math
+    c2w = np.eye(4).tolist()
+    with pytest.raises(ValueError, match="polar"):
+        Renderer._camera_image({"camera": "FlirBFS51S5PC", "hfov_deg": 70, "camera_to_world": c2w}, {"radiance": room(0.5)})
+    s0 = room(0.5)
+    s1, s2 = (0.2 * s0).astype(np.float32), np.zeros_like(s0)
+    got = Renderer._camera_image({"camera": {"model": "flir_bfs_51s5pc", "seed": 1}, "hfov_deg": 70, "camera_to_world": c2w},
+                                 {"s0": s0, "s1": s1, "s2": s2})
+    assert got["rgb"].dtype == np.uint8 and got["rgb"].ndim == 3   # the colour image of a 2x2-polarizer mosaic (half size)
+
+
+def test_camera_from_render_inverts_camera_to_world():
+    from opticalnav_sim.hw.transform import camera_from_render, camera_to_world, rpy_matrix
+    m = np.eye(4); m[:3, :3] = rpy_matrix(0.1, -0.2, 0.7); m[:3, 3] = (1.0, 2.0, 0.5)
+    assert np.allclose(camera_from_render(camera_to_world(m)), m)
