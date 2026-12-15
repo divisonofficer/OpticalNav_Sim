@@ -39,7 +39,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from collections import Counter, OrderedDict
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dc_replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -2361,6 +2361,7 @@ class Look:
     far_albedo_m: tuple = ()         # its band (near, far) in metres; () the server's FAR_ALBEDO_M
     light_scale: tuple = ()          # ((light id, factor), ...): single lights dimmed, brightened or off (0), e.g. clicked
     sun: float = 1.0                 # the scene's sun lamps (directional emitters) times this: 0 at night (lighting scenarios)
+    gate: tuple = ()                 # (lo, hi) m: the phasor sums count paths of this total length only (a transient bin), else ()
     phasor: tuple = ()               # modulation frequencies (Hz): the flash pass's phasors (path_nocaustics phasor_freqs), else ()
     portal: float = 0.0              # share of diffuse bounces aimed at the glass panes (PORTAL); 0 off
     shutter: tuple = ()              # camera poses (camera_to_world, 16 floats each) over the exposure: motion blur (launch)
@@ -3050,6 +3051,9 @@ class Resident:
             values["rt_glass"] = int(bool(getattr(self, "glass_nee", True)))
         if PORTAL:
             values["rt_portal"] = float(getattr(self, "portal", 0.0))
+        if phasor:   # the plugin has the window inputs when it sums phasors
+            lo, hi = tuple(getattr(self, "gate", ())) or (0.0, 1e30)
+            values["rt_gate_lo"], values["rt_gate_hi"] = float(lo), float(hi)
         if SECONDARY_LOD:
             values["rt_lod"] = int(bool(getattr(self, "secondary_lod", True)))
         if FAR_ALBEDO:
@@ -3119,7 +3123,7 @@ class Resident:
             for k in p.keys():
                 short = k.rsplit(".", 1)[-1]
                 if short in values:   # opaque: a new value, the same recording
-                    p[k] = dr.opaque(mi.Float if short in ("rt_sky_nir", "rt_far_near", "rt_far_far", "rt_portal") else mi.UInt32, values[short])
+                    p[k] = dr.opaque(mi.Float if short in ("rt_sky_nir", "rt_far_near", "rt_far_far", "rt_portal", "rt_gate_lo", "rt_gate_hi") else mi.UInt32, values[short])
             p.update()
             self._runtime_written[key] = dict(values)
         return it
@@ -4049,6 +4053,7 @@ class Resident:
         self.glass_nee = bool(look.glass_nee)  # light samples through glass (likewise)
         self.secondary_lod = bool(look.secondary_lod)  # fewer noise octaves after the first vertex (likewise)
         self.portal = float(look.portal)  # the share of bounces aimed at the glass panes (likewise)
+        self.gate = tuple(look.gate)  # a transient bin's window on the phasor sums (a runtime input)
         self.phasor = tuple(look.phasor)  # the flash pass's phasor frequencies (likewise): the film has 2 F + 1 more channels
         self.far_albedo = bool(look.far_albedo)  # far surfaces' indirect light by albedo (likewise)
         self.far_albedo_m = tuple(look.far_albedo_m) or FAR_ALBEDO_M
@@ -5587,6 +5592,30 @@ class Renderer:
             elif flash_band == "rgb":
                 raise ValueError('"phasor" needs a flash that lights the near-infrared band ("flash_band": "nir")')
             far_albedo = False   # a far vertex's albedo shortcut has no path length: this view traces them all
+        # "transient": {"bins": B (1..64, default 16), "dt_s": 0.5e-9, "t0_s": 0.0}: the flash's light by time of flight (flash -> surface ->
+        # camera, absolute from the flash, c dt long a bin): "transient" (B, H, W) and "transient_edges_s" (B + 1). B renders of the one
+        # recording, each with a time window; the view's own spp is each bin's (cost B times the view's). Near-infrared lane, no denoise.
+        transient = ()
+        if view.get("transient") is not None:
+            tr = view["transient"] if isinstance(view["transient"], dict) else {}
+            B, dt, t0 = int(tr.get("bins", 16)), float(tr.get("dt_s", 0.5e-9)), float(tr.get("t0_s", 0.0))
+            if not 1 <= B <= 64 or not 1e-12 <= dt <= 1e-6 or not 0.0 <= t0 <= 1e-6:
+                raise ValueError('"transient" is {"bins": 1..64, "dt_s": 1 ps .. 1 us, "t0_s": 0 .. 1 us}')
+            if view.get("phasor") is not None:
+                raise ValueError('"transient" and "phasor" are separate views')
+            if not RUNTIME_SETTINGS:
+                raise ValueError('"transient" needs a server started with OPTICALNAV_RUNTIME_SETTINGS=1 (its windows are runtime inputs)')
+            if view.get("renderer", "path") != "path" or str(view.get("bands", "rgb")) != "nir" or denoise:
+                raise ValueError('"transient" is for the path tracer\'s near-infrared band ("bands": "nir"), not denoised')
+            if view.get("shutter_path") or view.get("render_scale", 1.0) != 1.0 or view.get("upscale") or view.get("temporal"):
+                raise ValueError('"transient" is not combined with shutter_path, render_scale/upscale or "temporal"')
+            transient = (B, dt, t0)
+            phasor = (1e6,)   # the machinery of the phasor sums: its total is the window's energy
+            if "flash_band" not in view:
+                flash_band = "nir"
+            elif flash_band == "rgb":
+                raise ValueError('"transient" needs a flash that lights the near-infrared band ("flash_band": "nir")')
+            far_albedo = False
         far_albedo_m = tuple(float(v) for v in (view.get("far_albedo_m") or ()))[:2]
         if not 0 <= ris <= 64:
             raise ValueError("ris must be 0 (the server's default) .. 64")
@@ -5692,7 +5721,7 @@ class Renderer:
         look = (lights, env_map, env_scale, env_rot % 360.0, bands, flash_band, tuple(sorted(nir.items())), lighting,
                 mirrors, lamps, flash_scale, flash_pdf, flash_offset, max_depth, caustics, split, nir_range, rr_depth,
                 renderer, raster_aa, placed, moved, solid_filter, light_scale, ris, glass_nee, secondary_lod,
-                far_albedo, far_albedo_m, sun, shutter, portal, phasor)
+                far_albedo, far_albedo_m, sun, shutter, portal, phasor, transient)
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None,
@@ -5709,7 +5738,7 @@ class Renderer:
                                                                         renderer, raster_aa, placed, moved,
                                                                         solid_filter, light_scale, ris, glass_nee,
                                                                         secondary_lod, far_albedo, far_albedo_m,
-                                                                        sun, shutter, portal, phasor) = key
+                                                                        sun, shutter, portal, phasor, transient) = key
         if renderer == "cycles":  # a Blender process, not a Mitsuba scene: nothing of the path tracer is loaded for it
             return self._cycles_start(key, cams, started - submitted)
         if only_resident and not any(k[0] == scan for k in self.cache):
@@ -5787,9 +5816,18 @@ class Renderer:
                     if "flash" not in passes:
                         raise ValueError('"phasor" needs a variant with the camera flash (an active one)')
                     run = ("flash",)
-                handles = {b: [resident.launch(cams[0], width, height, hfov, spp, seed, p, follow, look)
-                               for p in run] for b, look in looks.items()}
-                if len(run) > 1:  # added on the GPU, read back once
+                if transient:   # one launch a bin: the same recording, its window as the runtime input (lo, hi path length, m)
+                    if "flash" not in passes:
+                        raise ValueError('"transient" needs a variant with the camera flash (an active one)')
+                    B, dt, t0 = transient
+                    edges = (t0 + dt * np.arange(B + 1)) * 299792458.0
+                    handles = {b: [resident.launch(cams[0], width, height, hfov, spp, seed, "flash", follow,
+                                                   dc_replace(look, gate=(float(edges[i]), float(edges[i + 1]))))
+                                   for i in range(B)] for b, look in looks.items()}
+                else:
+                    handles = {b: [resident.launch(cams[0], width, height, hfov, spp, seed, p, follow, look)
+                                   for p in run] for b, look in looks.items()}
+                if len(run) > 1 and not transient:  # added on the GPU, read back once
                     handles = {b: [self._sum_handles(hs)] for b, hs in handles.items()}
                 if unpolarized and resident.rgbn:  # S0 is all an unpolarized frame reads: 4 of the film's 19 channels
                     handles = {b: [(resident.intensity_lanes(h[0]), *h[1:]) for h in hs] for b, hs in handles.items()}
@@ -5829,6 +5867,9 @@ class Renderer:
                     if phasor:   # the last 2 F + 1 channels (Re, Im per frequency, total) are not a band's
                         nph = 2 * len(phasor) + 1
                         phasor_raw = next(iter(done.values()))[0][0][..., -nph:].astype(np.float32)
+                        if transient:   # a bin each launch: its window's energy (the total channel)
+                            transient_bins = np.stack([img[..., -1] for img, _ in next(iter(done.values()))]).astype(np.float32)
+                            done = {b: [d[0]] for b, d in done.items()}
                         done = {b: [(img[..., :-nph], bd) for img, bd in d] for b, d in done.items()}
                     per_band = {b: [[img] for img, _ in d] for b, d in done.items()}
                     breakdowns = [bd for d in done.values() for _, bd in d]
@@ -5868,7 +5909,11 @@ class Renderer:
                     bands_out[0] = [[v[:, m:m + int(width)] for v in views] for views in dual]
                     bands_out[1] = [[v[:, wm + m:wm + m + int(width)] for v in views] for views in dual]
                 outs, *rest = self._assemble(key, cams, bands_out, parts, render_s, guide_maps)
-                if phasor:
+                if transient:
+                    for out in outs:
+                        out["transient"] = np.ascontiguousarray(transient_bins)
+                        out["transient_edges_s"] = (transient[2] + transient[1] * np.arange(transient[0] + 1)).astype(np.float64)
+                elif phasor:
                     for out in outs:
                         out["phasor"] = np.ascontiguousarray(
                             phasor_raw[..., :-1].reshape(phasor_raw.shape[0], phasor_raw.shape[1], len(phasor), 2)

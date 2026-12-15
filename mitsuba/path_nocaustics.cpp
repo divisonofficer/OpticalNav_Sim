@@ -152,6 +152,8 @@ public:
             if (m_phasor_w.size() > 4)
                 Throw("phasor_freqs: at most 4 frequencies");
         }
+        m_rt_gate_lo = 0.f;
+        m_rt_gate_hi = 1e30f;
         if constexpr (dr::is_jit_v<Float>) {
             m_rt_portal = dr::opaque<Float>(m_portal);
             m_rt_max_depth = dr::opaque<UInt32>(m_max_depth);
@@ -165,6 +167,8 @@ public:
             m_rt_far_on = dr::opaque<UInt32>(m_far_albedo ? 1u : 0u);
             m_rt_far_near = dr::opaque<Float>(1.f);
             m_rt_far_far = dr::opaque<Float>(10.f);
+            m_rt_gate_lo = dr::opaque<Float>(0.f);
+            m_rt_gate_hi = dr::opaque<Float>(1e30f);
         }
         m_assist = std::string(props.get<std::string_view>("assist", ""));
         m_hidden = std::string(props.get<std::string_view>("hidden", ""));
@@ -339,6 +343,10 @@ public:
             cb->put("rt_far_near", m_rt_far_near, ParamFlags::NonDifferentiable);
             cb->put("rt_far_far", m_rt_far_far, ParamFlags::NonDifferentiable);
             cb->put("rt_portal", m_rt_portal, ParamFlags::NonDifferentiable);
+            if (!m_phasor_w.empty()) {   // a time window on the phasor sums: paths of length [lo, hi) m only (transient bins)
+                cb->put("rt_gate_lo", m_rt_gate_lo, ParamFlags::NonDifferentiable);
+                cb->put("rt_gate_hi", m_rt_gate_hi, ParamFlags::NonDifferentiable);
+            }
         }
     }
 
@@ -1377,6 +1385,7 @@ public:
     int m_phasor_lane = -1;
     std::vector<ScalarFloat> m_phasor_w;   // phasor_freqs: 2 pi f / c0 (1/m) each
     Float m_rt_portal;
+    Float m_rt_gate_lo, m_rt_gate_hi;
     Float m_portal_tab;   // portal: 9 floats a window pane (centre, half edge u, half edge v)
     Float m_albedo_tab;   // far_albedo: shape registry id -> 4 floats (R, G, B, N), the server's
     UInt32 m_rt_max_depth, m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized;   // runtime_settings: the inputs
@@ -1424,7 +1433,7 @@ public:
     template <typename A> void phasor_add(A &ph, const Float &c, const Float &L, const Mask &m) const {
         if (m_phasor_w.empty())
             return;
-        Float cm = dr::select(m, c, 0.f);
+        Float cm = dr::select(m && L >= m_rt_gate_lo && L < m_rt_gate_hi, c, 0.f);
         for (size_t k = 0; k < m_phasor_w.size(); ++k) {
             auto [sn, cs] = dr::sincos(m_phasor_w[k] * L);
             ph[2 * k] += cm * cs;
@@ -1436,7 +1445,7 @@ public:
     MI_DECLARE_CLASS(PathNoCausticsIntegrator)
     MI_TRAVERSE_CB(Base, m_grid_meta, m_grid_pdf, m_grid_prob, m_grid_alias, m_grid_lut, m_hidden_tab, m_rt_max_depth,
                    m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized, m_rt_sky_nir, m_rt_ris, m_rt_glass, m_rt_lod,
-                   m_rt_far_on, m_rt_far_near, m_rt_far_far, m_albedo_tab, m_rt_portal, m_portal_tab)
+                   m_rt_far_on, m_rt_far_near, m_rt_far_far, m_albedo_tab, m_rt_portal, m_portal_tab, m_rt_gate_lo, m_rt_gate_hi)
 };
 
 MI_EXPORT_PLUGIN(PathNoCausticsIntegrator)
