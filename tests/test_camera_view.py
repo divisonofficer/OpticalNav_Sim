@@ -154,3 +154,15 @@ def test_intensity_lanes_takes_a_numpy_film():
     img = np.arange(4 * 5 * 20, dtype=np.float32).reshape(4, 5, 20)
     got = Resident.intensity_lanes(object(), img)
     assert got.shape == (4, 5, 4) and np.array_equal(got[..., 3], img[..., 7])
+
+
+def test_edmund_35mm_lens_fits_its_datasheet():
+    """One-term fit to Edmund #89-410: -20.95 % at the 1/1.8" corner, 102.4 degrees across its width."""
+    import math
+    from opticalnav_sim.hw import cameras
+    lens = cameras.EdmundC35()
+    k1, f = lens.dist[0], lens.focal_mm
+    xu = math.sqrt(-0.2095 / k1)                                       # where the distortion reaches -20.95 %
+    assert abs(f * xu * (1 + k1 * xu * xu) - 4.5) < 0.02               # ... is the corner (half of 9.0 mm)
+    x = math.tan(math.radians(51.2))
+    assert abs(f * x * (1 + k1 * x * x) - 3.6) < 0.02                  # 102.4 degrees over 7.2 mm

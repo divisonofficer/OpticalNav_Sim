@@ -99,6 +99,17 @@ def FujinonHF6XA5M(f_number: float = 4.0, datasheet_falloff: bool = False) -> Le
                     note="effective focal length and k1 fitted to the datasheet's angle of view: calibrate")
 
 
+def EdmundC35(f_number: float = 2.0) -> LensSpec:
+    """Edmund Optics 3.5 mm C Series (#89-410, sold by LUCID as "C-Mount 1/1.8in 3.5mm f/2"): F2 to F16, up to 1/1.8",
+    maximum distortion -20.95 %, 102.4 degrees horizontal at the maximum format (datasheet,
+    https://cse.sc.edu/~adowney2/resources/data_sheets/edmundoptics_spec_89410.pdf; https://thinklucid.com/?p=169870).
+    A one-term radial model fitted to both numbers over 1/1.8" (7.2 x 5.4 mm): an effective focal length of 3.23 mm and
+    k1 = -0.0675 (on the IMX265's 7.07 mm width: 101 degrees). A strong barrel lens: one term is a rough stand-in, its
+    calibration replaces it (CameraSpec.calibration). Relative illumination not published: cos^4."""
+    return LensSpec("Edmund Optics 3.5 mm C Series", 3.23, float(f_number), 9.0, (-0.0675, 0.0, 0.0, 0.0, 0.0),
+                    barrel_mm=(30.0, 31.0), note="effective focal length and k1 fitted to the datasheet: calibrate")
+
+
 # Sony IMX490 (LUCID's EMVA 1288 brief for the TRI054S: temporal dark noise 0.54 e-, dynamic range 123.6 dB, maximum SNR
 # 50.8 dB, combined saturation capacity 120 000 e-). Each pixel has a large and a small photodiode, each read at a high
 # and a low conversion gain: four 12-bit readouts of one exposure. How sensitivity and capacity split over the four is
