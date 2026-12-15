@@ -369,6 +369,12 @@ export LD_LIBRARY_PATH=/usr/lib/wsl/lib:$LD_LIBRARY_PATH
 * **`path_nocaustics` `hidden_tab`** (2026-11-28): the hidden lights as a table the server writes (shape registry id -> hidden), not a
   comparison with each one. The comparisons wrote registry ids into the render kernel; with Mitsuba's parallel XML load those ids
   changed from run to run, so did the kernel's code, and its compiled form never came from the cache (see *First frame*).
+* **Deterministic mesh merge** (2026-12-15, `mitsuba/mitsuba_merge_deterministic.patch`): the `merge` shape (every XML load
+  merges meshes by default) emitted its merged meshes in `std::unordered_map` order, keyed by BSDF pointers, so `scene.shapes()`, the
+  OptiX build order and the hit on coincident surfaces (BUNDANG11_08's two `small_whole_crystal_chandelier_*__part_2` lie on each
+  other) changed from run to run, even with a serial load. The albedo table had 380–383 shapes on BUNDANG11_08 (395–401 on the 5090)
+  run to run. Now first-seen order: 6 loads gave the same shape order and a bitwise-equal albedo table, 3 `path` frames (512x384
+  16 spp, three 3090s) bitwise equal.
 * **`cyclestex`** (2026-11-28, `mitsuba/cyclestex.cpp`): Blender's texture nodes evaluated per lookup with Cycles' own functions. See
   *Procedural materials*.
 
@@ -376,6 +382,7 @@ export LD_LIBRARY_PATH=/usr/lib/wsl/lib:$LD_LIBRARY_PATH
 git clone --recursive --branch v3.9.1 https://github.com/mitsuba-renderer/mitsuba3 mitsuba3-3.9.1
 cd mitsuba3-3.9.1 && git apply <opticalnav_sim>/mitsuba/mitsuba-3.9.1-opticalnav.patch
 (cd ext/drjit && git apply <opticalnav_sim>/mitsuba/drjit_optix_split_modules.patch)   # parallel OptiX compile (see First frame)
+git apply <opticalnav_sim>/mitsuba/mitsuba_merge_deterministic.patch   # same shape order every load (see below)
 mkdir build && cd build && cmake -GNinja .. -DPython_EXECUTABLE=/usr/bin/python3.10
 # in build/mitsuba.conf: "enabled": ["scalar_rgb", "cuda_rgb", "cuda_rgb_polarized", "cuda_rgbn_polarized", "cuda_rgbn"]
 cmake . && ninja
