@@ -85,3 +85,18 @@ def test_nir_seeing_cameras_render_at_least_256_spp():
     b2 = big.spawn(Spec(), at=Transform())
     c2 = big.spawn(config.CAMERAS["jai_fs3200d"](), attach_to=b2, mount=mount)
     assert c2.spec.request(big, c2)["view"]["spp"] == 512                              # never below the world's
+
+
+def test_nir_seeing_cameras_ask_for_a_path_length_of_10():
+    from opticalnav_sim.hw import cameras
+    world = hw.SimWorld(scene="s", client=Server(), dt=0.05, spp=64)
+    base = world.spawn(Spec(), at=Transform())
+    mount = Transform((0.0, 0.0, 0.5))
+    got = {}
+    for key, spec in (("jai", config.CAMERAS["jai_fs3200d"]()), ("nir", config.CAMERAS["lucid_tri032s_nir"]()),
+                      ("rgb", config.CAMERAS["lucid_tri032s"]()), ("off", cameras.LucidTRI032S_NIR(nir_depth=0))):
+        cam = world.spawn(spec, attach_to=base, mount=mount)
+        got[key] = spec.request(world, cam)["view"].get("max_depth")
+    assert got == {"jai": 10, "nir": 10, "rgb": None, "off": None}
+    cam = world.spawn(config.CAMERAS["jai_fs3200d"](), attach_to=base, mount=mount)
+    assert cam.spec.request(world, cam, max_depth=4)["view"]["max_depth"] == 4        # the call's own wins

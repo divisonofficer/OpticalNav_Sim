@@ -159,6 +159,7 @@ class CameraSpec(Sensor):
     lens: LensSpec = field(default_factory=FujinonHF6XA5M)
     model: str = "camera"
     nir_spp: int = 256                   # least samples a pixel for a camera that sees the NIR lane (0: the world's)
+    nir_depth: int = 10                  # least path length for it (0: the scene's own): NIR keeps arriving to bounce 12
     render_scale: float = 0.25
     body_mm: tuple = (29.0, 29.0, 45.0)      # width, height, length of the housing (drawn behind the lens)
     calibration: Intrinsics | None = None    # measured intrinsics, at the size they were measured: replaces the lens model
@@ -175,8 +176,16 @@ class CameraSpec(Sensor):
         return self.isp if self.isp is not None else Isp(tone="reinhard" if self.sensor.bit_depth > 16 else "srgb")
 
     def request(self, world, actor, spp=None, **options) -> dict:
-        r = world.request(actor, spp=self.samples(world, spp), **options)
+        r = world.request(actor, spp=self.samples(world, spp), **self.depth_option(options))
         return dict(r, views=[r["view"]])
+
+    def depth_option(self, options: dict) -> dict:
+        """``options`` with ``max_depth`` at ``nir_depth`` for a camera that sees the NIR lane, when the call gives none:
+        NIR is reflected by plants, walls and ground many times (PH64 wall, bounces 4 to 12 bring 94 % of it), and a scene
+        file's depth of 6 reads 10 % low (BUNDANG11_08). The server's own scenes already default to 10."""
+        if self.nir_depth and "max_depth" not in options and (self.sensor.band != "rgb" or isinstance(self, PrismCameraSpec)):
+            return dict(options, max_depth=int(self.nir_depth))
+        return options
 
     def samples(self, world, spp: int | None) -> int | None:
         """Samples a pixel for this camera's render: the caller's ``spp`` when given, else the world's, and at least
@@ -343,7 +352,7 @@ class PrismCameraSpec(CameraSpec):
                           calibration=self.calibration, drawn=False, isp=self.nir_isp, exposure=self.nir_exposure)
 
     def request(self, world, actor, spp=None, **options) -> dict:
-        r = world.request(actor, spp=self.samples(world, spp), **dict(options, bands="both"))
+        r = world.request(actor, spp=self.samples(world, spp), **self.depth_option(dict(options, bands="both")))
         return dict(r, views=[r["view"]])
 
     def read(self, world, actor, request, outs, develop=None) -> Reading:
