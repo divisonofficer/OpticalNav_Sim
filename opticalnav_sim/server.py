@@ -3833,10 +3833,12 @@ class Resident:
             return img
         off = img.shape[2] - nph - 16
         tail = img.shape[2] - nph
+        # the phasor channels are the film's last ones, kept only when there are some (an empty piece breaks dr.concat)
+        pieces = [img[:, :, 0:3], img[:, :, off + 3:off + 4]] + ([img[:, :, tail:]] if nph else [])
         if isinstance(img, np.ndarray):   # already read back (a path that hands numpy here): the same cut on the host
-            return np.concatenate([img[:, :, 0:3], img[:, :, off + 3:off + 4], img[:, :, tail:]], axis=2)
+            return np.concatenate(pieces, axis=2)
         import drjit as dr
-        return dr.concat([img[:, :, 0:3], img[:, :, off + 3:off + 4], img[:, :, tail:]], axis=2)
+        return dr.concat(pieces, axis=2)
 
     def park_bodies(self) -> None:
         """Every body link (and lamp) back where a load puts it, far below the scene: out of sight and out of the light,

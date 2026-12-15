@@ -166,3 +166,17 @@ def test_edmund_35mm_lens_fits_its_datasheet():
     assert abs(f * xu * (1 + k1 * xu * xu) - 4.5) < 0.02               # ... is the corner (half of 9.0 mm)
     x = math.tan(math.radians(51.2))
     assert abs(f * x * (1 + k1 * x * x) - 3.6) < 0.02                  # 102.4 degrees over 7.2 mm
+
+
+def test_intensity_lanes_with_and_without_phasor_channels():
+    """The phasor channels are the film's last 2F+1: kept when there are some, and no empty piece without (dr.concat takes none)."""
+    from opticalnav_sim.server import Resident
+    plain = Resident.__new__(Resident)
+    img = np.arange(4 * 5 * 20, dtype=np.float32).reshape(4, 5, 20)
+    got = plain.intensity_lanes(img)
+    assert got.shape == (4, 5, 4) and np.array_equal(got[..., 3], img[..., 7])
+    phased = Resident.__new__(Resident)
+    phased.phasor = (50e6, 90e6)
+    film = np.arange(4 * 5 * 25, dtype=np.float32).reshape(4, 5, 25)       # 20 + 2 * 2 + 1
+    got = phased.intensity_lanes(film)
+    assert got.shape == (4, 5, 9) and np.array_equal(got[..., 4:], film[..., 20:])
