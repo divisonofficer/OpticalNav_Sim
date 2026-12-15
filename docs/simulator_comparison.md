@@ -151,7 +151,7 @@ Wision Lab(UW–Madison, CMU, Portland State)의 VisionSIM은 CoRL 2026 논문�
 | 시간 효과 | 고유 프레임률로 렌더하고 RIFE로 보간해 고속 하위 프레임 생성 [82][84] | 노출 동안 포즈 2–16개 |
 | 데이터 | 실내 100장면, 정답 뷰 48만, 센서 8종(문서에는 "곧 공개") [84] | 수십 장면 |
 | 로봇·행동 | 개루프 지각 평가, 행동 공간 없음 [82] | 이산 그래프, 연속 로봇 |
-| sim-to-real | 센서 단위 비교: 열화상(FLIR Boson), iToF(Chronoptics), 이벤트(Prophesee EVK4), SPAD, dToF 디지털 트윈 [82]. **수치는 논문 뒷부분 요약에서만 봐서 미확인** | 없음 |
+| sim-to-real | 센서 단위 비교 [82]: 열화상은 FLIR Boson 대비 실제 가열 범위의 7.6% 평균 절대 오차, iToF는 Chronoptics 대비 위상 오차 0.13 rad(40 MHz에서 약 5.3 cm), 이벤트 수는 Prophesee EVK4 대비 양 1.5%·음 5.8%, SPAD 0.221 대 실측 0.229, dToF 디지털 트윈은 RMSE를 약 1.53 m 낮춤(논문 PDF에서 확인) | 없음 |
 
 읽히는 것:
 - 모달리티 폭은 VisionSIM이 가장 넓습니다.
