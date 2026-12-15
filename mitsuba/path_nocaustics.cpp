@@ -767,8 +767,8 @@ public:
 
         dr::tie(ls) = dr::while_loop(dr::make_tuple(ls),
             [](const LoopState& ls) { return ls.active; },
-            [this, scene, bsdf_ctx, &skip_assist, &assist_hits, assist_emitter, &hidden_shapes,
-             &skip_hidden, &shadow_blocked, &glass_shadow, &pass_shapes](LoopState& ls) {
+            [this, scene, bsdf_ctx, assist_emitter, &hidden_shapes, &shadow_blocked, &glass_shadow, &pass_shapes,
+             &is_hidden, &is_assist, &is_spec_hidden, &spec_shapes, &assist_shapes](LoopState& ls) {
 
             /* dr::while_loop implicitly masks all code in the loop using the
                'active' flag, so there is no need to pass it to every function */
@@ -1068,20 +1068,61 @@ public:
             ls.active = active_next && (!rr_active || rr_continue) &&
                         (throughput_max != 0.f);
 
-            // Reorder threads based on the shape they hit
-            ls.pi = scene->ray_intersect_preliminary(ls.ray,
-                                                     /* coherent = */ false,
-                                                     /* reorder = */ jit_flag(JitFlag::LoopRecord),
-                                                     /* reorder_hint = */ 0,
-                                                     /* reorder_hint_bits = */ 0,
-                                                     ls.active);
-            if (!hidden_shapes.empty())
-                skip_hidden(ls.ray, ls.pi, ls.active, true, ls.prev_nondiffuse);
-            if (m_assist_mode == AssistMode::Exclude)
-                skip_assist(ls.ray, ls.pi, ls.active);
-            else if (m_assist_mode == AssistMode::Split)
-                assist_hits(ls.ray, ls.pi, ls.result, ls.throughput, ls.prev_si, ls.prev_bsdf_pdf, ls.prev_bsdf_delta,
-                            ls.prev_caustic, ls.active);
+            bool merged = (!hidden_shapes.empty() || m_assist_mode != AssistMode::All);
+            // Reorder threads based on the shape they hit (the plain path; with hidden or assist shapes, below)
+            if (!merged)
+                ls.pi = scene->ray_intersect_preliminary(ls.ray,
+                                                         /* coherent = */ false,
+                                                         /* reorder = */ jit_flag(JitFlag::LoopRecord),
+                                                         /* reorder_hint = */ 0,
+                                                         /* reorder_hint_bits = */ 0,
+                                                         ls.active);
+            if (merged) {
+                /* The hidden and assist shapes a bounce's ray meets, stepped through by one traced call in a loop: a
+                   second closest-hit trace in the path loop never finishes on OptiX 7.6 (J0). Same rules as
+                   skip_hidden(back_only) / skip_assist / assist_hits, in the order the ray meets the shapes. */
+                Ray3f ray = ls.ray;
+                PreliminaryIntersection3f pi = dr::zeros<PreliminaryIntersection3f>(dr::width(ls.active));
+                S result = ls.result;
+                UInt32 nh = dr::zeros<UInt32>(dr::width(ls.active)), na = nh;
+                Mask pending = ls.active;
+                const Mask nondiffuse = ls.prev_nondiffuse;
+                size_t max_h = std::min(hidden_shapes.size(), (size_t) 2), max_a = assist_shapes.size();
+                std::tie(ray, pi, result, nh, na, pending) = dr::while_loop(
+                    std::make_tuple(ray, pi, result, nh, na, pending),
+                    [](const Ray3f &, const PreliminaryIntersection3f &, const S &, const UInt32 &, const UInt32 &,
+                       const Mask &pending) { return pending; },
+                    [&](Ray3f &ray, PreliminaryIntersection3f &pi, S &result, UInt32 &nh, UInt32 &na, Mask &pending) {
+                        PreliminaryIntersection3f pn = scene->ray_intersect_preliminary(ray, false, false, 0, 0, pending);
+                        dr::masked(pi, pending) = pn;
+                        Mask hit_h = false, hit_a = false;
+                        if (max_h > 0) {
+                            hit_h = pending && pi.is_valid() && is_hidden(pi.shape) && (nh < (uint32_t) max_h);
+                            SurfaceInteraction3f hs = pi.compute_surface_interaction(ray, +RayFlags::Minimal, hit_h);
+                            Mask spec_front = nondiffuse && !spec_shapes.empty() && is_spec_hidden(pi.shape);
+                            hit_h &= (dr::dot(hs.n, ray.d) > 0.f) || spec_front;
+                        }
+                        if (m_assist_mode == AssistMode::Exclude || m_assist_mode == AssistMode::Split)
+                            hit_a = pending && !hit_h && pi.is_valid() && is_assist(pi.shape) && (na < (uint32_t) max_a);
+                        Mask step = hit_h || hit_a;
+                        SurfaceInteraction3f si = pi.compute_surface_interaction(ray, +RayFlags::All, step);
+                        if (m_assist_mode == AssistMode::Split) {
+                            DirectionSample3f ds(scene, si, ls.prev_si);
+                            Float em_pdf = dr::select(ls.prev_bsdf_delta, 0.f,
+                                                      assist_emitter->pdf_direction(ls.prev_si, ds, hit_a && !ls.prev_bsdf_delta));
+                            Mask counted = hit_a && (si.emitter(scene) == EmitterPtr(assist_emitter)) &&
+                                           (ls.prev_bsdf_pdf > 0.f) && !ls.prev_caustic;
+                            S light = lift<S>(assist_emitter->eval(si, counted)) * mis_weight(ls.prev_bsdf_pdf, em_pdf);
+                            dr::masked(result, counted) = spec_fma(ls.throughput, light, result);
+                        }
+                        dr::masked(ray, step) = si.spawn_ray(ray.d);
+                        nh += dr::select(hit_h, 1u, 0u);
+                        na += dr::select(hit_a, 1u, 0u);
+                        pending = step;
+                    },
+                    "path_nocaustics_skip");
+                ls.ray = ray; ls.pi = pi; ls.result = result;
+            }
         });
 
         return {
