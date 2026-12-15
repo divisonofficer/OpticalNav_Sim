@@ -162,8 +162,11 @@ class CameraSpec(Sensor):
         (the same result); None, here."""
         from . import offload
         frame, light, exposure_s, gain_db, covered = world.meter(actor, request, outs[0])   # the auto exposure: here
+        # the unit of the sensor this camera is (its fixed pattern: two cameras of one model are two units)
+        import zlib
+        unit = zlib.crc32(actor.name.encode()) & 0xFFFF
         raw, picture = (develop or offload.develop)(self, light, exposure_s, gain_db, world.seed, covered, frame.intrinsics,
-                                                    frame.pose, frame.time)
+                                                    frame.pose, frame.time, unit=unit)
         return Reading(actor.name, self.modality, raw.time, raw.pose, {"raw": raw, "frame": frame}, picture,
                        {"model": self.model, "format": f"{raw.cfa} {raw.bit_depth}-bit", "size": f"{picture.shape[1]}x{picture.shape[0]}",
                         "exposure": f"{raw.exposure_s * 1e3:.2f} ms" + (f" +{raw.gain_db:.1f} dB" if raw.gain_db > 0.05 else "")})

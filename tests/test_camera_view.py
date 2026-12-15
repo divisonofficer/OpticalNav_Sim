@@ -124,3 +124,16 @@ def test_camera_from_render_inverts_camera_to_world():
     from opticalnav_sim.hw.transform import camera_from_render, camera_to_world, rpy_matrix
     m = np.eye(4); m[:3, :3] = rpy_matrix(0.1, -0.2, 0.7); m[:3, 3] = (1.0, 2.0, 0.5)
     assert np.allclose(camera_from_render(camera_to_world(m)), m)
+
+
+def test_two_cameras_of_one_model_have_their_own_fixed_pattern():
+    from types import SimpleNamespace
+    from opticalnav_sim.hw import cameras, offload, sensor
+    from opticalnav_sim.hw.optics import Intrinsics
+    spec = cameras.LucidTRI032S(datasheet=True)
+    k = Intrinsics(64, 48, 60.0, 60.0, 31.5, 23.5)
+    light = sensor.irradiance(SimpleNamespace(s0=np.full((48, 64, 3), 0.0, np.float64), s1=None, s2=None, intrinsics=k, pose=None), spec)
+    a, _ = offload.develop(spec, light, 0.5, 24.0, 1, 1.0, k, None, 0.0, noise=False, unit=1)
+    b, _ = offload.develop(spec, light, 0.5, 24.0, 1, 1.0, k, None, 0.0, noise=False, unit=2)
+    c, _ = offload.develop(spec, light, 0.5, 24.0, 1, 1.0, k, None, 0.0, noise=False, unit=1)
+    assert not np.array_equal(a.data, b.data) and np.array_equal(a.data, c.data)   # DSNU differs by unit, holds per unit

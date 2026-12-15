@@ -5964,21 +5964,26 @@ class Renderer:
         pose = optical_pose(camera_from_render(view["camera_to_world"])) if view.get("camera_to_world") is not None else None
         frame = SimpleNamespace(s0=s0, s1=out.get("s1"), s2=out.get("s2"), s3=None, pose=pose, time=0.0, intrinsics=intrinsics)
         exposure_s, gain_db = cam.get("exposure_s"), float(cam.get("gain_db", 0.0))
+        light = sensor.irradiance(frame, spec)
         if exposure_s and cam.get("auto_gain"):   # a time the motion blur fixed: the auto exposure's gain for it
             t = float(exposure_s)
             gain_db += sensor.ExposureControl(exposure_limits=(t, t)).settle(frame, spec)[1]
-        # "binning": how many sensor pixels one rendered pixel stands for (4: the 2048-wide sensor read out at 512), their
-        # noise averaged; 1 (default) treats a rendered pixel as one sensor pixel
-        raw = sensor.expose(frame, spec, exposure_s=exposure_s, gain_db=gain_db,
-                            noise=bool(cam.get("noise", True)), seed=int(cam.get("seed", view.get("seed", 0))),
-                            pixels_per_sample=float(cam.get("binning", 1.0)), unit=int(cam.get("unit", 0)))
+        elif not exposure_s:   # a still view has no frames before it: the auto exposure as it settles on this one
+            exposure_s, auto_gain = sensor.ExposureControl().settle(frame, spec, light)
+            gain_db += auto_gain
         cfg = spec.processing()
         if cfg.tone == "srgb" and cam.get("isp_exposure", "fixed") != "auto":
             # a machine vision camera's output is its raw scaled to 8 bits: no digital re-exposure after the sensor's
             # own (the ISP's "auto" stretches the 99th percentile to white, which lifts a dark frame again)
             import dataclasses
             cfg = dataclasses.replace(cfg, exposure=float(cam.get("isp_gain", 1.0)))
-        img = np.asarray(isp.process(raw, cfg))
+        # the camera pipeline the robot's cameras run too (hw.offload.develop). "binning": sensor pixels one rendered
+        # pixel stands for (4: the 2048-wide sensor read out at 512), their noise averaged; 1 (default) one pixel
+        from .hw import offload
+        raw, img = offload.develop(spec, light, float(exposure_s), gain_db, int(cam.get("seed", view.get("seed", 0))),
+                                   float(cam.get("binning", 1.0)), intrinsics, pose, 0.0, bool(cam.get("noise", True)),
+                                   int(cam.get("unit", 0)), cfg)
+        img = np.asarray(img)
         if img.dtype != np.uint8:
             img = (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)
         return {"rgb": img, "exposure": np.array([raw.exposure_s, raw.gain_db], np.float32)}

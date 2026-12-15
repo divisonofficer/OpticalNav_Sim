@@ -51,13 +51,16 @@ TIMEOUT_S = 20.0   # an answer later than this is a worker that hangs
 
 
 def develop(spec, light, exposure_s: float, gain_db: float, seed, pixels_per_sample: float, intrinsics, pose, time: float,
-            noise: bool = True) -> tuple:
+            noise: bool = True, unit: int = 0, processing=None) -> tuple:
     """A camera's raw of the ``light`` on its wells (hw.sensor.irradiance) at this setting, and its ISP's picture of it:
-    ``(Raw, H x W x 3 uint8)``. ``intrinsics``, ``pose``, ``time``: the frame's, carried into the raw."""
+    ``(Raw, H x W x 3 uint8)``: the one camera pipeline, for the robot's cameras (SimWorld.meter, here or in a worker) and
+    the render server's "camera" views alike. ``intrinsics``, ``pose``, ``time``: the frame's, carried into the raw.
+    ``unit``: which unit of the sensor (its fixed pattern, hw.sensor.fixed_pattern); ``processing``: an ISP setting in
+    place of the camera's own (spec.processing())."""
     frame = SimpleNamespace(intrinsics=intrinsics, pose=pose, time=time, s0=None, s1=None, s2=None)
     raw = sensor_model.expose(frame, spec, exposure_s, gain_db, noise, seed=seed, pixels_per_sample=pixels_per_sample,
-                              light=light)
-    return raw, isp.process(raw, spec.processing())
+                              light=light, unit=unit)
+    return raw, isp.process(raw, processing if processing is not None else spec.processing())
 
 
 def _worker_init() -> None:
