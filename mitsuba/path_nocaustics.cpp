@@ -126,7 +126,16 @@ public:
            time for about a sixth of the light. Biased: far surfaces' indirect light loses gloss and pattern. */
         m_far_albedo = props.get<bool>("far_albedo", false);
         m_glass_eta = props.get<ScalarFloat>("glass_eta", 1.5f);
+        /* portal: at a vertex without a delta lobe, that share of the next directions aimed at the windows instead of
+           drawn from the BSDF (one-sample MIS of the two; unbiased). portal_tab (the server's): per window pane a quad,
+           9 floats: centre, two orthogonal half edges, world space. A wall indoors is lit by surfaces outside that the
+           sun lights (wall -> pane -> outside -> sun): light samples cannot find that light and a BSDF sample finds a
+           window by the small solid angle it covers; PH64's near-infrared on its walls came from 4+ bounces alone.
+           A pane is picked by its solid angle seen from the vertex, facing the shading side. rt_portal: the share,
+           per frame (0: off, as before). */
+        m_portal = props.get<ScalarFloat>("portal", 0.f);
         if constexpr (dr::is_jit_v<Float>) {
+            m_rt_portal = dr::opaque<Float>(m_portal);
             m_rt_max_depth = dr::opaque<UInt32>(m_max_depth);
             m_rt_rr_depth = dr::opaque<UInt32>(m_rr_depth);
             m_rt_caustics = dr::opaque<UInt32>(m_caustics ? 1u : 0u);
@@ -298,6 +307,7 @@ public:
         cb->put("grid_lut", m_grid_lut, ParamFlags::NonDifferentiable);
         cb->put("hidden_tab", m_hidden_tab, ParamFlags::NonDifferentiable);
         cb->put("albedo_tab", m_albedo_tab, ParamFlags::NonDifferentiable);
+        cb->put("portal_tab", m_portal_tab, ParamFlags::NonDifferentiable);
         if (m_runtime) {
             cb->put("rt_max_depth", m_rt_max_depth, ParamFlags::NonDifferentiable);
             cb->put("rt_rr_depth", m_rt_rr_depth, ParamFlags::NonDifferentiable);
@@ -310,6 +320,7 @@ public:
             cb->put("rt_far_on", m_rt_far_on, ParamFlags::NonDifferentiable);
             cb->put("rt_far_near", m_rt_far_near, ParamFlags::NonDifferentiable);
             cb->put("rt_far_far", m_rt_far_far, ParamFlags::NonDifferentiable);
+            cb->put("rt_portal", m_rt_portal, ParamFlags::NonDifferentiable);
         }
     }
 
@@ -401,6 +412,81 @@ public:
             return mueller::depolarizer(v);
         else
             return S(v);
+    }
+
+    /// portal: pane k's centre, half edges u and v, unit normal and area (k a host-side index: the panes' loops below
+    /// are unrolled, never symbolic loops inside the path loop, which OptiX 7.6's megakernel did not finish)
+    void portal_pane(uint32_t k, Mask active, Point3f &c, Vector3f &u, Vector3f &v, Vector3f &n, Float &area) const {
+        auto g = [&](uint32_t j) { return dr::gather<Float>(m_portal_tab, UInt32(k * 9u + j), active); };
+        c = Point3f(g(0), g(1), g(2));
+        u = Vector3f(g(3), g(4), g(5));
+        v = Vector3f(g(6), g(7), g(8));
+        Vector3f uv = dr::cross(u, v);
+        Float len = dr::norm(uv);
+        n = uv / dr::maximum(len, 1e-12f);
+        area = 4.f * len;
+    }
+
+    /// portal: a pane's selection weight from p, shading side ns: its solid angle (area x cosine / distance^2, the
+    /// distance at least half its size), 0 behind the shading side
+    Float portal_weight(const Point3f &p, const Vector3f &ns, const Point3f &c, const Vector3f &n, Float area) const {
+        Vector3f dc = c - p;
+        Float d2 = dr::squared_norm(dc);
+        Vector3f dh = dc * dr::rsqrt(dr::maximum(d2, 1e-12f));
+        Float w = area * dr::abs(dr::dot(dh, n)) / dr::maximum(d2, .25f * area);
+        return dr::select(dr::dot(ns, dh) > 0.f, w, 0.f);
+    }
+
+    /// portal: every pane's weight from p (the sum, ``total``, is 0 when none faces p)
+    std::vector<Float> portal_weights(const Point3f &p, const Vector3f &ns, Mask active, Float &total) const {
+        uint32_t n_p = (uint32_t) (dr::width(m_portal_tab) / 9);
+        std::vector<Float> w(n_p);
+        total = dr::zeros<Float>(dr::width(p));
+        for (uint32_t k = 0; k < n_p; ++k) {
+            Point3f c; Vector3f u, v, n; Float area;
+            portal_pane(k, active, c, u, v, n, area);
+            w[k] = dr::select(active, portal_weight(p, ns, c, n, area), 0.f);
+            total += w[k];
+        }
+        return w;
+    }
+
+    /// portal: a direction (world) to a point on a pane picked by weight (u1) and drawn uniformly on it (u2)
+    Vector3f portal_sample(const Point3f &p, const std::vector<Float> &w, const Float &total, Float u1,
+                           const Point2f &u2, Mask active) const {
+        uint32_t n_p = (uint32_t) w.size();
+        Float target = u1 * total, acc = dr::zeros<Float>(dr::width(p));
+        Point3f x = p + Vector3f(0.f, 0.f, 1.f);
+        Mask found = !active;
+        for (uint32_t k = 0; k < n_p; ++k) {
+            Point3f c; Vector3f u, v, n; Float area;
+            portal_pane(k, active, c, u, v, n, area);
+            acc += w[k];
+            Mask pick = !found && (w[k] > 0.f) && ((acc >= target) || (k + 1u == n_p));
+            dr::masked(x, pick) = c + u * (2.f * u2.x() - 1.f) + v * (2.f * u2.y() - 1.f);
+            found |= pick;
+        }
+        return dr::normalize(x - p);
+    }
+
+    /// portal: the solid-angle pdf of direction d (world, unit) under the pane sampling from p: every pane the ray
+    /// p + t d crosses, its pick probability times distance^2 / (area cosine)
+    Float portal_pdf(const Point3f &p, const std::vector<Float> &w, const Float &total, const Vector3f &d,
+                     Mask active) const {
+        Float pdf = dr::zeros<Float>(dr::width(p));
+        Float inv_total = dr::select(total > 0.f, dr::rcp(total), 0.f);
+        for (uint32_t k = 0; k < (uint32_t) w.size(); ++k) {
+            Point3f c; Vector3f u, v, n; Float area;
+            portal_pane(k, active, c, u, v, n, area);
+            Float cos_n = dr::dot(d, n);
+            Float t = dr::dot(c - p, n) / cos_n;
+            Vector3f q = p + d * t - c;
+            Mask hit = active && (w[k] > 0.f) && (dr::abs(cos_n) > 1e-6f) && (t > 1e-4f) &&
+                       (dr::abs(dr::dot(q, u)) <= dr::squared_norm(u)) &&
+                       (dr::abs(dr::dot(q, v)) <= dr::squared_norm(v));
+            pdf += dr::select(hit, w[k] * inv_total * t * t / (area * dr::abs(cos_n)), 0.f);
+        }
+        return pdf;
     }
 
     /// far_albedo: the hit shape's albedo from albedo_tab (0.5 grey where the table has none)
@@ -949,6 +1035,44 @@ public:
                 dr::masked(bsdf_pdf, approx) = cos_far * dr::InvPi<Float>;
             }
 
+            // ------ portal: some of the next directions aimed at the windows (one-sample MIS with the BSDF) ------
+            Float pdf_class = bsdf_sample.pdf;   // the BSDF's own pdf: what tells a near-specular bounce (below)
+            Float bsdf_pdf_mis = bsdf_pdf;       // the light sample's MIS: the pdf of the mixture
+            if constexpr (dr::is_jit_v<Float>) if (dr::width(m_portal_tab) >= 9) {
+                Float frac = m_runtime ? m_rt_portal : Float(m_portal);
+                Mask portal_on = active_next && (frac > 0.f) && !has_flag(bsdf->flags(), BSDFFlags::Delta);
+                if (m_far_albedo)
+                    portal_on &= !approx;
+                Vector3f ns = si.sh_frame.n * dr::mulsign(Float(1.f), Frame3f::cos_theta(si.wi));
+                Float total;
+                std::vector<Float> pw = portal_weights(si.p, ns, portal_on, total);
+                portal_on &= total > 0.f;
+                Float p_port = dr::select(portal_on, frac, 0.f);
+                Float u_choice = ls.sampler->next_1d(portal_on), u_pick = ls.sampler->next_1d(portal_on);
+                Point2f u_pt = ls.sampler->next_2d(portal_on);
+                Mask use = portal_on && (u_choice < p_port);
+                Vector3f d_p = portal_sample(si.p, pw, total, u_pick, u_pt, use);
+                Vector3f wo_p = si.to_local(d_p);
+                auto [val_p, pdf_p] = bsdf->eval_pdf(bsdf_ctx, si_b, wo_p, use);
+                Vector3f d_sel = dr::select(use, d_p, si.to_world(bsdf_sample.wo));
+                Float pdf_b = dr::select(use, pdf_p, bsdf_sample.pdf);
+                Float pdf_mix = (1.f - p_port) * pdf_b + p_port * portal_pdf(si.p, pw, total, d_sel, portal_on);
+                Float inv_mix = dr::select(pdf_mix > 0.f, dr::rcp(pdf_mix), 0.f);
+                dr::masked(bsdf_weight_m, portal_on && !use) = bsdf_weight_m * (bsdf_sample.pdf * inv_mix);
+                dr::masked(bsdf_weight_m, use) = val_p * inv_mix;
+                dr::masked(bsdf_sample.wo, use) = wo_p;
+                dr::masked(bsdf_sample.eta, use) = 1.f;
+                dr::masked(bsdf_sample.sampled_component, use) = UInt32(0);
+                dr::masked(bsdf_sample.sampled_type, use) =
+                    dr::select(Frame3f::cos_theta(wo_p) * Frame3f::cos_theta(si.wi) > 0.f,
+                               UInt32(+BSDFFlags::DiffuseReflection), UInt32(+BSDFFlags::DiffuseTransmission));
+                dr::masked(pdf_class, use) = pdf_p;
+                dr::masked(bsdf_sample.pdf, portal_on) = pdf_mix;
+                if (dr::any_or<true>(active_em && portal_on))
+                    dr::masked(bsdf_pdf_mis, portal_on) =
+                        (1.f - p_port) * bsdf_pdf + p_port * portal_pdf(si.p, pw, total, ds.d, active_em && portal_on);
+            }
+
             // --------------- Emitter sampling contribution ----------------
 
             // Emitter sample through a near-specular lobe after a rough bounce.
@@ -964,7 +1088,7 @@ public:
 
                 // Compute the MIS weight
                 Float mis_em =
-                    dr::select(ds.delta || glass_through, 1.f, mis_weight(ds.pdf, bsdf_pdf));
+                    dr::select(ds.delta || glass_through, 1.f, mis_weight(ds.pdf, bsdf_pdf_mis));
 
                 // Accumulate, being careful with polarization (see spec_fma)
                 ls.result[active_em] = spec_fma(
@@ -1046,7 +1170,7 @@ public:
             Mask near_specular =
                 has_flag(bsdf_sample.sampled_type, BSDFFlags::Delta) ||
                 has_flag(bsdf_sample.sampled_type, BSDFFlags::Null) ||
-                (bsdf_sample.pdf > m_specular_pdf_threshold);
+                (pdf_class > m_specular_pdf_threshold);
             dr::masked(ls.prev_caustic, moved) = near_specular && ls.rough_seen;
             ls.rough_seen |= moved && !near_specular;
 
@@ -1209,6 +1333,9 @@ public:
     bool m_far_albedo = false;
     UInt32 m_rt_far_on;
     Float m_rt_far_near, m_rt_far_far;
+    ScalarFloat m_portal = 0.f;
+    Float m_rt_portal;
+    Float m_portal_tab;   // portal: 9 floats a window pane (centre, half edge u, half edge v)
     Float m_albedo_tab;   // far_albedo: shape registry id -> 4 floats (R, G, B, N), the server's
     UInt32 m_rt_max_depth, m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized;   // runtime_settings: the inputs
     Float m_rt_sky_nir;
@@ -1231,7 +1358,7 @@ public:
     MI_DECLARE_CLASS(PathNoCausticsIntegrator)
     MI_TRAVERSE_CB(Base, m_grid_meta, m_grid_pdf, m_grid_prob, m_grid_alias, m_grid_lut, m_hidden_tab, m_rt_max_depth,
                    m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized, m_rt_sky_nir, m_rt_ris, m_rt_glass, m_rt_lod,
-                   m_rt_far_on, m_rt_far_near, m_rt_far_far, m_albedo_tab)
+                   m_rt_far_on, m_rt_far_near, m_rt_far_far, m_albedo_tab, m_rt_portal, m_portal_tab)
 };
 
 MI_EXPORT_PLUGIN(PathNoCausticsIntegrator)

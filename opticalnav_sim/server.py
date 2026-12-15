@@ -687,6 +687,12 @@ CROP_TO_RECORDED = os.environ.get("OPTICALNAV_CROP_TO_RECORDED", "1") != "0"
 # of the street (a visibility-aware grid would be the cure). OPTICALNAV_GLASS_NEE=1 compiles it in; a view's
 # "glass_nee" then switches it per view (default off: a view asks for it, as "quality": "reference" does).
 GLASS_NEE = os.environ.get("OPTICALNAV_GLASS_NEE", "0") != "0"
+# window portals (path_nocaustics portal): a view's "portal": 0..0.9 aims that share of a diffuse bounce's next directions at the
+# scene's glass panes (a quad each, build_portal_tab), mixed with the BSDF's by one-sample MIS. OPTICALNAV_PORTAL=1 compiles it in
+# (a frozen recording then holds the pane loops); a view's "portal" 0 (the default) leaves the picture as it was.
+PORTAL = os.environ.get("OPTICALNAV_PORTAL", "0") != "0"
+PORTAL_MAX_PANES = int(os.environ.get("OPTICALNAV_PORTAL_PANES", "64"))
+PORTAL_MIN_AREA_M2 = 0.3
 # A view's "quality": "reference" (opt-in, for demos and ground truth): the defaults below for every key the view leaves
 # out (what it gives wins), and at least REFERENCE_MIN_SPP samples. All are runtime settings (rt_ inputs): switching is
 # no new kernel. glass_nee takes effect only on a server started with OPTICALNAV_GLASS_NEE=1 (compiled in).
@@ -2042,6 +2048,43 @@ def grid_tables(geo: np.ndarray, power: np.ndarray, sky: int | None = None) -> t
     return pdf, prob, al
 
 
+def build_portal_tab(mi, scene) -> np.ndarray:
+    """The scene's glass panes as quads for path_nocaustics' portal: 9 floats each (centre, half edge u, half edge v). A pane is a
+    connected piece of a shape whose BSDF is a smooth dielectric (a merged glass mesh holds many), flat (its thickness under a
+    third of its smaller side) and at least PORTAL_MIN_AREA_M2; the largest PORTAL_MAX_PANES. Empty: no glass."""
+    from scipy import sparse
+    from scipy.sparse import csgraph
+    params = mi.traverse(scene)
+    quads = []
+    for shape in scene.shapes():
+        b = shape.bsdf()
+        if b is None or "dielectric" not in b.class_name().lower() or "rough" in b.class_name().lower():
+            continue
+        kv, kf = f"{shape.id()}.vertex_positions", f"{shape.id()}.faces"
+        if kv not in params or kf not in params:
+            continue
+        v = np.array(params[kv], np.float64).reshape(-1, 3)
+        f = np.array(params[kf], np.int64).reshape(-1, 3)
+        if not len(f):
+            continue
+        n = len(v)
+        g = sparse.coo_matrix((np.ones(3 * len(f)), (np.r_[f[:, 0], f[:, 1], f[:, 2]], np.r_[f[:, 1], f[:, 2], f[:, 0]])), shape=(n, n))
+        _, lab = csgraph.connected_components(g, directed=False)
+        for c in np.unique(lab[f[:, 0]]):
+            pts = v[np.unique(f[lab[f[:, 0]] == c].ravel())]
+            mid = pts.mean(0)
+            _, _, vt = np.linalg.svd(pts - mid, full_matrices=False)
+            q = (pts - mid) @ vt.T
+            lo, hi = q.min(0), q.max(0)
+            ext = hi - lo
+            if ext[2] > 0.33 * ext[1] or ext[0] * ext[1] < PORTAL_MIN_AREA_M2:
+                continue
+            centre = mid + vt.T @ ((lo + hi) / 2)
+            quads.append((ext[0] * ext[1], np.r_[centre, vt[0] * ext[0] / 2, vt[1] * ext[1] / 2]))
+    quads.sort(key=lambda t: -t[0])
+    return np.array([q for _, q in quads[:PORTAL_MAX_PANES]], np.float32).reshape(-1)
+
+
 def build_light_grid(mi, scene, stamp=None) -> dict | None:
     """path_nocaustics' spatial light selection (its grid_* parameters; Mitsuba build b7 and later): the scene's box
     in cells, each cell a pmf over the scene's emitters, their sampling weight (the power weights:
@@ -2318,6 +2361,7 @@ class Look:
     far_albedo_m: tuple = ()         # its band (near, far) in metres; () the server's FAR_ALBEDO_M
     light_scale: tuple = ()          # ((light id, factor), ...): single lights dimmed, brightened or off (0), e.g. clicked
     sun: float = 1.0                 # the scene's sun lamps (directional emitters) times this: 0 at night (lighting scenarios)
+    portal: float = 0.0              # share of diffuse bounces aimed at the glass panes (PORTAL); 0 off
     shutter: tuple = ()              # camera poses (camera_to_world, 16 floats each) over the exposure: motion blur (launch)
 
     def light_factor(self, light_id: str) -> float:
@@ -3002,6 +3046,8 @@ class Resident:
             values["rt_ris"] = max(int(getattr(self, "ris", 0) or RIS_CANDIDATES), 1)
         if GLASS_NEE:
             values["rt_glass"] = int(bool(getattr(self, "glass_nee", True)))
+        if PORTAL:
+            values["rt_portal"] = float(getattr(self, "portal", 0.0))
         if SECONDARY_LOD:
             values["rt_lod"] = int(bool(getattr(self, "secondary_lod", True)))
         if FAR_ALBEDO:
@@ -3038,6 +3084,17 @@ class Resident:
                     inner["reference_axis"] = mi.ScalarVector3f(*spec["reference_axis"])
             it = self.integrators[key] = mi.load_dict(inner)
             self._give_light_grid(it)
+            if PORTAL:   # the glass panes as quads, once per scene
+                if getattr(self, "_portal_tab", None) is None:
+                    tab = build_portal_tab(mi, self.scene)
+                    self._portal_tab = mi.Float(tab) if len(tab) else None
+                    print(f"[resident] portal: {len(tab) // 9} glass panes", flush=True)
+                if self._portal_tab is not None:
+                    pt = mi.traverse(it)
+                    kt = next((k for k in pt.keys() if k.endswith("portal_tab")), None)
+                    if kt:
+                        pt[kt] = self._portal_tab
+                        pt.update()
             if FAR_ALBEDO:   # the shapes' albedo, once per scene (its kernels traced and compiled here, not in a recording)
                 if getattr(self, "_albedo", None) is None:
                     self._albedo = mi.Float(self._albedo_cached().ravel())
@@ -3054,7 +3111,7 @@ class Resident:
             for k in p.keys():
                 short = k.rsplit(".", 1)[-1]
                 if short in values:   # opaque: a new value, the same recording
-                    p[k] = dr.opaque(mi.Float if short in ("rt_sky_nir", "rt_far_near", "rt_far_far") else mi.UInt32, values[short])
+                    p[k] = dr.opaque(mi.Float if short in ("rt_sky_nir", "rt_far_near", "rt_far_far", "rt_portal") else mi.UInt32, values[short])
             p.update()
             self._runtime_written[key] = dict(values)
         return it
@@ -3977,6 +4034,7 @@ class Resident:
         self.ris = int(look.ris or RIS_CANDIDATES)  # light candidates (an input of the runtime integrators)
         self.glass_nee = bool(look.glass_nee)  # light samples through glass (likewise)
         self.secondary_lod = bool(look.secondary_lod)  # fewer noise octaves after the first vertex (likewise)
+        self.portal = float(look.portal)  # the share of bounces aimed at the glass panes (likewise)
         self.far_albedo = bool(look.far_albedo)  # far surfaces' indirect light by albedo (likewise)
         self.far_albedo_m = tuple(look.far_albedo_m) or FAR_ALBEDO_M
         # both bands at once: the near-infrared lane of an RGBN variant, else the dual sensor; the sky in the
@@ -5490,6 +5548,11 @@ class Renderer:
         # started with OPTICALNAV_GLASS_NEE=1 (on for every view it added 4-8x noise at 16 spp on PH56)
         glass_nee = bool(view.get("glass_nee", False))
         secondary_lod = bool(view.get("secondary_lod", True))   # fewer noise octaves after the first vertex
+        portal = float(view.get("portal", 0.0))
+        if not 0.0 <= portal <= 0.9:
+            raise ValueError("portal is 0..0.9 (the share of diffuse bounces aimed at the windows)")
+        if portal and not PORTAL:
+            raise ValueError("portal needs a server started with OPTICALNAV_PORTAL=1")
         far_albedo = bool(view.get("far_albedo", True))   # far surfaces' indirect light by albedo (FAR_ALBEDO)
         far_albedo_m = tuple(float(v) for v in (view.get("far_albedo_m") or ()))[:2]
         if not 0 <= ris <= 64:
@@ -5596,7 +5659,7 @@ class Renderer:
         look = (lights, env_map, env_scale, env_rot % 360.0, bands, flash_band, tuple(sorted(nir.items())), lighting,
                 mirrors, lamps, flash_scale, flash_pdf, flash_offset, max_depth, caustics, split, nir_range, rr_depth,
                 renderer, raster_aa, placed, moved, solid_filter, light_scale, ris, glass_nee, secondary_lod,
-                far_albedo, far_albedo_m, sun, shutter)
+                far_albedo, far_albedo_m, sun, shutter, portal)
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None,
@@ -5613,7 +5676,7 @@ class Renderer:
                                                                         renderer, raster_aa, placed, moved,
                                                                         solid_filter, light_scale, ris, glass_nee,
                                                                         secondary_lod, far_albedo, far_albedo_m,
-                                                                        sun, shutter) = key
+                                                                        sun, shutter, portal) = key
         if renderer == "cycles":  # a Blender process, not a Mitsuba scene: nothing of the path tracer is loaded for it
             return self._cycles_start(key, cams, started - submitted)
         if only_resident and not any(k[0] == scan for k in self.cache):
@@ -5664,13 +5727,13 @@ class Renderer:
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, glass_nee=glass_nee, secondary_lod=secondary_lod,
-                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter)}
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, portal=portal)}
             else:  # one band per render
                 looks = {b: Look(hidden, lights, env, env_scale, env_rot, band=b, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, glass_nee=glass_nee, secondary_lod=secondary_lod,
-                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter)
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, portal=portal)
                          for b in {"rgb": (0,), "nir": (1,), "both": (0, 1)}[bands]}
             if renderer in ("raster", "solid"):  # the rasterized preview (raster.py): drawn here, one image a view
                 return self._raster_start(key, resident, cams, next(iter(looks.values())), follow, started - submitted,
