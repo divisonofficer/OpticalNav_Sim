@@ -5727,6 +5727,37 @@ class Renderer:
         return "quick" if p == "quick" else bool(p)
 
     @staticmethod
+    def _camera_image(view: dict, out: dict) -> dict[str, np.ndarray]:
+        """A view's ``"camera"``: its "rgb" as the robot's camera takes it, in place of the preview's per-frame exposure
+        (which makes a dark room as bright as a lit one, without noise). ``true`` or a model name (hw.cameras, default
+        "LucidTRI032S"), or {"model", "exposure_s", "gain_db", "noise", "seed"}: exposure_s null (default) is the camera's
+        settled auto exposure (time up to 30 ms, then gain up to 24 dB), so dim light is darker and noisier. The reply adds
+        "exposure": [seconds, gain dB]. Noise follows the view's seed."""
+        from types import SimpleNamespace
+        from .hw import cameras, isp, sensor
+        from .hw.optics import Intrinsics
+        cam = view["camera"]
+        cam = {"model": cam} if isinstance(cam, str) else (dict(cam) if isinstance(cam, dict) else {})
+        model = cam.get("model", "LucidTRI032S")
+        if not model.startswith("Lucid") and not model.startswith("Flir") or not hasattr(cameras, model):
+            raise ValueError(f"camera model {model!r}: one of LucidTRI032S, LucidTDR054S, FlirBFS51S5PC")
+        spec = getattr(cameras, model)()
+        s0 = out.get("radiance") if out.get("radiance") is not None else out.get("s0")
+        if s0 is None:
+            raise ValueError('"camera" needs an image (rgb or polar mode)')
+        s0 = np.asarray(s0, np.float64)[..., :3]
+        h, w = s0.shape[:2]
+        fx = (w / 2) / math.tan(math.radians(float(view.get("hfov_deg", 60.0))) / 2)
+        frame = SimpleNamespace(s0=s0, s1=out.get("s1"), s2=out.get("s2"), s3=None, pose=None, time=0.0,
+                                intrinsics=Intrinsics(w, h, fx, fx, (w - 1) / 2, (h - 1) / 2))
+        raw = sensor.expose(frame, spec, exposure_s=cam.get("exposure_s"), gain_db=float(cam.get("gain_db", 0.0)),
+                            noise=bool(cam.get("noise", True)), seed=int(cam.get("seed", view.get("seed", 0))))
+        img = np.asarray(isp.process(raw, spec.processing()))
+        if img.dtype != np.uint8:
+            img = (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)
+        return {"rgb": img, "exposure": np.array([raw.exposure_s, raw.gain_db], np.float32)}
+
+    @staticmethod
     def _finish(mode: str, out: dict, dtype, preview: bool | str = True, s3: bool = True) -> dict[str, np.ndarray]:
         """``preview=False`` skips the dataset preview recipe (about 40 ms at 512x384); the client then
         tonemaps the radiance itself (MatterSim.setPreviewEnabled). ``preview="quick"`` (rgb mode) is stokes.quick_preview. ``s3=False`` leaves S3 (circular
@@ -5776,9 +5807,11 @@ class Renderer:
             outs, kernels, render_s, denoise_s = done() if callable(done) else done  # (see _start: assemble)
             self._keep_last(key, checked[i][1], outs[0] if outs else None, views[i])
             t0 = time.perf_counter()
-            results.extend(self._finish(key[2], out, dtype, self._preview_of(views[i + n]),
-                                        bool(views[i + n].get("s3", True)))
-                           for n, out in enumerate(outs))
+            for n, out in enumerate(outs):
+                result = self._finish(key[2], out, dtype, self._preview_of(views[i + n]), bool(views[i + n].get("s3", True)))
+                if views[i + n].get("camera"):
+                    result.update(self._camera_image(views[i + n], out))
+                results.append(result)
             timing = {"render_s": render_s, "denoise_s": denoise_s if key[8] else 0.0,
                       "post_s": time.perf_counter() - t0, **kernels, "calls": 1,
                       # what is left of the render call once kernels are accounted for: tracing the scene

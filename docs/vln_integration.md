@@ -99,7 +99,17 @@ img = out["radiance"]                        # float, H x W x 3, 선형 RGB
 - `{"name": "night", "seed": N, "jitter": 0.2, "failures": 0.1, "levels": {"decor": 0}, "daylight": 0.3}`처럼 세부를 바꿀 수 있습니다. view의 `light_scale`(조명 id별 배율)이 시나리오보다 우선합니다.
 - `POST /v1/lighting {"scan"}`은 장면의 역할별 조명 수와 시나리오 목록, `{"scan", "scenario"}`는 그 장면에서 실제로 바뀌는 값(`light_scale`, `daylight`, `emergency`)을 돌려줍니다. 클라이언트: `RenderClient.lighting(scan, scenario)`.
 - 시나리오를 바꿔도 커널 재녹화가 없습니다(GYEONGGI14_02, 640x480 128 spp: 시나리오 전환 직후 한 장 0.24초, normal과 같음). 광원 샘플링 표만 다시 만듭니다(0.01초).
-- 어두운 시나리오는 화면이 실제로 어둡습니다. 사람 눈이나 카메라처럼 자동 노출을 원하면 로봇 카메라 모델(`opticalnav_sim.hw.sensor.ExposureControl`, 노출 30 ms까지, 그다음 게인 24 dB까지)을 쓰세요. GYEONGGI14_02에서 normal 23 ms 0 dB, dim 30 ms 12 dB, decor_only와 outage_night는 30 ms 24 dB(상한)이었습니다.
+- **조명 실험에는 `"camera": true`를 쓰세요.** 기본 `rgb`(미리보기)는 장면마다 상위 0.5% 밝기를 흰색에 맞춥니다. 그래서 dim, outage_night도 normal과 평균 밝기가 거의 같고 잡음도 없습니다. 즉 조명 차이가 지워집니다. view에 `"camera": true`(또는 모델 이름 `"LucidTRI032S"`, 또는 `{"model", "exposure_s", "gain_db", "noise", "seed"}`)를 넣으면 `rgb`를 로봇 카메라 모델로 만듭니다.
+  - 자동 노출은 노출 30 ms까지, 그다음 게인 24 dB까지입니다. 샷 잡음, 읽기 잡음, 12비트 양자화, 디모자이크, 감마를 거칩니다. 어두우면 게인이 올라가 잡음이 늘고, 상한에 닿으면 실제로 어두워집니다.
+  - 응답에 `exposure` = [초, dB]가 붙습니다. 잡음은 view의 `seed`를 따릅니다. 한 장에 약 50 ms가 더 걸립니다.
+  - GYEONGGI14_02, 640x480 기준 평균 밝기(0~255)와 노출:
+
+    | 시나리오 | 평균 밝기 | 노출 |
+    |---|---|---|
+    | normal | 114 | 30 ms, 1.6 dB |
+    | dim | 108 | 15.8 dB, 잡음 늘어남 |
+    | outage_night | 58 | 24 dB, 상한 |
+    | decor_only | 14 | 24 dB, 상한 |
 - 알려진 한계: 장식등만 켠 아주 어두운 장면은 128 spp에서 반짝이 잡음이 남습니다.
 
 모션 블러: view에 `"shutter_path"`(노출 동안의 카메라 포즈 `camera_to_world` 2~16개, 시간 순)를 넣으면 샘플을 포즈마다 나눠 렌더합니다. `spp`는 포즈 수의 배수여야 합니다. 포즈 수에 따라 한 번 커널을 녹화합니다(캐시가 있으면 수 초). 로봇 카메라(`hw.sim.SimWorld`)는 노출 시간과 움직임으로 이 경로를 자동으로 만듭니다(블러가 0.75 px 미만이면 생략).
