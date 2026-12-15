@@ -97,6 +97,7 @@ public:
         m_specular_pdf_threshold = props.get<ScalarFloat>("specular_pdf_threshold", 20.f);
         m_caustics = props.get<bool>("caustics", false);
         m_sky_nir = props.get<ScalarFloat>("sky_nir", 1.f);
+        m_max_radiance = props.get<ScalarFloat>("max_radiance", 0.f);   // 0: no clamp (Omniverse RTX's default is 3200)
         m_unpolarized = props.get<bool>("unpolarized", false);
         // runtime_settings: max_depth, rr_depth, caustics, sky_nir and unpolarized are inputs (opaque, traversed as
         // rt_*), not constants of the traced code: one frozen recording serves every camera's settings
@@ -1297,8 +1298,15 @@ public:
             for (size_t i = 0; i < 2 * m_phasor_w.size() + 1; ++i)
                 *aovs++ = dr::select(ls.valid_ray, ls.ph[i], 0.f);
 
+        S out = dr::select(ls.valid_ray, ls.result, 0.f);
+        if (m_max_radiance > 0.f) {
+            // per-sample clamp (fireflies; biased, darker): the whole sample scaled so its brightest channel is at
+            // most max_radiance, its polarization state kept
+            Float peak = dr::max(unpolarized_spectrum(out));
+            out *= dr::minimum(1.f, m_max_radiance / dr::maximum(peak, 1e-8f));
+        }
         return {
-            /* spec  = */ dr::select(ls.valid_ray, ls.result, 0.f),
+            /* spec  = */ out,
             /* valid = */ ls.valid_ray
         };
     }
@@ -1368,6 +1376,7 @@ public:
     ScalarFloat m_specular_pdf_threshold;
     bool m_caustics;
     ScalarFloat m_sky_nir;
+    ScalarFloat m_max_radiance;
     bool m_unpolarized;
     bool m_runtime = false;
     bool m_runtime_polarization = false;
