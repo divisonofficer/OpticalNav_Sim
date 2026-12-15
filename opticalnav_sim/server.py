@@ -28,6 +28,7 @@ import gc
 import hmac
 import io
 import json
+import collections
 import math
 import os
 import queue
@@ -692,6 +693,10 @@ GLASS_NEE = os.environ.get("OPTICALNAV_GLASS_NEE", "0") != "0"
 QUALITY_REFERENCE = {"caustics": True, "glass_nee": True, "far_albedo": False, "secondary_lod": False,
                      "max_depth": 12, "rr_depth": 10}
 REFERENCE_MIN_SPP = 1024
+# a view's "temporal": {"stream": id}: OptiX's temporal denoiser, fed the stream's last output moved along the camera's
+# motion (render_views, Renderer._temporal). Streams kept (least recently used dropped): each holds its last output
+# and depth, a few MB at 512 x 384.
+TEMPORAL_STREAMS = 8
 # Fewer noise octaves after a path's first vertex (path_nocaustics secondary_lod + cyclestex): the vertices after the first
 # were three quarters of PH56's GPU time (16 spp at 640 x 480: depth 2 37 ms, full 143 ms) for a sixth of its light. Biased
 # (the indirect light's procedural detail): a view's "secondary_lod": false renders it exact (dataset renders).
@@ -5255,6 +5260,109 @@ class Renderer:
         i45, i135 = self._denoise(mode, (s0 + s2) / 2, guide), self._denoise(mode, (s0 - s2) / 2, guide)
         return (i0 + i90 + i45 + i135) / 2, i0 - i90, i45 - i135
 
+    @staticmethod
+    def _temporal_check(view: dict) -> tuple:
+        """A view's "temporal": {"stream": id, "time": s (optional)}: (stream, time, whether it asked for its depth).
+        Not combined (yet) with what changes the picture's pixels after the render or spreads it over poses."""
+        t = view["temporal"]
+        if not isinstance(t, dict) or not str(t.get("stream", "")):
+            raise ValueError('"temporal" is {"stream": id, "time": seconds (optional)}')
+        if not view.get("denoise"):
+            raise ValueError('"temporal" is a denoiser: it needs "denoise": true')
+        if view.get("renderer", "path") != "path" or str(view.get("bands", "rgb")) != "rgb":
+            raise ValueError('"temporal" is for the path tracer\'s visible band ("bands": "rgb")')
+        cam = view.get("camera") if isinstance(view.get("camera"), dict) else {}
+        if float(view.get("render_scale", 1.0)) != 1.0 or view.get("upscale") or cam.get("lens") \
+                or view.get("shutter_path") or cam.get("motion"):
+            raise ValueError('"temporal" is not combined yet with render_scale/upscale, "camera": {"lens"/"motion"} '
+                             'or shutter_path')
+        return str(t["stream"]), (None if t.get("time") is None else float(t["time"])), bool(view.get("depth"))
+
+    @staticmethod
+    def temporal_flow(c2w, prev_c2w, depth, prev_depth, hfov_deg: float) -> tuple[np.ndarray, float]:
+        """OptiX's flow (H x W x 2, pixels: where a pixel's surface is now minus where it was in the last frame) from
+        this frame's depth (m along the axis, 0: no surface) and the two poses, with no new rays: each pixel's point is
+        its depth along its direction (Resident._pixel_dirs' u, v), put into the last camera. Also the share of pixels
+        the last frame saw (inside it, its depth there within 5 %): under a half, the stream starts again."""
+        h, w = depth.shape
+        t = math.tan(math.radians(hfov_deg) / 2)
+        u = (2.0 * (np.arange(w) + 0.5) / w - 1.0) * t
+        v = (1.0 - 2.0 * (np.arange(h) + 0.5) / h) * t * h / w
+        z = np.where(depth > 0, depth, 1e4)                    # the sky: far away (the turn alone moves it)
+        pc = np.stack(np.broadcast_arrays(u[None, :] * z, v[:, None] * z, -z), -1)   # camera space (-z forward)
+        m, mp = np.asarray(c2w, np.float64), np.asarray(prev_c2w, np.float64)
+        q = (pc @ m[:3, :3].T + m[:3, 3] - mp[:3, 3]) @ mp[:3, :3]    # into the last camera
+        zq = np.maximum(-q[..., 2], 1e-6)
+        x = (q[..., 0] / zq / t + 1.0) * w / 2.0
+        y = (1.0 - q[..., 1] / zq / t * w / h) * h / 2.0
+        gx, gy = np.meshgrid(np.arange(w) + 0.5, np.arange(h) + 0.5)
+        flow = np.stack([gx - x, gy - y], -1).astype(np.float32)
+        inside = (q[..., 2] < 0) & (x >= 0) & (x < w) & (y >= 0) & (y < h)
+        xi, yi = np.clip(x.astype(np.int64), 0, w - 1), np.clip(y.astype(np.int64), 0, h - 1)
+        zp = np.where(prev_depth[yi, xi] > 0, prev_depth[yi, xi], 1e4)
+        seen = inside & (np.abs(zp - zq) < 0.05 * zq)
+        return flow, float(seen.mean())
+
+    def _temporal(self, mode: str, stream: tuple, view: dict, c2w, out: dict) -> dict:
+        """A "temporal" view's raw render denoised by OptiX's temporal model against its stream's last output, moved
+        along the camera's motion (temporal_flow). The stream starts again (its first frame denoised against itself)
+        when its scene, size, mode or field of view change, its time goes back, a seed comes again, or the camera moved
+        so far that the last frame saw under half of this one. Polarized: the four linear polarizers' images, each its
+        own history (as _denoise_stokes). No guides: they made the temporal model worse (scale_sweep/temporal_*)."""
+        mi = self.mi
+        name, t, keep_depth = stream
+        depth = np.asarray(out["depth"], np.float32)
+        h, w = depth.shape
+        hfov, seed = float(view["hfov_deg"]), int(view.get("seed", 0))
+        sig = (view["scan"], view.get("variant"), mode, w, h, round(hfov, 6))
+        streams = self.__dict__.setdefault("temporal_streams", collections.OrderedDict())
+        st = streams.pop(name, None)
+        if st is not None and (st["sig"] != sig or seed in st["seeds"]
+                               or (t is not None and st["time"] is not None and t <= st["time"])):
+            st = None
+        flow, seen = (None, 0.0) if st is None else self.temporal_flow(c2w, st["c2w"], depth, st["depth"], hfov)
+        if seen < 0.5:
+            st = None
+
+        def job():
+            key = (mode, w, h, "temporal")
+            if key not in self.denoisers:
+                self.denoisers[key] = mi.OptixDenoiser(input_size=mi.ScalarVector2u(w, h), temporal=True)
+            dn = self.denoisers[key]
+            dummy = mi.TensorXf(np.zeros((h, w, 3), np.float32))   # sizes are checked even when there are no guides
+            fl = mi.TensorXf(np.zeros((h, w, 2), np.float32) if flow is None else flow)
+
+            def one(k, img):
+                noisy = mi.TensorXf(np.ascontiguousarray(despeckle(np.clip(np.nan_to_num(img), 0.0, None)), np.float32))
+                prev = noisy if st is None else st["prev"][k]
+                y = mi.TensorXf(np.ascontiguousarray(np.array(dn(noisy, albedo=dummy, normals=dummy, flow=fl,
+                                                                 previous_denoised=prev))[:, :, :3]))
+                prevs[k] = y
+                return np.array(y)
+
+            prevs = {}
+            if "radiance" in out:
+                res = {"radiance": one("radiance", out["radiance"])}
+            else:
+                s0, s1, s2 = (np.asarray(out[k], np.float32) for k in ("s0", "s1", "s2"))
+                i0, i90 = one("i0", (s0 + s1) / 2), one("i90", (s0 - s1) / 2)
+                i45, i135 = one("i45", (s0 + s2) / 2), one("i135", (s0 - s2) / 2)
+                s0 = (i0 + i90 + i45 + i135) / 2
+                res = {"s0": s0, "s1": i0 - i90, "s2": i45 - i135, "rgb_src": s0}
+            return res, prevs
+
+        res, prevs = self._on_main(mode, job)
+        seeds = ({seed} if st is None else st["seeds"] | {seed})
+        streams[name] = {"sig": sig, "c2w": np.asarray(c2w, np.float64), "depth": depth, "prev": prevs,
+                         "time": t, "seeds": seeds if len(seeds) < 4096 else {seed}}
+        while len(streams) > TEMPORAL_STREAMS:
+            streams.popitem(last=False)
+        out = dict(out, **res)
+        out["temporal"] = np.array([0.0 if st is None else 1.0, seen], np.float32)   # [continued, share seen]
+        if not keep_depth:
+            out.pop("depth")
+        return out
+
     def denoise_images(self, arrays: dict) -> dict:
         """OptiX-denoise finished images (``s0``, ``s1``, ``s2`` or ``radiance``, HxWx3, and/or the
         near-infrared ``nir_s0``, ``nir_s1``, ``nir_s2``, HxW): a progressive viewer accumulates raw passes
@@ -6032,6 +6140,11 @@ class Renderer:
     def render_views(self, views: list[dict], dtype) -> tuple[list[dict[str, np.ndarray]], dict[str, float]]:
         """Consecutive views with the same scan, variant, mode, size, spp, seed and denoiser share one
         render call (see Resident.render_many). Timing sums over calls."""
+        temporal = {}   # a view's "temporal": {"stream"}: rendered raw with its depth, denoised against its stream (_temporal)
+        for n, v in enumerate(views):
+            if v.get("temporal") is not None:
+                temporal[n] = self._temporal_check(v)
+                views[n] = dict(v, denoise=False, depth=True)
         blur = {}   # a moving camera's motion blur (its "camera": {"motion"}), unless the view brings its own shutter_path
         lens = {}   # "camera": {"lens": true}: the pinhole that holds the lens's rays is rendered, then resampled into its picture
         scaled = {}  # "render_scale" s < 1 (and/or "upscale"): rendered at s of the size, then brought to the size asked for
@@ -6080,7 +6193,11 @@ class Renderer:
             self._keep_last(key, checked[i][1], outs[0] if outs else None, views[i])
             t0 = time.perf_counter()
             for n, out in enumerate(outs):
+                if i + n in temporal:
+                    out = self._temporal(key[2], temporal[i + n], views[i + n], checked[i + n][1], out)
                 result = self._finish(key[2], out, dtype, self._preview_of(views[i + n]), bool(views[i + n].get("s3", True)))
+                if "temporal" in out:
+                    result["temporal"] = out["temporal"]
                 if i + n in scaled:   # the size asked for: the 2x upscaling denoiser (then Lanczos), or Lanczos alone
                     w0, h0, up, dn = scaled[i + n]
                     out = self._rescale(key[2], dict(out), w0, h0, up and dn)
