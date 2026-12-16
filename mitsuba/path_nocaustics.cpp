@@ -1001,7 +1001,10 @@ public:
                     em_weight = lift<S>(w_a);
                     active_em &= (ds.pdf != 0.f);
                     if (dr::any_or<true>(active_em)) {
-                        Mask occluded = scene->ray_test(si.spawn_ray_to(ds.p), active_em);
+                        // hidden shapes (a .blend's lights with camera visibility off) do not block the flash either: a plain
+                        // ray_test drew their shadow into the flash's picture (PH64: a tilted window-daylight panel)
+                        Mask occluded = (hidden_shapes.empty() && pass_shapes.empty())
+                            ? scene->ray_test(si.spawn_ray_to(ds.p), active_em) : shadow_blocked(si, ds, active_em);
                         dr::masked(em_weight, occluded) = 0.f;
                         dr::masked(ds.pdf, occluded) = 0.f;
                     }
@@ -1150,7 +1153,9 @@ public:
                 S em_f = lift<S>(em_f_m);
                 active_f &= (ds_f.pdf != 0.f);
                 if (dr::any_or<true>(active_f)) {
-                    Mask occluded = scene->ray_test(si.spawn_ray_to(ds_f.p), active_f);
+                    // hidden shapes do not block the flash (as in 'only')
+                    Mask occluded = (hidden_shapes.empty() && pass_shapes.empty())
+                        ? scene->ray_test(si.spawn_ray_to(ds_f.p), active_f) : shadow_blocked(si, ds_f, active_f);
                     active_f &= !occluded;
                     Vector3f wo_f = si.to_local(ds_f.d);
                     auto [val_f_m, pdf_f] = bsdf->eval_pdf(bsdf_ctx, si_b, wo_f, active_f);
