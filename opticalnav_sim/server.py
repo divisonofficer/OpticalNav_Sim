@@ -3150,6 +3150,16 @@ class Resident:
         return it
 
     def _albedo_cached(self) -> np.ndarray:
+        """albedo_table (see ``_albedo_table_cached``), its NIR lane scaled by OPTICALNAV_FAR_N_GAIN (an experiment, default 1)."""
+        table = self._albedo_table_cached()
+        gain = float(os.environ.get("OPTICALNAV_FAR_N_GAIN", "1"))
+        if gain != 1.0:
+            table = table.copy()
+            table[:, 3] = np.clip(table[:, 3] * gain, 0.0, 1.0)
+            print(f"[resident] albedo table: NIR lane x {gain} (OPTICALNAV_FAR_N_GAIN)", flush=True)
+        return table
+
+    def _albedo_table_cached(self) -> np.ndarray:
         """albedo_table, kept on disk per scene: keyed by the scene's files (merge_stamp) and its shapes' ids in registry
         order (a robot's bodies or another load order: computed again). 57 s on PH56 otherwise, every load."""
         import hashlib
