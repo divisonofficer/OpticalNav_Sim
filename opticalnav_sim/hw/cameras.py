@@ -215,8 +215,12 @@ class CameraSpec(Sensor):
         """``options`` with ``max_depth`` at ``nir_depth`` for a camera that sees the NIR lane, when the call gives none:
         NIR is reflected by plants, walls and ground many times (PH64 wall, bounces 4 to 12 bring 94 % of it), and a scene
         file's depth of 6 reads 10 % low (BUNDANG11_08). The server's own scenes already default to 10."""
-        if self.nir_depth and "max_depth" not in options and (self.sensor.band != "rgb" or isinstance(self, PrismCameraSpec)):
-            return dict(options, max_depth=int(self.nir_depth))
+        if self.nir_depth and (self.sensor.band != "rgb" or isinstance(self, PrismCameraSpec)):
+            # far_albedo off: the server's far-surface shortcut (the shape's albedo from the second bounce, 1-10 m) leaves out most of the
+            # NIR, which comes by long indirect paths: PH64 wall, NIR 20 % low with it (mean 0.796 of the exact), 2 % low without
+            options = {"far_albedo": False, **options}
+            if "max_depth" not in options:
+                options = dict(options, max_depth=int(self.nir_depth))
         return options
 
     def samples(self, world, spp: int | None) -> int | None:

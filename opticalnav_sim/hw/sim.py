@@ -222,6 +222,10 @@ class SimWorld(World):
         band = getattr(getattr(camera.spec, "sensor", None), "band", "rgb")
         if band != "rgb":   # a near-infrared camera: the render's NIR lane
             options = dict(options, bands=band)
+        # a sensor that does not see polarization reads S0 only: the unpolarized render gives it (4x faster: PH64, 512 x 384, 512 spp:
+        # 5.4 s polarized, 1.3 s not), and its S1..S3 are zero, as a plain sensor's frame has them. A call's own "mode" wins.
+        if "mode" not in options and not str(getattr(getattr(camera.spec, "sensor", None), "cfa", "")).startswith("polar_"):
+            options = dict(options, mode="rgb")
         view = self.scene_view(camera.link_matrix("camera"), plan.width, plan.height, plan.hfov_deg, seed=self.seed,
                                spp=int(spp or self.spp), **options)
         path = self.shutter_path(camera, view)

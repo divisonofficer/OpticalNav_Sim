@@ -134,3 +134,19 @@ def test_rig_with_an_emitter_on_its_camera():
     robot = config.spawn(hw.World(), "turtlebot4", rig="jai_fusion_night")
     spec = robot.sensors["fusion"].spec
     assert spec.emitter is not None and spec.emitter.offset_m == (0.0, 0.04, 0.0) and spec.emitter.band == "nir"
+
+
+def test_plain_cameras_ask_for_the_unpolarized_render_and_nir_cameras_for_exact_far_surfaces():
+    from opticalnav_sim.hw import cameras
+    world = hw.SimWorld(scene="s", client=Server(), dt=0.05, spp=64)
+    base = world.spawn(Spec(), at=Transform())
+    mount = Transform((0.0, 0.0, 0.5))
+    seen = {}
+    for key, spec in (("rgb", config.CAMERAS["lucid_tri032s"]()), ("polar", config.CAMERAS["flir_bfs_51s5pc"]()),
+                      ("nir", config.CAMERAS["lucid_tri032s_nir"]()), ("jai", config.CAMERAS["jai_fs3200d"]())):
+        cam = world.spawn(spec, attach_to=base, mount=mount)
+        seen[key] = cam.spec.request(world, cam)["view"]
+    assert [seen[k]["mode"] for k in ("rgb", "polar", "nir", "jai")] == ["rgb", "polar", "rgb", "rgb"]
+    assert "far_albedo" not in seen["rgb"] and seen["nir"]["far_albedo"] is False and seen["jai"]["far_albedo"] is False
+    cam = world.spawn(config.CAMERAS["lucid_tri032s"](), attach_to=base, mount=mount)
+    assert cam.spec.request(world, cam, mode="polar")["view"]["mode"] == "polar"             # the call's own wins
