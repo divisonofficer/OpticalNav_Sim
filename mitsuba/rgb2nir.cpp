@@ -138,7 +138,7 @@ protected:
     ref<Texture> m_affine_a;
     ref<Texture> m_affine_b;
 
-    MI_TRAVERSE_CB(Texture, m_nested, m_band, m_low, m_high)
+    MI_TRAVERSE_CB(Texture, m_nested, m_band, m_low, m_high, m_override, m_affine_a, m_affine_b)
 };
 
 MI_EXPORT_PLUGIN(RGBToNIR)
