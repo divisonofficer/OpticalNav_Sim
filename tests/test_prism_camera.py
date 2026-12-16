@@ -108,8 +108,8 @@ def test_emitter_view_fields_and_what_carries_them():
     active variant and the band; a camera without one asks for nothing new; the call's own options win."""
     from opticalnav_sim.hw import cameras, tof
     from opticalnav_sim.hw.emitter import Emitter
-    assert Emitter().view_fields() == {"variant": "active_polar", "flash_band": "nir"}          # the defaults add nothing
-    assert Emitter("both", (0.0, 0.04, 0.1), 2.0).view_fields() == {"variant": "active_polar", "flash_band": "both",
+    assert Emitter().view_fields() == {"variant": "active_polar", "flash_band": "nir", "mirrors": {"density": 0.0, "glass": 0}}   # the flash, no perturbation mirrors
+    assert Emitter("both", (0.0, 0.04, 0.1), 2.0).view_fields() == {"variant": "active_polar", "flash_band": "both", "mirrors": {"density": 0.0, "glass": 0},
                                                                       "flash_offset": [0.0, 0.04, 0.1], "flash_scale": 2.0}
     with pytest.raises(ValueError):
         Emitter(band="uv")

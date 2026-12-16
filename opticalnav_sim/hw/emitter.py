@@ -28,7 +28,9 @@ class Emitter:
     def view_fields(self) -> dict:
         """The view fields that switch this light on: the active variant, its band, and the offset and size when they are not
         the server's defaults (a view that leaves them out is the one it always was)."""
-        out = {"variant": "active_polar", "flash_band": self.band}
+        # "active_polar" is the perturbed variant plus the flash: without "mirrors" it also shows the scene's random perturbation
+        # mirrors (a tilted pane that is not in the scene). A light of one's own must not add them: show none.
+        out = {"variant": "active_polar", "flash_band": self.band, "mirrors": {"density": 0.0, "glass": 0}}
         if any(self.offset_m):
             out["flash_offset"] = [float(v) for v in self.offset_m]
         if self.scale != 1.0:

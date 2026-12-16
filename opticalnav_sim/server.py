@@ -5541,7 +5541,7 @@ class Renderer:
         leaves out together with the dataset's own mirrors and glass walls."""
         pool = resident.pool
         if not pool:
-            if mirrors is not None:
+            if mirrors is not None and (mirrors[0] > 0 or mirrors[1] > 0):   # nothing asked for: a scene without a pool has it
                 raise ValueError("this scene has no perturbation pool (tools/build_perturbation_pool.py)")
             return frozenset()
         every = {m["id"] for m in pool["mirrors"]} | {g["id"] for g in pool["glass"]}
