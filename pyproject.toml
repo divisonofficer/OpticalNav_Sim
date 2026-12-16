@@ -20,5 +20,5 @@ physics = ["mujoco", "scipy"]   # hw/physics.py (pushed objects): measured with 
 packages = ["opticalnav_sim", "opticalnav_sim.hw"]
 
 [tool.setuptools.package-data]
-opticalnav_sim = ["gui.html"]
+opticalnav_sim = ["gui.html", "data/nir_classes.json"]
 "opticalnav_sim.hw" = ["configs/*/*.yaml"]

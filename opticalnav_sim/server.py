@@ -812,26 +812,31 @@ def nir_scene_text(text: str) -> str:
     # the shared switch, and the shared range the pseudo near-infrared reflectance is mapped onto (Look.nir_range)
     band = f'<ref name="band" id="{NIR_BAND_ID}" /><ref name="low" id="nir_low" /><ref name="high" id="nir_high" />'
 
-    def wrap(block: str, refs: str) -> str:
+    def wrap(block: str, refs: str, extra: str = "") -> str:
+        """``refs`` on every slot; ``extra`` (a material class's override or line) on the diffuse colour's only."""
+        def refs_of(slot: str) -> str:
+            return refs + (extra if slot == "diffuse_reflectance" else "")
         block = re.sub(rf'<texture name="({slots})" type="([a-z_]+)">(.*?)</texture>',
                        lambda m: (f'<texture name="{m.group(1)}" type="rgb2nir"><texture name="nested" type="{m.group(2)}">'
-                                  f'{m.group(3)}</texture>{refs}</texture>'), block, flags=re.S)
+                                  f'{m.group(3)}</texture>{refs_of(m.group(1))}</texture>'), block, flags=re.S)
         return re.sub(rf'<rgb name="({slots})" value="([^"]*)"\s*/>',
                       lambda m: (f'<texture name="{m.group(1)}" type="rgb2nir"><rgb name="nested" value="{m.group(2)}" />'
-                                 f'{refs}</texture>'), block)
+                                 f'{refs_of(m.group(1))}</texture>'), block)
 
-    names, classes = nir_materials.labels(text), collections.Counter()
+    by_shape, by_def = nir_materials.assign(text) if NIR_MATERIALS else ({}, {})
+    classes = collections.Counter(by_shape.values())
 
-    def shape(m):
-        cls = nir_materials.classify(m.group(2), names.get(m.group(2), ""), m.group(3)) if NIR_MATERIALS else None
-        classes[cls] += 1
-        extra = f'<ref name="override" id="{nir_materials.UNIFORM_PREFIX}{cls}" />' if cls else ""
-        return m.group(1) + wrap(m.group(3), band + extra) + m.group(4)
+    def definition(m):   # a BSDF defined once and referenced by shapes: its first user's class
+        return m.group(1) + wrap(m.group(3), band, nir_materials.refs(by_def.get(m.group(2)))) + m.group(4)
+
+    def shape(m):   # a shape's own BSDFs
+        return m.group(1) + wrap(m.group(3), band, nir_materials.refs(by_shape.get(m.group(2)) if "pplastic" in m.group(3) else None)) + m.group(4)
+    text = nir_materials._BSDF_DEF.sub(definition, text)
     text = nir_materials._SHAPE.sub(shape, text)
-    text = wrap(text, band)   # the slots left (materials outside shapes): the pseudo value only
+    text = wrap(text, band)   # the slots left (materials outside shapes): no class
     if NIR_MATERIALS:
         print("[nir] material classes (shapes): " + ", ".join(f"{k} {n}" for k, n in classes.most_common() if k)
-              + f"; unclassified {classes.get(None, 0)}", flush=True)
+              + f"; pseudo (no pplastic) {classes.get(None, 0)}", flush=True)
     opening = re.search(r"<scene\b[^>]*>", text)
     declare = (f'\n  <texture type="uniform" id="{NIR_BAND_ID}"><float name="value" value="{uniform_tag(NIR_BAND_ID)}" />'
                f'</texture>')
@@ -2379,7 +2384,8 @@ class Look:
     far_albedo_m: tuple = ()         # its band (near, far) in metres; () the server's FAR_ALBEDO_M
     light_scale: tuple = ()          # ((light id, factor), ...): single lights dimmed, brightened or off (0), e.g. clicked
     sun: float = 1.0                 # the scene's sun lamps (directional emitters) times this: 0 at night (lighting scenarios)
-    nir_materials: bool = False      # surfaces of a material class (nir_materials.py) take its near-infrared reflectance, not the pseudo one
+    max_radiance: float = 0.0        # a path sample's brightest channel is capped at this (0: no cap; path_nocaustics max_radiance): fireflies
+    nir_materials: bool = False      # diffuse surfaces take their material class's near-infrared reflectance (nir_materials.py), not the pseudo one
     gate: tuple = ()                 # (lo, hi) m: the phasor sums count paths of this total length only (a transient bin), else ()
     phasor: tuple = ()               # modulation frequencies (Hz): the flash pass's phasors (path_nocaustics phasor_freqs), else ()
     portal: float = 0.0              # share of diffuse bounces aimed at the glass panes (PORTAL); 0 off
@@ -2413,8 +2419,7 @@ class Look:
         power = 1.0 / (self.flash_scale * self.flash_scale)  # a larger flash at the same power
         out.update(flash_rgb=float(self.flash_rgb) * power, flash_nir=float(self.flash_nir) * power,
                    nir_band=float(self.band == 1), nir_low=float(self.nir_range[0]), nir_high=float(self.nir_range[1]))
-        for c, v in nir_materials.CLASSES.items():   # a class's near-infrared reflectance, or -1: the pseudo one (rgb2nir override)
-            out[nir_materials.UNIFORM_PREFIX + c] = float(v) if self.nir_materials else -1.0
+        out.update(nir_materials.uniform_values(bool(self.nir_materials)))   # a class's line or constant, or off (nir_materials.py)
         return out
 
 
@@ -2995,6 +3000,7 @@ class Resident:
         self.max_depth = 0  # path length cap of every pass, set per launch (Look.max_depth); 0: the scene's own
         self.rr_depth = 0  # Russian roulette's first depth, set per launch (Look.rr_depth); 0: Mitsuba's 5
         self.caustics = True  # the passive and own passes keep caustics, set per launch (Look.caustics)
+        self.max_radiance = 0.0  # per-sample brightness cap (Look.max_radiance); 0: none
         self.split = False  # the active pass on one path (Look.split), set per launch
         self.unpolarized = False  # Look.unpolarized: the passes' integrators without Mueller matrices, set per camera
 
@@ -3010,7 +3016,7 @@ class Resident:
         pdf = float(self.flash_pdf) if name in ("flash", "split") else None
         if RUNTIME_SETTINGS and name != "own":
             return self._runtime_integrator(name, sky, pdf)
-        key = (name, sky, pdf, self.max_depth, self.rr_depth, self.caustics, self.unpolarized)
+        key = (name, sky, pdf, self.max_depth, self.rr_depth, self.caustics, self.unpolarized, self.max_radiance)
         if key not in self.integrators:
             spec = dict(self.depth["passive" if name == "split" else name])
             if name == "split":  # one path long enough for both passes
@@ -3027,6 +3033,8 @@ class Resident:
                          "assist_mode": "exclude" if name == "passive" else "only",
                          "caustics": name == "passive" and self.caustics}
             inner["sky_nir"] = sky
+            if self.max_radiance > 0.0:
+                inner["max_radiance"] = float(self.max_radiance)
             if self.hidden:
                 inner["hidden"] = self.hidden
                 if self.hidden == HIDDEN_LIGHT_PREFIX and Resident.hidden_specular:
@@ -3057,7 +3065,7 @@ class Resident:
 
         mi = self.mi
         phasor = tuple(getattr(self, "phasor", ())) if name == "flash" else ()
-        key = ("runtime", name, pdf, bool(self.unpolarized)) + (("phasor", phasor) if phasor else ())
+        key = ("runtime", name, pdf, bool(self.unpolarized), float(self.max_radiance)) + (("phasor", phasor) if phasor else ())
         spec = dict(self.depth["passive" if name == "split" else name])
         if name == "split":
             spec["max_depth"] = max(spec["max_depth"], self.depth["flash"]["max_depth"])
@@ -3086,6 +3094,8 @@ class Resident:
         if it is None:
             inner = {"type": "path_nocaustics", "runtime_settings": True, "max_depth": spec["max_depth"],
                      "sky_nir": float(sky), "caustics": bool(caustics), "unpolarized": bool(self.unpolarized)}
+            if self.max_radiance > 0.0:
+                inner["max_radiance"] = float(self.max_radiance)
             if RIS_CANDIDATES:
                 inner["ris"] = RIS_CANDIDATES
             if GLASS_NEE:
@@ -4079,6 +4089,7 @@ class Resident:
         self.max_depth = int(look.max_depth)  # likewise
         self.rr_depth = int(look.rr_depth)  # likewise
         self.caustics = bool(look.caustics)  # likewise
+        self.max_radiance = float(look.max_radiance)  # a compile-time constant of the integrator: its own recording
         self.split = bool(look.split)  # likewise
         self.ris = int(look.ris or RIS_CANDIDATES)  # light candidates (an input of the runtime integrators)
         self.glass_nee = bool(look.glass_nee)  # light samples through glass (likewise)
@@ -5658,6 +5669,9 @@ class Renderer:
         # same outliers, GPU per 16 spp frame 143 -> 101 and 111 -> 77 ms
         split = bool(view.get("active_split", True)) and bool(getattr(self, "has_split", False))
         # pseudo near-infrared reflectance, 0.5..1 by robomituba's formula, mapped onto [low, high] (rgb2nir)
+        max_radiance = float(view.get("max_radiance") or 0.0)   # a cap on one path sample's brightest channel, every band alike
+        if not 0.0 <= max_radiance <= 1e9:
+            raise ValueError("max_radiance out of range")
         nir_materials_on = bool(view.get("nir_materials", False))   # material classes' near-infrared reflectance (nir_materials.py)
         if nir_materials_on and not NIR_MATERIALS:
             raise ValueError("nir_materials needs a server started with OPTICALNAV_NIR_MATERIALS=1")
@@ -5755,7 +5769,7 @@ class Renderer:
         look = (lights, env_map, env_scale, env_rot % 360.0, bands, flash_band, tuple(sorted(nir.items())), lighting,
                 mirrors, lamps, flash_scale, flash_pdf, flash_offset, max_depth, caustics, split, nir_range, rr_depth,
                 renderer, raster_aa, placed, moved, solid_filter, light_scale, ris, glass_nee, secondary_lod,
-                far_albedo, far_albedo_m, sun, shutter, portal, phasor, transient, nir_materials_on)
+                far_albedo, far_albedo_m, sun, shutter, portal, phasor, transient, nir_materials_on, max_radiance)
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None,
@@ -5772,7 +5786,7 @@ class Renderer:
                                                                         renderer, raster_aa, placed, moved,
                                                                         solid_filter, light_scale, ris, glass_nee,
                                                                         secondary_lod, far_albedo, far_albedo_m,
-                                                                        sun, shutter, portal, phasor, transient, nir_materials_on) = key
+                                                                        sun, shutter, portal, phasor, transient, nir_materials_on, max_radiance) = key
         if renderer == "cycles":  # a Blender process, not a Mitsuba scene: nothing of the path tracer is loaded for it
             return self._cycles_start(key, cams, started - submitted)
         if only_resident and not any(k[0] == scan for k in self.cache):
@@ -5823,13 +5837,13 @@ class Renderer:
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, glass_nee=glass_nee, secondary_lod=secondary_lod,
-                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, portal=portal, phasor=phasor, nir_materials=nir_materials_on)}
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)}
             else:  # one band per render
                 looks = {b: Look(hidden, lights, env, env_scale, env_rot, band=b, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, glass_nee=glass_nee, secondary_lod=secondary_lod,
-                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, portal=portal, phasor=phasor, nir_materials=nir_materials_on)
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)
                          for b in {"rgb": (0,), "nir": (1,), "both": (0, 1)}[bands]}
             if renderer in ("raster", "solid"):  # the rasterized preview (raster.py): drawn here, one image a view
                 return self._raster_start(key, resident, cams, next(iter(looks.values())), follow, started - submitted,

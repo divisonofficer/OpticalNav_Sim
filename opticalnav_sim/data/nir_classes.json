@@ -1,0 +1,90 @@
+{
+ "black_plastic": {
+  "const": 0.028490281584346626,
+  "hesai": 0.15,
+  "n": 4,
+  "source": "USGS splib07 black plastics (ABS pipe, LDPE, PETE, pipe), median R850 over 4 samples; Hesai's table says 15 % for black plastic (wavelength not stated): the two differ, USGS is used"
+ },
+ "fabric": {
+  "a": 0.35274809806812524,
+  "b": 0.4816787848702957,
+  "k": 20.0,
+  "n": 14,
+  "raw_a": 0.5516733655907381,
+  "raw_b": 0.15897001784118356,
+  "sd": 0.10914131186078724,
+  "source": "USGS splib07, least-squares line over 14 samples shrunk to general with K=20"
+ },
+ "general": {
+  "a": 0.21350041080229626,
+  "b": 0.7075749217906742,
+  "n": 133,
+  "sd": 0.17184958900961753,
+  "source": "USGS splib07 A+C everyday samples"
+ },
+ "metal": {
+  "a": 0.17207247620297597,
+  "b": 0.7422682419227861,
+  "k": 20.0,
+  "n": 6,
+  "raw_a": 0.03397936087190831,
+  "raw_b": 0.857912642363159,
+  "sd": 0.05166178386305938,
+  "source": "USGS splib07, least-squares line over 6 samples shrunk to general with K=20"
+ },
+ "mineral": {
+  "a": 0.1443201067400476,
+  "b": 0.8084992438488412,
+  "k": 20.0,
+  "n": 16,
+  "raw_a": 0.05784472666223686,
+  "raw_b": 0.9346546464215499,
+  "sd": 0.054760957919873454,
+  "source": "USGS splib07, least-squares line over 16 samples shrunk to general with K=20"
+ },
+ "paint": {
+  "a": 0.15280326111653494,
+  "b": 0.861542111001516,
+  "k": 20.0,
+  "n": 12,
+  "raw_a": 0.051641344973599464,
+  "raw_b": 1.1181540930195857,
+  "sd": 0.057057776289154497,
+  "source": "USGS splib07, least-squares line over 12 samples shrunk to general with K=20"
+ },
+ "paper": {
+  "a": 0.18733555386248632,
+  "b": 0.7507218746240212,
+  "k": 20.0,
+  "n": 5,
+  "raw_a": 0.08267612610324654,
+  "raw_b": 0.9233096859574089,
+  "sd": 0.1498272745425191,
+  "source": "USGS splib07, least-squares line over 5 samples shrunk to general with K=20"
+ },
+ "plant": {
+  "const": 0.4887386418431263,
+  "n": 76,
+  "source": "USGS splib07 green foliage and grass, median R850 over 76 samples"
+ },
+ "plastic": {
+  "a": 0.18113161274576062,
+  "b": 0.7353125275005366,
+  "k": 20.0,
+  "n": 43,
+  "raw_a": 0.16607635783574404,
+  "raw_b": 0.7482137394586121,
+  "sd": 0.12536180343234604,
+  "source": "USGS splib07, least-squares line over 43 samples shrunk to general with K=20"
+ },
+ "wood": {
+  "a": 0.1935053618907021,
+  "b": 0.9857762807002347,
+  "k": 20.0,
+  "n": 9,
+  "raw_a": 0.1490719198649374,
+  "raw_b": 1.6040015227214806,
+  "sd": 0.12326447045147451,
+  "source": "USGS splib07, least-squares line over 9 samples shrunk to general with K=20"
+ }
+}

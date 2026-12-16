@@ -1,49 +1,82 @@
-"""Near-infrared reflectance by material class (J6): what a near-infrared band sees of a surface, by what it is made of
-instead of by its colour.
+"""Near-infrared reflectance by material class (J6): what a near-infrared band sees of a surface, by what it is made of and
+how bright it looks, instead of by its colour alone.
 
 The renderer's near-infrared reflectance (mitsuba/rgb2nir.cpp) is a pseudo one made of the base colour,
 ``dot(max(c, 1 - c), [0.229, 0.587, 0.114])`` mapped onto ``nir_range``: it is 0.5 for a mid grey and 1 for both black and
-white, so a black plastic reads as bright as white paper in the near-infrared. A real black plastic returns 15 % of a
-LiDAR's light, a white card 90 %. With the view field ``"nir_materials": true`` a surface that falls into a class below
-takes that class's value for its near-infrared reflectance (the rgb2nir texture's ``override``); a surface in no class
-keeps the pseudo one. Off (the default) nothing changes.
+white, so a black plastic reads as bright as white paper in the near-infrared. With the view field ``"nir_materials": true``
+(and a server started with OPTICALNAV_NIR_MATERIALS=1) a diffuse (``pplastic``) surface takes the near-infrared reflectance of
+its class instead: per pixel ``clip(a + b L)`` over the texture's visible brightness L (an artificial material's near-infrared
+reflectance rises with its visible one, not alike for every kind: a dyed dark fabric is bright at 850 nm), or a constant (a leaf,
+a black plastic). A surface that is not a ``pplastic`` (a conductor, a glass) keeps the pseudo reflectance. Off (the default)
+nothing changes.
 
-A surface's class comes from its object's id and label (the scene's names: ``stair_handrail_steel``, ``walnut_shelf``),
-its BSDF's kind and its base colour, by the keyword rules in ``classify``. Every value is a vendor's figure for a
-Lambertian-referenced reflectivity at an unstated wavelength: ESTIMATES, to be replaced by measured values (USGS spectral
-library at 850 nm, a ToF camera's own measurements) as they come in; ``SOURCE`` says where each came from.
+A surface's class comes from the words of its object's id, its label and its Blender material's name (the scene's
+``opticalnav-obj`` comments), its BSDF's kind and its base colour, by the rules in ``classify``; a diffuse surface no rule takes
+is ``general``. The numbers are in data/nir_classes.json, made by tools/build_nir_table.py from USGS spectral library v7
+samples (R850: reflectance at 850 nm, a public-domain dataset): ESTIMATES of what such a surface is, not measurements of this
+simulator's materials; each class's ``source`` says how it was found.
 """
 from __future__ import annotations
 
+import json
 import re
+from pathlib import Path
 
-# class -> (NIR reflectance used, how it was found). Hesai's "reflectivity of common objects" page, section 2 (Definition):
-# black cloth 2-3 %, black plastic 15 %, wood 20 %, newspaper 55 %, white cardboard 90 %; no wavelength given (a LiDAR's).
-CLASSES: dict[str, float] = {
-    "black_cloth": 0.03,
-    "black_plastic": 0.15,
-    "wood": 0.20,
-    "paper": 0.55,
-    "white_paper": 0.90,
-}
-SOURCE = {
-    "black_cloth": "ESTIMATE: Hesai reflectivity table, black cloth 2-3 % (midpoint 2.5 %, rounded up), wavelength not stated",
-    "black_plastic": "ESTIMATE: Hesai reflectivity table, black plastic 15 %, wavelength not stated",
-    "wood": "ESTIMATE: Hesai reflectivity table, wood 20 %, wavelength not stated",
-    "paper": "ESTIMATE: Hesai reflectivity table, newspaper 55 %, wavelength not stated",
-    "white_paper": "ESTIMATE: Hesai reflectivity table, white cardboard 90 %, wavelength not stated",
-}
-UNIFORM_PREFIX = "nir_cls_"   # the shared uniforms (server.BAND_UNIFORMS): -1 off, the class's value on
-UNIFORMS = tuple(UNIFORM_PREFIX + c for c in CLASSES)
-
-_WOOD = ("wood", "walnut", "oak", "timber", "plywood", "veneer", "maple", "birch", "pine", "bamboo", "parquet")
-_CLOTH = ("fabric", "cloth", "carpet", "rug", "curtain", "upholster", "textile", "cushion", "sofa")
-_PAPER = ("paper", "poster", "print", "menu", "cardboard", "newspaper", "book", "magazine")
-_NOT_PLASTIC = _WOOD + _CLOTH + _PAPER + ("metal", "steel", "glass", "pane", "ceramic", "plant", "tree", "leaf", "stone", "concrete")
+TABLE: dict[str, dict] = json.loads((Path(__file__).parent / "data" / "nir_classes.json").read_text())
+AFFINE = tuple(c for c, t in TABLE.items() if "a" in t)       # NIR = a + b L
+CONSTANT = tuple(c for c, t in TABLE.items() if "const" in t)  # NIR = const
+CLASSES = AFFINE + CONSTANT
+SOURCE = {c: "ESTIMATE: " + t["source"] for c, t in TABLE.items()}
+UNIFORM_PREFIX = "nir_cls_"   # nir_cls_<class>_a, _b (affine classes), nir_cls_<class> (constants): shared uniforms, -1 / 0 when off
+UNIFORMS = (tuple(f"{UNIFORM_PREFIX}{c}_{s}" for c in AFFINE for s in ("a", "b")) + tuple(UNIFORM_PREFIX + c for c in CONSTANT))
 
 
-def _words(*names: str) -> str:
-    return " ".join(n.lower() for n in names if n)
+def uniform_values(on: bool) -> dict[str, float]:
+    """The shared uniforms' values: each class's line or constant when ``on``; off: -1 (no override) and a = -1 (no line)."""
+    out = {}
+    for c in AFFINE:
+        out[f"{UNIFORM_PREFIX}{c}_a"] = float(TABLE[c]["a"]) if on else -1.0
+        out[f"{UNIFORM_PREFIX}{c}_b"] = float(TABLE[c]["b"]) if on else 0.0
+    for c in CONSTANT:
+        out[UNIFORM_PREFIX + c] = float(TABLE[c]["const"]) if on else -1.0
+    return out
+
+
+def refs(cls: str | None) -> str:
+    """The rgb2nir wrapper's references for a class (its ``override`` or its ``affine_a``, ``affine_b``): '' for none."""
+    if cls in AFFINE:
+        return (f'<ref name="affine_a" id="{UNIFORM_PREFIX}{cls}_a" /><ref name="affine_b" id="{UNIFORM_PREFIX}{cls}_b" />')
+    if cls in CONSTANT:
+        return f'<ref name="override" id="{UNIFORM_PREFIX}{cls}" />'
+    return ""
+
+
+# Keywords per class on the lower-case words of a surface's object id, label and Blender material name; first class that matches
+# wins, in this order ("white_painted_steel" is a paint, "walnut_shelf" wood, "tree_small_02_leaves" a plant).
+_RULES = (
+    ("plant", ("plant", "tree", "leaf", "leaves", "grass", "foliage", "shrub", "hedge", "bush", "ivy", "moss", "reed", "fern", "bamboo_plant")),
+    ("paint", ("paint", "lacquer", "enamel", "coating", "powder_coat", "powdercoat")),
+    ("wood", ("wood", "walnut", "oak", "timber", "plywood", "veneer", "maple", "birch", "pine", "bamboo", "parquet", "mdf", "cedar", "teak", "ash", "beech")),
+    ("mineral", ("concrete", "cement", "plaster", "stucco", "gypsum", "drywall", "limestone", "terrazzo", "stone", "brick", "marble",
+                 "granite", "asphalt", "ceramic", "tile", "sandstone", "slate", "masonry")),
+    ("metal", ("metal", "steel", "stainless", "aluminum", "aluminium", "iron", "brass", "copper", "chrome", "bronze", "zinc", "titanium")),
+    ("paper", ("paper", "poster", "menu", "cardboard", "newspaper", "book", "magazine", "print")),
+    ("fabric", ("fabric", "cloth", "carpet", "rug", "curtain", "upholster", "textile", "cushion", "sofa", "velvet", "linen", "felt", "wool", "cotton")),
+    ("plastic", ("plastic", "vinyl", "acrylic", "pvc", "abs", "polycarbonate", "rubber", "silicone", "foam")),
+)
+_PLASTIC_WORDS = ("plastic", "abs", "pvc", "vinyl", "rubber", "polypropylene", "pe_", "hdpe", "ldpe")
+
+
+# keywords that must be a whole word (not the start of one: "book" is not "bookshelf", "ash" not "ashtray")
+_EXACT = frozenset(("rug", "book", "ash", "oak", "pe", "abs", "pvc", "pine", "foam", "felt", "tile", "iron", "print", "menu", "stone"))
+
+
+def _words(*names: str) -> list[str]:
+    return [t for n in names if n for t in re.split(r"[^a-z0-9]+", n.lower()) if t]
+
+
+def _has(words: list[str], keys) -> bool:
+    return any(w == k if k in _EXACT else w.startswith(k) for w in words for k in keys)
 
 
 def _colour(bsdf_text: str):
@@ -59,33 +92,33 @@ def _colour(bsdf_text: str):
     return sum(v) / len(v) if v else None
 
 
-def classify(shape_id: str, label: str, bsdf_text: str) -> str | None:
-    """The class of a surface (a key of CLASSES) or None: by the words of its object's id and label, the kinds of its BSDFs
-    and its base colour. Only a plastic or cloth BSDF (``pplastic``: what the converter makes of a Principled or diffuse
-    material) takes a class; a conductor or a dielectric keeps the pseudo reflectance (a glossy metal is a mirror, not a
-    diffuse value)."""
+def classify(shape_id: str, label: str, bsdf_text: str, material: str = "") -> str | None:
+    """The class of a surface (a key of CLASSES) or None for a surface that keeps the pseudo reflectance: by the words of its
+    object's id, its label and its Blender material's name, its BSDFs' kinds and its base colour. Only a ``pplastic`` takes a class
+    (a conductor or a dielectric keeps the pseudo reflectance); a diffuse surface no keyword takes is ``general``. A dark surface
+    called a plastic is a ``black_plastic`` (a constant: the USGS black plastics reflect 1-6 % at 850 nm)."""
     kinds = set(re.findall(r'<bsdf type="([a-z_]+)"', bsdf_text))
     if "pplastic" not in kinds:
         return None
-    words, colour = _words(shape_id, label), _colour(bsdf_text)
-    if any(k in words for k in _WOOD):
-        return "wood"
-    if any(k in words for k in _PAPER):
-        return "white_paper" if colour is not None and colour >= 0.7 else "paper"
-    if any(k in words for k in _CLOTH):
-        return "black_cloth" if colour is not None and colour <= 0.1 else None
-    if colour is not None and colour <= 0.08 and not any(k in words for k in _NOT_PLASTIC):
+    words, colour = _words(shape_id, label, material), _colour(bsdf_text)
+    for cls, keys in _RULES:
+        if _has(words, keys):
+            if cls == "plastic" and colour is not None and colour <= 0.08:
+                return "black_plastic"
+            if cls == "paper" and colour is not None and colour >= 0.7:
+                return "paper"
+            return cls
+    if colour is not None and colour <= 0.08 and _has(words, _PLASTIC_WORDS):
         return "black_plastic"
-    return None
+    return "general"
 
 
 _SHAPE = re.compile(r'(\n  <shape type="[a-z_]+" id="([^"]+)">)(.*?)(\n  </shape>)', re.S)
 _OBJ = re.compile(r'<!--opticalnav-obj:(\{.*?\})-->', re.S)
 
 
-def labels(text: str) -> dict[str, str]:
-    """Object id -> label, from the scene's ``opticalnav-obj`` comments."""
-    import json
+def labels(text: str) -> dict[str, tuple[str, str]]:
+    """Object id -> (label, Blender material name), from the scene's ``opticalnav-obj`` comments."""
     out = {}
     for m in _OBJ.finditer(text):
         try:
@@ -93,5 +126,30 @@ def labels(text: str) -> dict[str, str]:
         except ValueError:
             continue
         if d.get("id"):
-            out[d["id"]] = str(d.get("label", ""))
+            out[d["id"]] = (str(d.get("label", "")), str(d.get("material", "")))
     return out
+
+
+# a named BSDF at the scene's top level: its closing tags are indented as deep as its children's, so it ends where the next top-level element begins
+_BSDF_DEF = re.compile(r'(\n  <bsdf id="([^"]+)" type="[a-z_]+">)(.*?)()(?=\n  <[a-z!])', re.S)
+
+
+def assign(text: str) -> tuple[dict, dict]:
+    """The classes of a scene file's surfaces: (shape id -> class, named BSDF id -> class). A shape with BSDFs of its own gets its
+    class from them; a BSDF defined once and referenced by shapes (``<ref id=...>``, what a converted .blend with named materials
+    writes) gets the class of the first shape that uses it (a Blender material has one name, its users share it), and so does
+    each of its users. A class is None where the BSDF is no ``pplastic`` (kept pseudo)."""
+    names = labels(text)
+    defs = {m.group(2): m.group(3) for m in _BSDF_DEF.finditer(text)}
+    by_shape, by_def = {}, {}
+    for m in _SHAPE.finditer(text):
+        sid, body = m.group(2), m.group(3)
+        label, material = names.get(sid, ("", ""))
+        cls = classify(sid, label, body, material)
+        for rid in re.findall(r'<ref\b[^>]*\bid="([^"]+)"', body):
+            if rid in defs:
+                if rid not in by_def:
+                    by_def[rid] = classify(sid, label, defs[rid], material)
+                cls = cls or by_def[rid]
+        by_shape[sid] = cls
+    return by_shape, by_def

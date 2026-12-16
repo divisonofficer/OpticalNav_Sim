@@ -22,6 +22,11 @@ RGB or pseudo near-infrared reflectance (:monosp:`rgb2nir`)
      (``max(c, 1 - c) >= 0.5``); it is remapped linearly onto [``low``, ``high``]:
      ``low + (high - low) * (n - 0.5) / 0.5``. Like ``band``, give every wrapper a reference to shared
      ``uniform`` textures to set a whole scene's range at render time. (Default: 0.5 and 1, unchanged)
+ * - affine_a, affine_b
+   - |float| or |texture|
+   - A near-infrared reflectance by the texture's brightness: when ``affine_a`` is 0 or more, the near-infrared lane is
+     ``clip(affine_a + affine_b L, 0, 1)`` with L = 0.2126 R + 0.7152 G + 0.0722 B of the nested colour, in place of the
+     pseudo one (a material class's line, see opticalnav_sim/nir_materials.py). ``override`` wins over it. (Default: -1, none)
  * - override
    - |float| or |texture|
    - A near-infrared reflectance of the surface's own (a material class's, see opticalnav_sim/nir_materials.py): when it is 0
@@ -52,6 +57,8 @@ public:
         m_low = props.get_texture<Texture>("low", .5f);
         m_high = props.get_texture<Texture>("high", 1.f);
         m_override = props.get_texture<Texture>("override", -1.f);
+        m_affine_a = props.get_texture<Texture>("affine_a", -1.f);
+        m_affine_b = props.get_texture<Texture>("affine_b", 0.f);
     }
 
     void traverse(TraversalCallback *cb) override {
@@ -60,13 +67,19 @@ public:
         cb->put("low", m_low, ParamFlags::NonDifferentiable);
         cb->put("high", m_high, ParamFlags::NonDifferentiable);
         cb->put("override", m_override, ParamFlags::NonDifferentiable);
+        cb->put("affine_a", m_affine_a, ParamFlags::NonDifferentiable);
+        cb->put("affine_b", m_affine_b, ParamFlags::NonDifferentiable);
     }
 
     /// pseudo_nir (0.5 .. 1) remapped onto [low, high]
     Float nir_of(const Color3f &rgb, const SurfaceInteraction3f &si, Mask active) const {
         Float lo = m_low->eval_1(si, active), hi = m_high->eval_1(si, active);
         Float ov = m_override->eval_1(si, active);
-        return dr::select(ov >= 0.f, ov, dr::fmadd(hi - lo, (pseudo_nir(rgb) - .5f) * 2.f, lo));
+        Float pseudo = dr::fmadd(hi - lo, (pseudo_nir(rgb) - .5f) * 2.f, lo);
+        Float aa = m_affine_a->eval_1(si, active);
+        Float lum = rgb[0] * 0.2126f + rgb[1] * 0.7152f + rgb[2] * 0.0722f;
+        pseudo = dr::select(aa >= 0.f, dr::clamp(aa + m_affine_b->eval_1(si, active) * lum, 0.f, 1.f), pseudo);
+        return dr::select(ov >= 0.f, ov, pseudo);
     }
 
     UnpolarizedSpectrum eval(const SurfaceInteraction3f &si, Mask active) const override {
@@ -108,7 +121,9 @@ public:
             << "  band = " << string::indent(m_band) << "," << std::endl
             << "  low = " << string::indent(m_low) << "," << std::endl
             << "  high = " << string::indent(m_high) << "," << std::endl
-            << "  override = " << string::indent(m_override) << std::endl
+            << "  override = " << string::indent(m_override) << "," << std::endl
+            << "  affine_a = " << string::indent(m_affine_a) << "," << std::endl
+            << "  affine_b = " << string::indent(m_affine_b) << std::endl
             << "]";
         return oss.str();
     }
@@ -120,6 +135,8 @@ protected:
     ref<Texture> m_low;
     ref<Texture> m_high;
     ref<Texture> m_override;
+    ref<Texture> m_affine_a;
+    ref<Texture> m_affine_b;
 
     MI_TRAVERSE_CB(Texture, m_nested, m_band, m_low, m_high)
 };

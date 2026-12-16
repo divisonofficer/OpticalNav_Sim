@@ -16,45 +16,55 @@ def scene(*shapes):
     return '<scene version="3.0.0">' + "".join(shapes) + "\n</scene>"
 
 
-def test_classes_by_words_kind_and_colour():
-    dark, light = PLASTIC.format("0.02 0.02 0.02"), PLASTIC.format("0.9 0.9 0.9")
-    assert nm.classify("walnut_shelf", "", light) == "wood"
-    assert nm.classify("chair_base", "", dark) == "black_plastic"
-    assert nm.classify("chair_base", "", light) is None                       # a bright plastic: no class
-    assert nm.classify("lounge_fabric", "", dark) == "black_cloth"
-    assert nm.classify("lounge_fabric", "", light) is None                    # a light cloth: no figure for it
-    assert nm.classify("menu_display", "", light) == "white_paper"
-    assert nm.classify("newsprint_wall", "", PLASTIC.format("0.4 0.4 0.4")) == "paper"
-    assert nm.classify("steel_rail", "", dark) is None                       # words that are not a plastic: kept out
-    assert nm.classify("handrail", "", '<bsdf type="roughconductor"><rgb name="specular_reflectance" value="0.9 0.9 0.9" /></bsdf>') is None
-    assert nm.classify("x", "ceramic cup", dark) is None
+def test_classes_by_words_material_names_kind_and_colour():
+    dark, light = PLASTIC.format("0.02 0.02 0.02"), PLASTIC.format("0.8 0.8 0.8")
+    cases = [("", "", "oak.002", light, "wood"), ("", "", "stainless", light, "metal"), ("", "", "white_painted_steel", light, "paint"),
+             ("", "tree_small_02_leaves", "", light, "plant"), ("", "", "Rush_reed_0", light, "plant"),
+             ("", "", "Honed_limestone-chip_terrazzo_11301", light, "mineral"), ("", "", "SideTable:wood", light, "wood"),
+             ("", "merged:r008_charcoal_grey_lounge_fabric", "r008_charcoal_grey_lounge_fabric", dark, "fabric"),
+             ("", "", "r044_black_painted_metal_stool", dark, "paint"), ("walnut_shelf", "", "", light, "wood"),
+             ("", "", "black_plastic_cover", dark, "black_plastic"), ("dining_chair", "", "HSSD_MAT::0ff2", light, "general"),
+             ("street_lamp", "", "", light, "general"), ("bookshelf", "", "", light, "general"),   # not "tree", "book"
+             ("", "", "BD08_r126_dark_charcoal_showroom_finish", dark, "general"), ("menu_display", "", "", light, "paper")]
+    for sid, label, material, bsdf, want in cases:
+        assert nm.classify(sid, label, bsdf, material) == want, (sid, label, material)
+    conductor = '<bsdf type="roughconductor"><rgb name="specular_reflectance" value="0.9 0.9 0.9" /></bsdf>'
+    assert nm.classify("handrail", "", conductor, "stainless") is None          # not a pplastic: the pseudo reflectance stays
 
 
-def test_every_class_has_a_value_and_a_source_marked_as_estimate():
-    assert set(nm.CLASSES) == set(nm.SOURCE)
-    assert all(0.0 < v <= 1.0 for v in nm.CLASSES.values())
-    assert all(s.startswith("ESTIMATE") for s in nm.SOURCE.values())          # none is a measured value yet
+def test_table_comes_from_the_usgs_script_and_says_so():
+    assert set(nm.AFFINE) >= {"general", "wood", "fabric", "plastic", "metal", "mineral", "paint", "paper"}
+    assert set(nm.CONSTANT) == {"plant", "black_plastic"}
+    assert all(0.0 <= t["a"] <= 0.6 and 0.0 < t["b"] < 1.8 for c, t in nm.TABLE.items() if c in nm.AFFINE)
+    assert all(v.startswith("ESTIMATE") for v in nm.SOURCE.values()) and "Hesai" in nm.TABLE["black_plastic"]["source"]
+    # a class with few samples is pulled to general: paper (n 5) lies between its raw line and the general one
+    p, g = nm.TABLE["paper"], nm.TABLE["general"]
+    assert min(p["raw_a"], g["a"]) <= p["a"] <= max(p["raw_a"], g["a"])
 
 
-def test_labels_are_read_from_the_scene_comments():
-    t = '<!--opticalnav-obj:{"id":"a","type":"landmark","label":"merged:Dark_steel"}-->'
-    assert nm.labels(t) == {"a": "merged:Dark_steel"}
+def test_labels_read_object_label_and_material():
+    t = '<!--opticalnav-obj:{"id":"a","type":"landmark","label":"merged:Dark_steel","material":"Dark_steel2"}-->'
+    assert nm.labels(t) == {"a": ("merged:Dark_steel", "Dark_steel2")}
 
 
-def test_off_the_scene_text_has_no_override_and_no_class_uniforms(monkeypatch):
+def test_off_the_scene_text_has_no_class_refs(monkeypatch):
     monkeypatch.setattr(sv, "NIR_MATERIALS", False)
     text = sv.nir_scene_text(scene(shape("walnut_shelf", "0.3 0.2 0.1"), shape("wall", "0.9 0.9 0.9")))
-    assert "override" not in text and text.count('type="rgb2nir"') == 2
+    assert "override" not in text and "affine" not in text and text.count('type="rgb2nir"') == 2
 
 
-def test_on_a_classified_shape_gets_the_class_uniform_and_the_rest_do_not(monkeypatch):
+def test_on_a_diffuse_slot_gets_its_class_and_a_specular_slot_does_not(monkeypatch):
     monkeypatch.setattr(sv, "NIR_MATERIALS", True)
-    text = sv.nir_scene_text(scene(shape("walnut_shelf", "0.3 0.2 0.1"), shape("wall", "0.9 0.9 0.9"), shape("rail", "0.9 0.9 0.9", "roughconductor")))
-    assert text.count('type="rgb2nir"') == 3 and text.count('name="override"') == 1
-    assert 'name="override" id="nir_cls_wood"' in text
+    text = sv.nir_scene_text(scene(shape("walnut_shelf", "0.3 0.2 0.1"), shape("wall", "0.9 0.9 0.9"),
+                                   shape("rail", "0.9 0.9 0.9", "roughconductor"), shape("fern_pot", "0.2 0.4 0.2")))
+    assert text.count('type="rgb2nir"') == 4
+    assert 'id="nir_cls_wood_a"' in text and 'id="nir_cls_general_a"' in text and 'name="override" id="nir_cls_plant"' in text
+    rail = text[text.index('id="rail"'):text.index('id="fern_pot"')]
+    assert "affine" not in rail and "override" not in rail                    # a conductor: pseudo
 
 
-def test_class_uniforms_are_minus_one_unless_the_view_asks():
+def test_uniforms_are_off_unless_the_view_asks():
     off, on = sv.Look().uniforms(), sv.Look(nir_materials=True).uniforms()
-    for c, v in nm.CLASSES.items():
-        assert off[nm.UNIFORM_PREFIX + c] == -1.0 and on[nm.UNIFORM_PREFIX + c] == pytest.approx(v)
+    for c in nm.AFFINE:
+        assert off[f"nir_cls_{c}_a"] == -1.0 and on[f"nir_cls_{c}_a"] == pytest.approx(nm.TABLE[c]["a"])
+    assert off["nir_cls_plant"] == -1.0 and on["nir_cls_plant"] == pytest.approx(nm.TABLE["plant"]["const"])
