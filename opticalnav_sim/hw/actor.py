@@ -10,6 +10,7 @@ Nothing here renders: ``World`` is the kinematic state. ``sim.SimWorld`` (the sa
 """
 from __future__ import annotations
 
+import math
 import zlib
 from dataclasses import dataclass, field
 
@@ -103,6 +104,7 @@ class World:
     time: float = 0.0
     actors: list = field(default_factory=list)
     ground: Ground = field(default_factory=Ground)   # heights, obstacles and friction under the robots
+    logs: dict = field(default_factory=dict, repr=False)   # actor name -> its pose log (log_poses)
 
     def spawn(self, spec: Spec, at: Transform | None = None, attach_to: Actor | None = None, mount: Transform | None = None,
               link: str | None = None, name: str | None = None) -> Actor:
@@ -149,14 +151,68 @@ class World:
     def of_kind(self, kind: str) -> list[Actor]:
         return [a for a in self.actors if a.spec.kind == kind]
 
+    def log_poses(self, actor: Actor, hz: float = 200.0, keep_s: float = 2.0) -> None:
+        """Keep ``actor``'s world pose at ``hz`` samples a second from now on (the last ``keep_s`` seconds): within a tick its root's
+        own motion where the drive gives its substeps (a dynamic drive does: tyre slip, acceleration inside the step), else only the
+        tick's end pose (a kinematic drive says nothing between: the reader's spline fills in). What a high-rate IMU reads (Imu.read_log)."""
+        self.logs[actor.name] = {"actor": actor, "hz": float(hz), "keep": float(keep_s), "t": [self.time], "M": [actor.world_matrix()]}
+
+    def pose_log(self, actor: Actor) -> tuple[np.ndarray, np.ndarray]:
+        """``(times, poses)`` of a logged actor: K and K x 4 x 4."""
+        log = self.logs[actor.name]
+        return np.asarray(log["t"], np.float64), np.asarray(log["M"], np.float64)
+
+    def _log_tick(self, t0: float, dt: float, olds: dict) -> None:
+        for log in self.logs.values():
+            actor = log["actor"]
+            root = actor
+            while root.parent is not None:
+                root = root.parent
+            old, new = olds[root.name], root.pose
+            rel = np.linalg.inv(new.matrix()) @ actor.world_matrix()    # a rigid mount: the same in every substep
+            trace = getattr(root.state, "trace", None)
+            # without the drive's substeps nothing is known between the tick's two poses: only the end is logged (the spline of the
+            # reader fills in; an arc through finer samples would put the kinematic drive's velocity steps into the log as spikes)
+            n = max(1, int(round(dt * log["hz"]))) if trace is not None and len(trace) else 1
+            f = np.arange(1, n + 1) / n
+            x, y, yaw = _substeps(old, new, trace, f, dt)
+            z = old.xyz[2] + f * (new.xyz[2] - old.xyz[2])
+            roll = old.rpy_deg[0] + f * (new.rpy_deg[0] - old.rpy_deg[0])
+            pitch = old.rpy_deg[1] + f * (new.rpy_deg[1] - old.rpy_deg[1])
+            for k in range(n):
+                log["t"].append(t0 + f[k] * dt)
+                log["M"].append(Transform((x[k], y[k], z[k]), (roll[k], pitch[k], math.degrees(yaw[k]))).matrix() @ rel)
+            while len(log["t"]) > 2 and log["t"][-1] - log["t"][1] > log["keep"]:
+                del log["t"][0], log["M"][0]
+
     def tick(self, dt: float | None = None) -> float:
         """Advance by ``dt`` (default: the world's). Returns the new time."""
         dt = self.dt if dt is None else float(dt)
+        olds = {a.name: a.pose for a in self.roots()} if self.logs else None
         for a in self.roots():
             pose = a.spec.step(a.state, a.pose, dt)
             a.pose = a.spec.settle(a.state, a.pose, pose, self.ground)
         for a in self.actors:  # attached actors with a state of their own (a pan-tilt head) advance in place
             if a.parent is not None and a.state is not None:
                 a.spec.step(a.state, Transform(), dt)
+        if self.logs:
+            self._log_tick(self.time, dt, olds)
         self.time += dt
         return self.time
+
+
+def _substeps(old: Transform, new: Transform, trace, f: np.ndarray, dt: float) -> tuple:
+    """The root's planar pose (x, y, yaw) at the shares ``f`` of a tick from ``old`` to ``new``: from the drive's substeps
+    ``trace`` (time into the step, x, y, yaw), moved so that it ends at ``new`` (the ground may have changed the step's end), else
+    the arc of one constant body twist."""
+    from .motion import arc
+    yaw0, yaw1 = math.radians(old.rpy_deg[2]), math.radians(new.rpy_deg[2])
+    if trace is None or len(trace) == 0:
+        return arc(old.xyz[:2], yaw0, new.xyz[:2], yaw1, f)
+    t = np.concatenate([[0.0], trace[:, 0]])
+    x = np.interp(f * dt, t, np.concatenate([[old.xyz[0]], trace[:, 1]]))
+    y = np.interp(f * dt, t, np.concatenate([[old.xyz[1]], trace[:, 2]]))
+    yaw = np.interp(f * dt, t, np.concatenate([[yaw0], trace[:, 3]]))
+    end = trace[-1]
+    wrap = lambda a: (a + math.pi) % (2.0 * math.pi) - math.pi
+    return (x + f * (new.xyz[0] - end[1]), y + f * (new.xyz[1] - end[2]), yaw + f * wrap(yaw1 - end[3]))

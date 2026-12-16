@@ -592,3 +592,66 @@ def test_lowpass_dark_is_slower_and_delays_the_events():
     assert times["bright"][0] >= times["bright"][1] - 1e-9            # the filter only delays
     assert times["dark"][0] - times["dark"][1] > times["bright"][0] - times["bright"][1]   # more in the dark
     assert times["dark"][2] <= times["dark"][3]                       # and a change is smaller by the end of the interval
+
+
+def _circle_world(dynamics):
+    from opticalnav_sim.hw import robots
+    from opticalnav_sim.hw.drive import Twist
+    world = hw.World(dt=0.05)
+    robot = world.spawn(robots.RangerMini2(dynamics=dynamics), at=Transform(), name="ranger")
+    imu = world.spawn(dataclasses.replace(sensing.BoschBMI270(), accel_noise=0.0, gyro_noise=0.0, accel_walk=0.0, gyro_walk=0.0,
+                                          accel_bias=0.0, gyro_bias=0.0, accel_lsb=0.0, gyro_lsb=0.0, accel_range=0.0, gyro_range=0.0),
+                      attach_to=robot, link="top_plate", mount=Transform((0.0, 0.0, 0.05)), name="imu")
+    robot.spec.apply(robot.state, Twist(0.4, 0.0, 0.5))                       # a circle: v = 0.4 m/s, w = 0.5 rad/s
+    return world, robot, imu
+
+
+@pytest.mark.parametrize("dynamics", [False, True])
+def test_read_log_on_a_circle_gives_the_centripetal_acceleration(dynamics):
+    """The pose log of a driving robot, read at the IMU's rate: on a circle the specular force is (0, v w, g) in the body frame
+    and the rate (0, 0, w), once the drive has settled to its steady speed. Dynamic drives log their substeps."""
+    world, robot, imu = _circle_world(dynamics)
+    world.log_poses(imu, hz=200.0, keep_s=3.0)
+    for _ in range(60):                                                       # 3 s: the drive reaches its twist
+        world.tick()
+    imu.state.series_end = world.time - 1.0                                   # read the last second only
+    out = imu.spec.read_log(world, imu)
+    assert out is not None and len(out["t"]) >= 85                         # 100 Hz over the last second
+    mid = slice(10, -10)
+    v, w = robot.state.twist.vx, robot.state.twist.wz
+    assert abs(w - 0.5) < 0.02 and abs(v - 0.4) < 0.02
+    assert np.allclose(out["accel_true"][mid, 0], 0.0, atol=0.03)
+    assert np.allclose(out["accel_true"][mid, 1], v * w, atol=0.03)
+    assert np.allclose(out["accel_true"][mid, 2], G, atol=0.03)
+    assert np.allclose(out["gyro_true"][mid, 2], w, atol=0.02)
+    assert imu.spec.read_log(world, imu) is None                              # nothing new until the world ticks on
+    world.tick()
+    more = imu.spec.read_log(world, imu)                                      # a tick later: the next samples, continuing the clock
+    assert more is not None and abs(more["t"][0] - out["t"][-1] - 0.01) < 1e-9 and 2 <= len(more["t"]) <= 6
+
+
+def test_dynamic_drive_logs_its_substeps_between_ticks():
+    """Within one tick of a dynamic drive the log has the drive's own motion: the poses are the substeps' (a curve), and the last
+    one is the tick's pose."""
+    world, robot, imu = _circle_world(True)
+    world.log_poses(imu, hz=200.0)
+    for _ in range(10):
+        world.tick()
+    t, m = world.pose_log(imu)
+    assert len(t) == 1 + 10 * 10 and abs(t[-1] - world.time) < 1e-9     # 200 Hz
+    assert np.allclose(m[-1], imu.world_matrix(), atol=1e-9)
+    assert np.all(np.diff(t) > 0)
+
+
+def test_kinematic_drive_logs_the_tick_poses_only():
+    """A kinematic drive says nothing between its ticks: only the tick's end is logged, and the reader's spline starts from rest
+    without spikes (an arc through finer samples would have put the velocity steps into the log: 26 m/s^2 for a 1.5 start)."""
+    world, robot, imu = _circle_world(False)
+    robot.spec.apply(robot.state, hw.drive.Twist(0.5, 0.0, 0.0))
+    world.log_poses(imu, hz=200.0, keep_s=5.0)
+    for _ in range(30):
+        world.tick()
+    t, _ = world.pose_log(imu)
+    assert len(t) == 31
+    out = imu.spec.read_log(world, imu)
+    assert out["accel_true"][:, 0].max() < 2.5

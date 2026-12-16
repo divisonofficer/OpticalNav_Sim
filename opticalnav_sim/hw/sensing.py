@@ -285,6 +285,7 @@ class ImuState:
     bias_gyro: np.ndarray | None = None
     bias_time: float = 0.0
     history: list = field(default_factory=list)
+    series_end: float | None = None       # the time of the last sample read_log gave (the next starts one sample later)
 
 
 @dataclass
@@ -435,6 +436,22 @@ class Imu(Sensor):
         st.bias_accel, st.bias_gyro, st.bias_time = ba[-1].copy(), bg[-1].copy(), float(t[-1])
         return {"t": t, "accel": accel, "gyro": gyro, "accel_true": f_true, "gyro_true": w_true,
                 "bias_accel": ba, "bias_gyro": bg}
+
+    def read_log(self, world, actor) -> dict | None:
+        """The readings since the last call, from the world's pose log of this IMU (``world.log_poses(actor)``: the drive's own
+        substeps when it gives them): ``read_series`` at ``rate_hz`` over the logged span, leaving the last two logged samples
+        for the next call (a spline's end is the least sure part). None until a sample's worth of new log is there."""
+        times, poses = world.pose_log(actor)
+        if len(times) < 4:
+            return None
+        st, step = actor.state, 1.0 / self.rate_hz
+        t0 = float(times[0]) if st.series_end is None else st.series_end + step
+        t1 = float(times[-3])
+        if t1 - t0 < step:
+            return None
+        out = self.read_series(actor, times, poses, t0, t1)
+        st.series_end = float(out["t"][-1])
+        return out
 
     def snapshot(self, state):
         return copy.deepcopy(state)

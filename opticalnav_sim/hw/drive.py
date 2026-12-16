@@ -162,6 +162,7 @@ class WheeledState(DriveState):
     setpoint: np.ndarray = None                        # the drives' speed setpoints, m/s (dynamics)
     slip: np.ndarray = None                            # m/s each tyre slides over the ground (dynamics)
     mu: np.ndarray = None                              # friction coefficient under each wheel (dynamics)
+    trace: np.ndarray = None                           # the last dynamic step's (time, x, y, yaw) after each substep (dynamics)
     # what the robot reports of itself (WheeledDrive.encoder_report): its angular velocity, and the steps it made
     reported_wz: float = 0.0                           # rad/s: the robot's own angular velocity (Imperfection.reported_turn_gain)
     reported_yaw: float = 0.0                          # rad: that, integrated
@@ -632,7 +633,8 @@ class WheeledDrive(Drive):
         h = dt / n
         ramp = self.max_accel * h
         encoder = np.zeros(3)  # the wheels' own twist, summed
-        for _ in range(n):
+        trace = np.empty((n, 4))  # (time into the step, x, y, yaw) after each substep: what an IMU at high rate integrates
+        for i in range(n):
             state.setpoint = state.setpoint + np.clip(want_speed - state.setpoint, -ramp, ramp)
             cx, cy = vx - wz * xy[:, 1], vy + wz * xy[:, 0]              # the contact points' velocity (base frame)
             along, across = cx * cs + cy * sn, -cx * sn + cy * cs
@@ -654,9 +656,11 @@ class WheeledDrive(Drive):
             x += (vx * math.cos(mid) - vy * math.sin(mid)) * h
             y += (vx * math.sin(mid) + vy * math.cos(mid)) * h
             yaw += wz * h
+            trace[i] = ((i + 1) * h, x, y, yaw)
             state.roll = state.roll + omega * h
             w = self.body_twist(state.steer, r * omega)
             encoder += (w.vx, w.vy, w.wz)
+        state.trace = trace
         state.speed = r * omega
         state.twist = Twist(float(vx), float(vy), float(wz))
         state.slip = np.hypot(r * omega - along, across)

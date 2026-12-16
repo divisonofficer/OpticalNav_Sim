@@ -46,3 +46,24 @@ def between(m0: np.ndarray, m1: np.ndarray, a: float) -> np.ndarray:
     m[:3, :3] = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([m0[:3, :3], m1[:3, :3]])))([a]).as_matrix()[0]
     m[:3, 3] = m0[:3, 3] + a * (m1[:3, 3] - m0[:3, 3])
     return m
+
+
+def arc(old_xy, old_yaw: float, new_xy, new_yaw: float, a) -> tuple:
+    """Where a body is a share ``a`` (scalar or array, 0..1) of the way between two planar poses if it moved with one constant
+    body twist: ``(x, y, yaw)``. The exact path of a kinematic drive within a step, and the best guess for one that gives no
+    substeps. The turn is the shorter way round."""
+    a = np.asarray(a, np.float64)
+    dth = (new_yaw - old_yaw + math.pi) % (2.0 * math.pi) - math.pi
+    c, s = math.cos(old_yaw), math.sin(old_yaw)
+    dx, dy = new_xy[0] - old_xy[0], new_xy[1] - old_xy[1]
+    d = np.array([c * dx + s * dy, -s * dx + c * dy])                  # the step's travel in the start's frame
+    if abs(dth) < 1e-9:
+        bx, by = a * d[0], a * d[1]
+    else:
+        th = dth
+        V = np.array([[math.sin(th), -(1 - math.cos(th))], [1 - math.cos(th), math.sin(th)]]) / th
+        vx, vy = np.linalg.solve(V, d)                                  # the constant body velocity (per whole step)
+        w = a * th
+        bx = (vx * np.sin(w) - vy * (1 - np.cos(w))) / th
+        by = (vx * (1 - np.cos(w)) + vy * np.sin(w)) / th
+    return old_xy[0] + c * bx - s * by, old_xy[1] + s * bx + c * by, old_yaw + a * dth
