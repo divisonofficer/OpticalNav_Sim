@@ -35,6 +35,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .emitter import Emitter
 from .sensing import DepthCamera, Reading, _ramp, _rng
 
 C = 299_792_458.0
@@ -129,6 +130,8 @@ class ToFCamera(DepthCamera):
     adc_bits: int = 12
     min_amplitude_e: float = 15.0      # the confidence threshold: dimmer pixels are invalid
     subpixels: int = 2                 # rays a pixel side (flying pixels at edges)
+    emitter: Emitter = Emitter()       # its illumination: a ring of VCSELs round the lens (Helios2) lights from the optical centre; a module
+                                       # beside the lens (ADTF3175's evaluation board) is off it: give offset_m (not published: left at 0)
     multipath: bool = False            # the path tracer's phasors of the flash (bounces: corners, glass, translucency) instead of
                                        # the lidar's first returns; the server's "phasor" view (needs a variant with a flash: asks for active_polar)
     # mirror_composite: a pixel through a mirror or glass reads what a real sensor does, the sum of what comes back from the
@@ -156,8 +159,8 @@ class ToFCamera(DepthCamera):
         v = req["views"][0]
         w, h = v["width"], v["height"]
         if self.multipath:
-            ph = dict(v, variant="active_polar", renderer="path", mode="polar", bands="nir", flash_band="nir", spp=int(spp or 256), denoise=False,
-                      phasor={"freqs_hz": list(self.freqs())})
+            ph = dict(v, renderer="path", mode="polar", bands="nir", spp=int(spp or 256), denoise=False,
+                      phasor={"freqs_hz": list(self.freqs())}, **self.emitter.view_fields())
             ph.pop("depth", None)
             views = [ph]
         else:

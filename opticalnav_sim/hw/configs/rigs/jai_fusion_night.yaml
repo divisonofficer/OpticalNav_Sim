@@ -1,0 +1,24 @@
+# The JAI Fusion RGB-NIR camera (jai_fusion_post) with an 850 nm illuminator on the post: in the dark the NIR channel sees the
+# scene by the camera's own light (hw.emitter: its views carry the active variant and a NIR flash). Where the illuminator sits and
+# how strong it is are the rig's, not a datasheet's: the offset below puts it 4 cm above the lens axis, the power is the render
+# server's flash (the same for every emitter). A design, not a measured rig.
+kind: rig
+label: JAI Fusion RGB-NIR, 850 nm illuminator
+description: jai_fusion_post에 카메라 위 4 cm의 850 nm 조명(밤 NIR 시험용)
+mass: 1.2
+parts:
+  - name: post
+    type: frame
+    params:
+      profile: 0.02
+      bars: [{from: [0.0, 0.0, 0.0], to: [0.0, 0.0, 0.2]}]
+      plates: [{size: [0.08, 0.08, 0.004], at: [0.0, 0.0, 0.002]}]
+      points: {top: {xyz: [0.0, 0.0, 0.2]}}
+  - name: fusion
+    type: camera
+    model: jai_fs3200d
+    label: JAI RGB-NIR
+    parent: post
+    link: top
+    mount: {xyz: [0.04, 0.0, 0.03]}
+    emitter: {band: nir, offset_m: [0.0, 0.04, 0.0]}

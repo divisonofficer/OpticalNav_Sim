@@ -8,7 +8,7 @@
 
 See docs/hardware_platform_plan.md.
 """
-from . import calibration, cameras, config, drive, events, ground, isp, lights, optics, rigs, robots, sensing, sensor, urdf
+from . import calibration, cameras, config, drive, emitter, events, ground, isp, lights, optics, rigs, robots, sensing, sensor, urdf
 from .actor import Actor, Spec, World
 from .ground import Ground
 from .robots import RangerControl, Twist

@@ -1,5 +1,6 @@
 """JAI Fusion: two sensors behind one prism and lens, one render, two channels with their own exposure and ISP."""
 import numpy as np
+import pytest
 
 from opticalnav_sim import hw
 from opticalnav_sim.hw import cameras, config
@@ -100,3 +101,36 @@ def test_nir_seeing_cameras_ask_for_a_path_length_of_10():
     assert got == {"jai": 10, "nir": 10, "rgb": None, "off": None}
     cam = world.spawn(config.CAMERAS["jai_fs3200d"](), attach_to=base, mount=mount)
     assert cam.spec.request(world, cam, max_depth=4)["view"]["max_depth"] == 4        # the call's own wins
+
+
+def test_emitter_view_fields_and_what_carries_them():
+    """An Emitter says the flash once: the ToF's multipath view is the one it always was; a camera with an emitter asks for the
+    active variant and the band; a camera without one asks for nothing new; the call's own options win."""
+    from opticalnav_sim.hw import cameras, tof
+    from opticalnav_sim.hw.emitter import Emitter
+    assert Emitter().view_fields() == {"variant": "active_polar", "flash_band": "nir"}          # the defaults add nothing
+    assert Emitter("both", (0.0, 0.04, 0.1), 2.0).view_fields() == {"variant": "active_polar", "flash_band": "both",
+                                                                      "flash_offset": [0.0, 0.04, 0.1], "flash_scale": 2.0}
+    with pytest.raises(ValueError):
+        Emitter(band="uv")
+    world = hw.SimWorld(scene="s", client=Server(), dt=0.05, spp=64)
+    base = world.spawn(Spec(), at=Transform())
+    mount = Transform((0.0, 0.0, 0.5))
+    cam = world.spawn(tof.LucidHelios2(drawn=False, multipath=True), attach_to=base, mount=mount)
+    v = cam.spec.request(world, cam)["views"][0]
+    assert v["variant"] == "active_polar" and v["flash_band"] == "nir" and "flash_offset" not in v and "flash_scale" not in v
+    plain = world.spawn(config.CAMERAS["jai_fs3200d"](), attach_to=base, mount=mount)
+    v = plain.spec.request(world, plain)["view"]
+    assert v["variant"] == "base" and "flash_band" not in v                                  # no emitter: as before
+    lit = world.spawn(config.CAMERAS["jai_fs3200d"](emitter=Emitter("nir", (0.0, 0.04, 0.0))), attach_to=base, mount=mount)
+    v = lit.spec.request(world, lit)["view"]
+    assert v["variant"] == "active_polar" and v["flash_band"] == "nir" and v["flash_offset"] == [0.0, 0.04, 0.0]
+    v = lit.spec.request(world, lit, flash_band="rgb")["view"]
+    assert v["flash_band"] == "rgb"                                                           # the call wins
+
+
+def test_rig_with_an_emitter_on_its_camera():
+    from opticalnav_sim.hw import config
+    robot = config.spawn(hw.World(), "turtlebot4", rig="jai_fusion_night")
+    spec = robot.sensors["fusion"].spec
+    assert spec.emitter is not None and spec.emitter.offset_m == (0.0, 0.04, 0.0) and spec.emitter.band == "nir"

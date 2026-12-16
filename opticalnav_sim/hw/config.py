@@ -40,6 +40,7 @@ import numpy as np
 from . import cameras as camera_models
 from . import arm, drive, lights, ouster, rigs, robots, sensing, urdf
 from .actor import Actor, Spec, World
+from .emitter import Emitter
 from .isp import Isp
 from .sensor import ExposureControl
 from .transform import Transform
@@ -591,6 +592,10 @@ def _camera(cfg: RobotConfig, entry: dict) -> Spec:
     if entry.get("exposure") is not None:
         _known(entry["exposure"], [f.name for f in fields(ExposureControl)], f"{where}.exposure")
         kw["exposure"] = dict(entry["exposure"])
+    if entry.get("emitter") is not None:   # the camera's own light: band, offset_m (right, up, forward), scale (hw.emitter)
+        e = entry["emitter"]
+        _known(e, ["band", "offset_m", "scale"], f"{where}.emitter")
+        kw["emitter"] = Emitter(band=str(e.get("band", "nir")), offset_m=tuple(e.get("offset_m", (0.0, 0.0, 0.0))), scale=float(e.get("scale", 1.0)))
     spec = CAMERAS[model](**kw)
     if chip is not None:  # another image sensor behind the same housing
         spec.sensor = chip
@@ -610,7 +615,7 @@ register_part("light", _plain(lights.AreaLight))
 register_part("mast", _plain(rigs.Mast))
 register_part("frame", _plain(rigs.ProfileFrame))
 register_part("urdf", _urdf_body, ("urdf", "positions"))
-register_sensor("camera", _camera, ("model", "lens", "sensor", "isp", "exposure", "calibrated"))
+register_sensor("camera", _camera, ("model", "lens", "sensor", "isp", "exposure", "calibrated", "emitter"))
 register_sensor("depth", _plain(sensing.DepthCamera))
 register_sensor("lidar", _plain(sensing.Lidar))
 register_sensor("ouster", _plain(ouster.OusterLidar))
