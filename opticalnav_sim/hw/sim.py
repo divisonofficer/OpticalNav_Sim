@@ -17,7 +17,7 @@ import numpy as np
 
 from ..bodies import model_key, safe
 from ..client import RenderClient
-from . import optics, sensor as sensor_model
+from . import motion, optics, sensor as sensor_model
 from .actor import Actor, Spec, World
 from .transform import Transform, camera_to_world, optical_pose, pose2d, to_mitsuba, yaw_from_heading
 
@@ -272,6 +272,19 @@ class SimWorld(World):
             m[:3, 3] = M0[:3, 3] + a * (M1[:3, 3] - M0[:3, 3])
             out.append(camera_to_world(m).tolist())
         return out
+
+    def poses_before(self, camera: Actor, offsets_s) -> list | None:
+        """The camera's poses (camera_to_world, the render server's convention) ``offsets_s`` seconds before now (each 0 or less),
+        as it moved between its last two frames (the turn by slerp, the position straight), never further back than the frame before:
+        what a rolling shutter's rows saw. None when there is no frame before (the track is made by ``shutter_path``)."""
+        track = self._tracks.get(camera.name, [])
+        if len(track) < 2:
+            return None
+        (t0, M0), (t1, M1) = track[-2], track[-1]
+        dt = t1 - t0
+        if dt <= 0:
+            return None
+        return [camera_to_world(motion.between(M0, M1, float(min(max(1.0 + o / dt, 0.0), 1.0)))) for o in offsets_s]
 
     def request(self, camera: Actor, spp: int | None = None, scale: float | None = None, oversample: float = 1.0,
                 **options) -> dict:

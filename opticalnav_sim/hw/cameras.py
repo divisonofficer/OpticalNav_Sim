@@ -161,6 +161,7 @@ class CameraSpec(Sensor):
     nir_spp: int = 256                   # least samples a pixel for a camera that sees the NIR lane (0: the world's)
     nir_depth: int = 10                  # least path length for it (0: the scene's own): NIR keeps arriving to bounce 12
     emitter: object = None               # hw.emitter.Emitter: the camera's own light (an 850 nm LED ring), on in its views; None: none
+    readout_s: float = 0.0               # a rolling shutter's readout: first row to last (0: every row at once, as before; hw.rolling)
     render_scale: float = 0.25
     body_mm: tuple = (29.0, 29.0, 45.0)      # width, height, length of the housing (drawn behind the lens)
     calibration: Intrinsics | None = None    # measured intrinsics, at the size they were measured: replaces the lens model
@@ -177,8 +178,34 @@ class CameraSpec(Sensor):
         return self.isp if self.isp is not None else Isp(tone="reinhard" if self.sensor.bit_depth > 16 else "srgb")
 
     def request(self, world, actor, spp=None, **options) -> dict:
+        if self.readout_s > 0.0:   # the rows' depth, to move the render to each row's pose (hw.rolling)
+            options = {"depth": True, **options}
         r = world.request(actor, spp=self.samples(world, spp), **self.depth_option(self.light_option(options)))
         return dict(r, views=[r["view"]])
+
+    def rolling_out(self, world, actor, request, out: dict) -> dict:
+        """``out`` as a rolling shutter makes it: row bands from the poses the camera had while it was read out (hw.rolling), or ``out``
+        itself when the camera is still, has no frame before, or the readout is off."""
+        if self.readout_s <= 0.0 or "depth" not in out:
+            return out
+        from . import motion, rolling
+        v = request["view"]
+        track = world._tracks.get(actor.name, [])
+        if len(track) < 2:
+            return out
+        (t0, M0), (t1, M1) = track[-2], track[-1]
+        dt = t1 - t0
+        turn, move = motion.turn_and_move(M0, M1)
+        share = min(self.readout_s / dt, 1.0) if dt > 0 else 0.0
+        f_px = v["width"] / (2.0 * math.tan(math.radians(v["hfov_deg"]) / 2.0))
+        k = rolling.bands(motion.blur_px(f_px, turn * share, move * share), v["height"])
+        if k == 1:
+            return out
+        h = v["height"]
+        centres = (np.arange(k) + 0.5) * h / k                       # each band's middle row
+        offsets = -self.readout_s * (1.0 - centres / h)                # its time against the last row's end
+        poses = world.poses_before(actor, offsets)
+        return out if poses is None else rolling.apply(out, np.asarray(v["camera_to_world"]), poses, v["hfov_deg"])
 
     def light_option(self, options: dict) -> dict:
         """``options`` with the camera's emitter's view fields (the call's own win): its flash lights the scene in the camera's views."""
@@ -206,7 +233,7 @@ class CameraSpec(Sensor):
         of that, hw.offload.develop's arguments to its (raw, picture): a hw.offload.Pool's puts it in another process
         (the same result); None, here."""
         from . import offload
-        frame, light, exposure_s, gain_db, covered = world.meter(actor, request, outs[0])   # the auto exposure: here
+        frame, light, exposure_s, gain_db, covered = world.meter(actor, request, self.rolling_out(world, actor, request, outs[0]))   # the auto exposure: here
         # the unit of the sensor this camera is (its fixed pattern: two cameras of one model are two units)
         import zlib
         unit = zlib.crc32(actor.name.encode()) & 0xFFFF
