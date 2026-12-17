@@ -375,6 +375,10 @@ export LD_LIBRARY_PATH=/usr/lib/wsl/lib:$LD_LIBRARY_PATH
   other) changed from run to run, even with a serial load. The albedo table had 380–383 shapes on BUNDANG11_08 (395–401 on the 5090)
   run to run. Now first-seen order: 6 loads gave the same shape order and a bitwise-equal albedo table, 3 `path` frames (512x384
   16 spp, three 3090s) bitwise equal.
+* **Recording time with pushable objects** (2026-12-17, `mitsuba/shapegroup_trivial_csi_optix.patch`): with bodies, pushed objects
+  are instances, and `ShapeGroup::compute_surface_interaction` (never called on OptiX, a hit names the child mesh) was still traced
+  once per group, its call over all shapes nested inside. Now it returns zeros on CUDA, as `Instance`'s does. Robot spawn to first
+  picture on BUNDANG11_09 (5090, `jai_fusion_night`): 425 s -> 170 s, same frame.
 * **`cyclestex`** (2026-11-28, `mitsuba/cyclestex.cpp`): Blender's texture nodes evaluated per lookup with Cycles' own functions. See
   *Procedural materials*.
 
@@ -383,6 +387,7 @@ git clone --recursive --branch v3.9.1 https://github.com/mitsuba-renderer/mitsub
 cd mitsuba3-3.9.1 && git apply <opticalnav_sim>/mitsuba/mitsuba-3.9.1-opticalnav.patch
 (cd ext/drjit && git apply <opticalnav_sim>/mitsuba/drjit_optix_split_modules.patch)   # parallel OptiX compile (see First frame)
 git apply <opticalnav_sim>/mitsuba/mitsuba_merge_deterministic.patch   # same shape order every load (see below)
+git apply <opticalnav_sim>/mitsuba/shapegroup_trivial_csi_optix.patch   # much shorter recordings with pushable objects
 mkdir build && cd build && cmake -GNinja .. -DPython_EXECUTABLE=/usr/bin/python3.10
 # in build/mitsuba.conf: "enabled": ["scalar_rgb", "cuda_rgb", "cuda_rgb_polarized", "cuda_rgbn_polarized", "cuda_rgbn"]
 cmake . && ninja

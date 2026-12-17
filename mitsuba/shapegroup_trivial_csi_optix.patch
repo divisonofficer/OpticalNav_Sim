@@ -1,0 +1,16 @@
+--- a/src/render/shapegroup.cpp
++++ b/src/render/shapegroup.cpp
+@@ -109,6 +109,13 @@
+                                                          Mask active) const {
+     MI_MASK_ARGUMENT(active);
+ 
++    // opticalnav: never called on OptiX (a hit names the child mesh, as in Instance::compute_surface_interaction); kept
++    // trivial, since every call over shapes traces this body, and its nested call over all shapes once per group
++    if constexpr (dr::is_cuda_v<Float>) {
++        DRJIT_MARK_USED(ray); DRJIT_MARK_USED(pi); DRJIT_MARK_USED(ray_flags);
++        return dr::zeros<SurfaceInteraction3f>();
++    }
++
+     if (recursion_depth > 0)
+         return dr::zeros<SurfaceInteraction3f>();
+ 
