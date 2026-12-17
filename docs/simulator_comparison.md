@@ -1,6 +1,6 @@
 # OpticalNav Polar Simulator와 기존 시뮬레이터 비교: 기능 축, 품질 축, 측정 방법
 
-조사일: 2026-12-15(우리 시뮬레이터 칸은 2026-12-16 갱신: 분할 AOV, 이벤트·ToF·IMU 센서, JAI Fusion NIR). 다른 시뮬레이터는 공식 문서, GitHub README, 원 논문(1차 출처)만 보고 적었습니다. 칸마다 `[번호]`로 아래 「출처」를 답니다. 우리 시뮬레이터 칸은 이 저장소의 README.md, docs/vln_integration.md와 코드에서 확인한 것만 적었습니다(`[R]` = README.md, `[V]` = docs/vln_integration.md).
+조사일: 2026-12-15(우리 시뮬레이터 칸은 2026-12-17 갱신: 분할·노멀·알베도 AOV, 이벤트·ToF·IMU 센서, JAI Fusion NIR, 롤링 셔터, NIR 재질, 속도 측정). 다른 시뮬레이터는 공식 문서, GitHub README, 원 논문(1차 출처)만 보고 적었습니다. 칸마다 `[번호]`로 아래 「출처」를 답니다. 우리 시뮬레이터 칸은 이 저장소의 README.md, docs/vln_integration.md와 코드에서 확인한 것만 적었습니다(`[R]` = README.md, `[V]` = docs/vln_integration.md).
 
 표기:
 - **문서에서 찾지 못함**: 공식 문서와 논문을 찾아봤지만 해당 기능이 나오지 않음. "없다"는 뜻이 아니라 "확인 못 함"입니다.
@@ -15,14 +15,14 @@
 |---|---|---|
 | 렌더러 | Mitsuba 3 경로 추적(GPU, OptiX), 직접 만든 적분기 `path_nocaustics`, dr.freeze로 커널 재사용 | [R] Performance, Environment setup |
 | 분광 대역 | RGB와 근적외선(NIR)을 한 번에 렌더(`cuda_rgbn_polarized`) | [R] Conventions "Near-infrared band" |
-| NIR의 성격 | **측정한 분광 반사율이 아닙니다.** RGB 기본색에서 만든 의사 NIR(`dot(max(c,1−c), luma)`)이고, 광원 종류별 NIR 배율은 고정값입니다(LED 0, 백열 0.45, 주광 0.75) | [R] "Near-infrared band", "Near-infrared reflectance range" |
+| NIR의 성격 | **분광 렌더가 아닙니다.** 기본은 RGB 기본색에서 만든 의사 NIR(`dot(max(c,1−c), luma)`)입니다. 옵션(서버 `OPTICALNAV_NIR_MATERIALS=1` + view `"nir_materials"`)을 켜면 확산(pplastic) 표면이 재질 클래스별로 USGS splib07 시료에 맞춘 식 `NIR = a + b·밝기`를 텍셀마다 씁니다(일부 클래스는 상수). 시뮬 장면 재질을 실제로 측정한 값은 아닙니다. 광원 종류별 NIR 배율은 고정값입니다(LED 0, 백열 0.45, 주광 0.75) | [R] "Near-infrared band"; `data/nir_classes.json`, `tools/build_nir_table.py` |
 | 편광 | 전체 Stokes S0–S3(RGB 3채널, NIR 1채널). DoLP와 AoLP 파생. 편광 플래시(`active_polar`) 지원 | [R] 개요, API |
-| 깊이 | 서버 view 옵션 `"depth": true`, 렌더러 `"depth"`로 제공(`server.py` 5768행). **MatterSim API의 `setDepthEnabled`는 오류를 냅니다.** README Limitations와 [V] 5절은 "깊이 없음"이라고 적혀 있어 **문서끼리 맞지 않습니다** | [R] "Depth", API, Limitations; [V] 5절 |
-| PBR 채널 | 알베도와 셰이딩 노멀은 **디노이저 안내용 내부 이미지**로만 계산하고, 사용자 출력은 아닙니다. 거칠기, 금속성, BSDF 종류, 물체, 재질은 솔리드 미리보기의 **색 필터**(시각화)와 픽셀 조회(`/v1/pick`)로만 볼 수 있고, float 출력은 아닙니다 | [R] "Denoiser guides", "Solid filters" |
+| 깊이 | 서버 view 옵션 `"depth": true`, 렌더러 `"depth"`로 제공. MatterSim API의 `setDepthEnabled`는 오류를 냅니다 | [R] "Depth", API |
+| PBR 채널 | 알베도, 월드 노멀, 인스턴스, 재질 인덱스를 view 옵션 `"aov"`로 출력합니다(float32/int32, 픽셀당 광선 1개). 거칠기, 금속성, BSDF 종류는 솔리드 미리보기의 색 필터와 픽셀 조회(`/v1/pick`)로만 볼 수 있습니다 | `server.py`의 `aov`; [R] "Solid filters" |
 | 의미·인스턴스 분할 | 인스턴스와 재질 분할은 뷰 옵션 `"aov"`로 있음(인스턴스·재질 인덱스, 이름은 `GET /v1/instances?scan=`). 의미(semantic) 클래스 라벨은 없음 | 코드(2026-12-15 갱신) |
 | LiDAR | Ouster OS0/OS1/OS2 모델. 빔 추적, 유리 투과, 거울 허상, 이중 반사, 검출 확률, 거리 잡음, 반사도 코드를 모델링. 반사도는 RGBN 변형의 NIR 채널(`rgb2nir`가 주는 의사 NIR)에서 계산한 단일 정적(monostatic) 반사율. 햇빛 잡음, 블루밍, 크로스토크는 없음 | [R] "Ouster LiDAR with its noise"; `server.py` 3434행 |
 | 조명 시나리오 | 역할별(main, task, decor, sign, display, daylight, fill) 조명 제어. 시나리오: normal, day_lights_off, night, evening_ambient, decor_only, dim, outage_night(비상등), outage_day, random(시드). 환경맵 선택, 세기, 회전 | [V] 3.1절; [R] "Indoor lights and sky" |
-| 카메라 센서 모델 | 실제 카메라 사양(LUCID TRI032S/IMX265, TDR054S/IMX490, FLIR BFS-51S5PC/IMX250MYR), 제조사 EMVA 1288 수치, 자동 노출(시간 30 ms까지, 다음 게인 24 dB까지), 샷 잡음, 읽기 잡음, 12비트(또는 24비트) 양자화, 베이어 디모자이크 ISP, 비네팅, OpenCV 12계수 렌즈 왜곡. 편광 센서의 4각 모자이크 | [R] "Sensor model", "Auto exposure", "ISP", "Lens"; [V] 3.1절 |
+| 카메라 센서 모델 | 실제 카메라 사양(JAI Fusion RGB-NIR(IMX252/IMX273 두 센서), LUCID TRI032S/IMX265, TDR054S/IMX490, FLIR BFS-51S5PC/IMX250MYR), EMVA 1288 수치 또는 데이터시트에서 계산한 값, 자동 노출(시간, 다음 게인), 샷 잡음, 읽기 잡음, 양자화, 베이어 디모자이크 ISP, 비네팅, OpenCV 12계수 렌즈 왜곡, 편광 센서의 4각 모자이크. JAI·LUCID·FLIR은 프레임마다 다시 밝히지 않는 고정 출력이라, 어두운 방은 어둡게 나옵니다(2026-12-17) | [R] "Sensor model", "Auto exposure", "ISP", "Lens"; `hw/cameras.py` |
 | 센서 모델에 없는 것 | 롤링 셔터는 옵트인(`CameraSpec.readout_s`). 행·열 잡음, 핫픽셀, ADC 비선형성, 온도 영향도 없음. 암전류, DSNU, PRNU는 `datasheet` 프로필(LUCID TRI032S EMVA 1288 값)에서만 들어가고 기본 프로필은 0 (2026-12-16 갱신) | 코드 |
 | 모션 블러 | view의 `shutter_path`(노출 동안의 포즈 2–16개)로 렌더. 로봇 카메라는 노출 시간과 움직임으로 경로를 자동으로 만듦. README "Not there yet"의 "motion blur"는 이 기능 이전 기록이라 낡았습니다 | [V] 3.1절; `hw/sim.py` |
 | 행동 공간 | (1) MatterSim 호환 이산 그래프(R2R 형식). **연결성 그래프가 있는 팩에서만** 동작하고, `.blend`에서 온 장면에는 그래프가 없습니다. (2) 자유 카메라 포즈(`teleport`, `renderCamera`, `/v1/render`). (3) 연속 로봇: 서버가 가진 로봇 하나를 20 Hz로 구동(ackermann, twist, spin, lateral) | [R] API; [V] 4·6절 |
@@ -75,15 +75,15 @@
 | 영상 출처 | 합성(경로 추적) | **실제 촬영 파노라마의 투영** [1][2] | 3D 스캔 메쉬 렌더 [4] | 합성(Unity) [16] | 합성(재구성 기반 인터랙티브 장면) [22] | 합성(Omniverse) [25] |
 | 렌더러 | 경로 추적 | 사전 계산한 큐브맵 투영(조명 모델 없음) [2] | Magnum 래스터화 [4]. v0.3.0에 PBR, IBL, HBAO 추가 [12] | Unity 게임 엔진, 품질 프리셋 기본 Ultra [16][17]. 래스터화 여부는 명시 안 됨 | PBR 래스터화, 섀도맵, 라이트 프로브, 미리 구운 광선 추적 앰비언트 [22] (래스터화는 추론, 미확인) | 광선 추적 또는 경로 추적(Omniverse RTX) [25] |
 | RGB | 있음 | 있음 [1] | 있음 [8] | 있음 [16] | 있음 [24] | 있음 [27] |
-| 깊이 | 서버 옵션(문서 불일치, 1절) | 있음(깊이 스카이박스 필요) [1] | 있음 [8] | 있음, 미터 단위 [17] | 있음 [24] | 있음 [27] |
+| 깊이 | 서버 view 옵션 `"depth"` | 있음(깊이 스카이박스 필요) [1] | 있음 [8] | 있음, 미터 단위 [17] | 있음 [24] | 있음 [27] |
 | 의미·인스턴스 분할 | 인스턴스·재질(`aov`). 의미 클래스는 없음 | 없음("향후 지원 가능") [1] | 의미(semantic) 센서 [8] | 의미, 인스턴스 [16] | 의미, 인스턴스, 재질 [22] | seg_semantic, seg_instance [27] |
 | 노멀 | 월드 노멀 AOV(`aov`) | 문서에서 찾지 못함 | 센서 종류에 없음 [8] | 있음 [16] | 있음 [24] | 있음 [27] |
 | 알베도·재질 AOV | albedo AOV와 재질 인덱스 AOV(`aov`) | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 재질 분할 [22] | 문서에서 찾지 못함 |
 | 광류 | 없음 | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 코드에만 있음 (미확인) [16] | 광류, 장면 흐름 [24] | flow [27] |
-| IR/NIR/열화상 | **NIR(의사 NIR)** | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함(온도는 물체 상태일 뿐 센서 아님 [23]) | 문서에서 찾지 못함(온도는 물체 상태 [27]) |
+| IR/NIR/열화상 | **NIR(의사 NIR, 재질 클래스 근사는 옵션)** | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함(온도는 물체 상태일 뿐 센서 아님 [23]) | 문서에서 찾지 못함(온도는 물체 상태 [27]) |
 | LiDAR | Ouster 모델(잡음, 이중 반사, 유리·거울) | 없음 | 문서에서 찾지 못함(1.0 논문은 "플러그인으로 구현 가능") [4] | 문서에서 찾지 못함 | 1빔, 16빔, 드롭아웃 잡음 [24] | 2D 스캔 센서(잡음 모델 선택) [27] |
 | 편광 | **S0–S3, DoLP, AoLP** | 없음 | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함 |
-이벤트 카메라, ToF, IMU, 레이더 | 이벤트(Prophesee EVK4, IMX636), iToF(Helios2, ADTF3175: 다중경로·거울 합성은 옵션), IMU(BMI270, 스플라인 입력은 옵션). 레이더 없음 | 없음 | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함 |
+| 이벤트 카메라, ToF, IMU, 레이더 | 이벤트(Prophesee EVK4, IMX636), iToF(Helios2, ADTF3175: 다중경로·거울 합성은 옵션), IMU(BMI270, 스플라인 입력은 옵션). 레이더 없음 | 없음 | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함 |
 | 조명 제어 | 역할별 조명, 시나리오 9종, 환경맵 | 없음(촬영 영상 고정) | 점·방향광 설정을 실행 중 변경 [11]. 시각대: 문서에서 찾지 못함 | RandomizeLighting(밝기, 색상, 채도) [18]. ProcTHOR: 하늘 3개 시각대 [20] | 디자이너가 둔 천장 조명, 실행 중 시각대 제어 찾지 못함 [22] | 광원 객체(Dome 텍스처 포함) [28]. 시각대·무작위화 API 찾지 못함 |
 | 이미지 잡음 | 물리 센서 모델(샷, 읽기, 양자화, 게인) | 없음 | 가우시안, 포아송, 소금후추, 스페클, Redwood 깊이 잡음 [9] | 문서에서 찾지 못함 | 깊이·LiDAR 드롭아웃만 [24] | 문서에서 찾지 못함 |
 | 노출·자동 노출 | 있음(시간 후 게인) | 없음 | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함 |
@@ -106,8 +106,8 @@
 | 렌더러 | 경로 추적(Mitsuba 3) | RTX Real-Time 2.0(기본, 경로 추적 + DLSS), Interactive(경로 추적, 누적) [29] | ogre2 래스터화, OptiX는 실험적 [40]. VCT 전역 조명 [41] | OpenGL(유지보수 모드), Filament PBR 권장 [45]. MuJoCo Warp 광선 추적 배치 렌더러 [48] | 래스터화, 배치 렌더러, Luisa 광선 추적(구형), Nyx 경로 추적 [51][53] | UE 5.5(0.10.0, Lumen) [58]. 래스터화 | Unreal Engine [63] |
 | RGB / 깊이 | 있음 / 서버 옵션 | 있음 / distance_to_camera, distance_to_image_plane [30] | camera, depth camera, RGBD [38] | rgb, depth, distance [46] | RGB, 깊이(백엔드별) [53] | 있음 / 있음 [56] | Scene / DepthPlanar, DepthPerspective [60] |
 | 분할 | 인스턴스·재질만(의미 클래스 없음) | semantic_segmentation [30], instance(레지스트리 요약에서만 봄, 미확인) | 의미, 패놉틱/인스턴스 [39] | segmentation [46] | segmentation [53] | 의미, 인스턴스 [56] | Segmentation [60] |
-| 노멀 | 내부만 | 가져온 문서에서 찾지 못함(미확인) | 문서에서 찾지 못함 | normal [46] | normals [53] | 문서에서 찾지 못함 | SurfaceNormals [60] |
-| IR/NIR/열화상 | NIR(의사) | 문서에서 찾지 못함 [31] | 열화상 카메라(물체 온도 또는 열 텍스처) [44] | 문서에서 찾지 못함 | TemperatureGrid 센서 [55](열화상 카메라는 찾지 못함) | 문서에서 찾지 못함 | Infrared 영상 [60] |
+| 노멀 | 월드 노멀 AOV(`aov`) | 가져온 문서에서 찾지 못함(미확인) | 문서에서 찾지 못함 | normal [46] | normals [53] | 문서에서 찾지 못함 | SurfaceNormals [60] |
+| IR/NIR/열화상 | NIR(의사, 재질 클래스 근사는 옵션) | 문서에서 찾지 못함 [31] | 열화상 카메라(물체 온도 또는 열 텍스처) [44] | 문서에서 찾지 못함 | TemperatureGrid 센서 [55](열화상 카메라는 찾지 못함) | 문서에서 찾지 못함 | Infrared 영상 [60] |
 | LiDAR | Ouster 모델 | RTX LiDAR, 투명·반사면 모델링. 다중 에코의 echoId는 항상 0(알려진 문제) [32]. 비시각 재질로 반사 강도 [33] | GPU LiDAR [38] | 레인지파인더만 [46] | Lidar(레이캐스터) [55] | ray_cast LiDAR: 대기 감쇠, 드롭오프, 잡음. 의미 LiDAR [56] | LiDAR(채널, 점/초, FOV 설정) [62] |
 | 레이더 | 없음 | RTX Radar(RF 재질 반사율) [32] | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 있음 [56] | 문서에서 찾지 못함 |
 | 편광 | **있음** | 문서에서 찾지 못함 [31] | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함 | 문서에서 찾지 못함 |
@@ -129,10 +129,10 @@
 
 - **편광**은 조사한 12개 시뮬레이터 중 우리만 지원합니다(문서 기준). **NIR**도 우리뿐이고, 가까운 것은 AirSim의 Infrared 영상과 Gazebo의 열화상 카메라입니다. 둘 다 근적외선 반사 렌더는 아닙니다.
 - **경로 추적**은 Isaac Sim(RTX), OmniGibson(Omniverse 기반), Genesis(Nyx)에도 있습니다. VLN 벤치마크로 쓰이는 시뮬레이터(MatterSim, Habitat, AI2-THOR) 중에는 없습니다.
-- **물리 기반 카메라 센서 모델**(전자 수 단위의 잡음, 자동 노출, ISP)은 우리와 Isaac Sim이 가장 가깝습니다. Isaac은 베이어, 가우시안 + 샷 잡음, 디모자이크, 롤링 셔터를 갖췄습니다. 우리는 EMVA 수치를 쓰는 대신 롤링 셔터가 없습니다.
+- **물리 기반 카메라 센서 모델**(전자 수 단위의 잡음, 자동 노출, ISP)은 우리와 Isaac Sim이 가장 가깝습니다. Isaac은 베이어, 가우시안 + 샷 잡음, 디모자이크, 롤링 셔터를 갖췄습니다. 우리는 EMVA 수치를 쓰고, 롤링 셔터는 옵트인(깊이 재투영 근사)입니다.
 - **조명 시나리오**(정전, 비상등, 장식등만)는 다른 VLN 시뮬레이터에 없습니다. AI2-THOR의 RandomizeLighting, ProcTHOR의 시각대 3종, CARLA·AirSim의 시각대·날씨 정도가 비슷합니다.
 - **약점**:
-  - 같은 해상도에서 래스터 시뮬레이터보다 약 40–70배 느립니다. Habitat 1.0은 RGB 512 px, 1프로세스에서 848 fps(Titan Xp) [4]이고, 우리는 512×384, 16 spp에서 12.1–22.9 fps(RTX 5090)입니다. GPU 세대가 달라 실제 격차는 이보다 큽니다. 해상도를 낮추면 격차가 더 벌어집니다(Habitat 128 px 4,093 fps). spp를 올리면 몇 배씩 더 느려집니다.
+  - 같은 해상도에서 래스터 시뮬레이터보다 약 40–70배 느립니다. Habitat 1.0은 RGB 512 px, 1프로세스에서 848 fps(Titan Xp) [4]이고, 우리는 512×384, 16 spp에서 12.1–22.9 fps(RTX 5090)입니다. GPU 세대가 달라 실제 격차는 이보다 큽니다. 해상도를 낮추면 격차가 더 벌어집니다(Habitat 128 px 4,093 fps). spp를 올리면 몇 배씩 더 느려집니다. 2026-12-16 측정(512×384, 512 spp, RGB+NIR, 비편광, 3장면): 서버 기본 0.87–2.4 s, 빠른 설정(근사) 0.29–0.61 s/장(`docs/render_speed_512.md`).
   - 장면 수가 HM3D, ProcTHOR-10K보다 훨씬 적습니다.
   - 의미 클래스 라벨이 없습니다(인스턴스·재질 분할은 있음).
   - 실제 촬영과 비교한 검증이 없습니다.
@@ -154,8 +154,8 @@ Wision Lab(UW–Madison, CMU, Portland State)의 VisionSIM은 CoRL 2026 논문�
 | sim-to-real | 센서 단위 비교 [82]: 열화상은 FLIR Boson 대비 실제 가열 범위의 7.6% 평균 절대 오차, iToF는 Chronoptics 대비 위상 오차 0.13 rad(40 MHz에서 약 5.3 cm), 이벤트 수는 Prophesee EVK4 대비 양 1.5%·음 5.8%, SPAD 0.221 대 실측 0.229, dToF 디지털 트윈은 RMSE를 약 1.53 m 낮춤(논문 PDF에서 확인) | 없음 |
 
 읽히는 것:
-- 모달리티 폭은 VisionSIM이 가장 넓습니다.
-- 편광, NIR, 조명 시나리오, VLN·로봇 연동은 우리에게만 있습니다.
+- 센서 종류는 VisionSIM이 더 넓습니다(단일광자, SPAD dToF, 열화상, 고속, 스테레오).
+- 편광, NIR, LiDAR, 조명 시나리오, VLN·로봇 연동은 우리 쪽에만 있습니다.
 - VisionSIM은 센서마다 실제 장비와 비교해 검증했습니다. 우리에게 없는 것이 바로 이 검증입니다.
 
 ---
@@ -169,7 +169,7 @@ Wision Lab(UW–Madison, CMU, Portland State)의 VisionSIM은 CoRL 2026 논문�
 | 축 | 세부 행 | 우리 위치 |
 |---|---|---|
 | F1 렌더링 방식 | 래스터 / 하이브리드 광선 추적 / 경로 추적. 전역 조명, 유리·거울, 커스틱 | 경로 추적, 유리·거울(교란 변형) |
-| F2 분광 대역 | RGB / NIR / 열화상 / 다중 분광 | RGB + 의사 NIR 동시 |
+| F2 분광 대역 | RGB / NIR / 열화상 / 다중 분광 | RGB + NIR 동시(의사 NIR, 재질 클래스 근사는 옵션) |
 | F3 편광 | 없음 / DoLP·AoLP만 / 전체 Stokes. 편광 광원 | 전체 Stokes, 편광 플래시 |
 | F4 기하 센서 | 깊이 / LiDAR(잡음, 다중 반사, 반사도) / 레이더 | 깊이, Ouster 모델 |
 | F5 정답 라벨 | 의미·인스턴스 분할, 노멀, 알베도, 광류, 박스 | 인스턴스·재질 분할, 노멀, 알베도, 깊이 있음. 의미 클래스, 광류, 박스 없음 |
@@ -287,7 +287,7 @@ Kadian 등의 연구도 실제 실험실(CODA)과 그 스캔 복제본으로 이
 
 ### 4.5 Q5 NIR 정확도
 
-- **먼저 밝힐 것**: 지금 NIR은 RGB에서 만든 경험식(의사 NIR)이고, 광원 NIR 배율도 고정값입니다 [R]. 측정하면 오차가 클 것으로 예상하고, 그 크기를 아는 것이 목적입니다.
+- **먼저 밝힐 것**: 지금 NIR은 RGB에서 만든 경험식(의사 NIR)이거나, 옵션인 재질 클래스 근사(USGS splib07 시료에 맞춘 식)입니다. 광원 NIR 배율은 고정값입니다 [R]. 둘 다 장면의 재질을 잰 값이 아니므로, 그 오차 크기를 아는 것이 목적입니다.
 - **실측**:
   - (a) 재질 표본을 850 nm(또는 940 nm) 대역 필터를 단 단색 카메라와 RGB 카메라로 같은 조명에서 찍습니다.
   - (b) 가능하면 분광계로 400–1000 nm 반사율을 잽니다.
