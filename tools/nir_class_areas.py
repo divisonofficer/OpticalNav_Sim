@@ -57,7 +57,7 @@ def main() -> int:
     meta = json.loads((args.scene_dir / "scene.json").read_text())
     classes = shape_classes((args.scene_dir / "base.xml").read_text())
     order = list(nir_materials.CLASSES) + ["unclassified", "unknown"]
-    scene = load_scene(args.scene_dir)
+    scene = load_scene(args.scene_dir, optimize=False)
     maps, count = [], collections.Counter()
     for sp in meta["spawn"]:
         for k in range(4):

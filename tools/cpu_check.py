@@ -49,7 +49,7 @@ OPEN_CAP_M, MIN_LUMA = 5.0, 0.004
 STOKES = re.compile(r'\s*<integrator type="stokes">.*?</integrator>\s*</integrator>', re.S)
 
 
-def load_scene(scene_dir: Path):
+def load_scene(scene_dir: Path, optimize: bool = True):
     """The scene as the server prepares it (lamps lit from their parts), without the polarized wrapper."""
     text = STOKES.sub("", (scene_dir / "base.xml").read_text(), count=1)
     mi.file_resolver().append(str(scene_dir))
@@ -66,7 +66,7 @@ def load_scene(scene_dir: Path):
         return list(box.min), list(box.max)
 
     text, _ = server.lamp_lights_text(text, mesh_info, mesh_bounds=mesh_bounds)
-    return mi.load_string(text)
+    return mi.load_string(text, optimize=optimize)   # False: no MergeShape, so every shape keeps its id
 
 
 def camera(c2w, width: int, height: int, spp: int):
