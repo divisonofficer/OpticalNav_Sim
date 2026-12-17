@@ -2390,6 +2390,7 @@ class Look:
     phasor: tuple = ()               # modulation frequencies (Hz): the flash pass's phasors (path_nocaustics phasor_freqs), else ()
     portal: float = 0.0              # share of diffuse bounces aimed at the glass panes (PORTAL); 0 off
     shutter: tuple = ()              # camera poses (camera_to_world, 16 floats each) over the exposure: motion blur (launch)
+    blurs: bool = False              # the camera asking blurs its moving frames: a pass split in two is recorded with the whole one
 
     def light_factor(self, light_id: str) -> float:
         """A single light's own factor (light_scale), 1 unless set: by the light's own id, a piece of a large one (split_
@@ -4121,10 +4122,13 @@ class Resident:
 
         spp, repeats = int(spp), 1
         shutter = [np.asarray(m, np.float64).reshape(4, 4) for m in look.shutter]
-        if len(shutter) > 1:   # motion blur: one replay per pose of the camera over the exposure, the samples split evenly
-            spp, repeats = spp // len(shutter), len(shutter)
-        elif self.freeze_spp and spp > self.freeze_spp and spp % self.freeze_spp == 0:
+        if len(shutter) > 1:   # motion blur: the samples split evenly over the camera's poses of the exposure
+            spp //= len(shutter)
+        if self.freeze_spp and spp > self.freeze_spp and spp % self.freeze_spp == 0:
+            # a pose's (or the view's) samples in replays of the recorded pass: 64 spp over two poses is no 32 spp recording
             spp, repeats = self.freeze_spp, spp // self.freeze_spp
+        per_pose = repeats
+        repeats *= max(1, len(shutter))
         key = self._key(spp, width, height, pass_name, dual, sky)
         t2 = time.perf_counter()
         if key not in self.frozen:  # spp and film size are baked into each recording
@@ -4141,15 +4145,24 @@ class Resident:
             both = RECORD_BOTH_PASSES and "flash" in self.depth and pass_name != "own"
             names = ("active", "passive") if both else ()
             names += (pass_name,) if pass_name not in names else ()
+            # A camera that blurs splits a moving frame's pass over two poses (hw.motion.steps), at half the samples: that
+            # recording is made now too, not at the robot's first turn
+            counts = [spp]
+            if (look.blurs or len(shutter) > 1) and self.freeze_spp:
+                counts += [n for n in (self.freeze_spp, self.freeze_spp // 2)
+                           if n >= 8 and n != spp and self._key(n, width, height, pass_name, dual, sky) not in self.frozen]
             # one wait to the viewer: each pass's recording, then settling (progress.FREEZE.job: "step k of n")
-            progress.FREEZE.job_begin(len(names) + 1)
+            progress.FREEZE.job_begin(len(names) * len(counts) + 1)
             try:
-                for name in names:
-                    progress.FREEZE.job_step(PASS_PHASE.get(name, name))
-                    self._prepare_inputs(dual if dual is not None else self.sensor, self.pass_integrators(name, sky)[0])
-                    self._record(spp, int(width), int(height), name, dual, sky)
+                for n in counts:
+                    for name in names:
+                        progress.FREEZE.job_step(PASS_PHASE.get(name, name))
+                        self._prepare_inputs(dual if dual is not None else self.sensor, self.pass_integrators(name, sky)[0])
+                        self._record(n, int(width), int(height), name, dual, sky)
                 progress.FREEZE.job_step("settle")
-                self._absorb([self._key(spp, width, height, n, dual, sky) for n in names])
+                self._absorb([self._key(n, width, height, name, dual, sky) for n in counts for name in names])
+                if dual is None:
+                    self._switch_spp(key, int(width), int(height), sky)
             finally:
                 progress.FREEZE.job_end()
             t2 = time.perf_counter()
@@ -4167,8 +4180,8 @@ class Resident:
                 self._set_camera(shutter[0], width, height, hfov_deg, follow, look)
             img = self.frozen[key](*args, dr.opaque(mi.UInt32, (int(seed) * repeats) & 0xFFFFFFFF))  # replays (the seed wraps in 32 bits: a seed of 4e9 x 64 repeats overflowed), launching the kernels
             for i in range(1, repeats):  # same distribution as one render at spp x repeats
-                if len(shutter) > 1:   # the camera where it is at this share of the exposure
-                    self._set_camera(shutter[i], width, height, hfov_deg, follow, look)
+                if len(shutter) > 1 and i % per_pose == 0:   # the camera where it is at this share of the exposure
+                    self._set_camera(shutter[i // per_pose], width, height, hfov_deg, follow, look)
                 img = img + self.frozen[key](*args, dr.opaque(mi.UInt32, (int(seed) * repeats + i) & 0xFFFFFFFF))
             if len(shutter) > 1:   # back where the view says it is (the guides and depth images are of that pose)
                 self._set_camera(c2w, width, height, hfov_deg, follow, look)
@@ -4504,6 +4517,32 @@ class Resident:
             self._touch = dr.freeze(lambda scene, sn: dr.zeros(mi.Float, 1), backend=dr.JitBackend.CUDA,
                                     auto_opaque=False)
         dr.eval(self._touch(self.scene, sensor))
+
+    def _switch_spp(self, key: tuple, width: int, height: int, sky) -> None:
+        """The sensor's film and sampler are inputs of a recording, and _restore_sensor sets them up again for another
+        spp: the first replay after a switch recorded once more ("opaque variables ... changed from 34823 to 34813"),
+        each way, seconds to a minute into driving. Switch between ``key`` and the other sample counts recorded at its
+        size here, both ways, so those recordings are made with it."""
+        import drjit as dr
+
+        others = [k for k in self.frozen if k != key and k[1:] == key[1:]]
+        if not others:
+            return
+        pass_name = key[3]
+        before = sum(getattr(f, "n_recordings", 0) for f in self.frozen.values())
+        t = time.monotonic()
+        with ACTIVITY.doing(f"recording (switching samples: {width}x{height})"):
+            for other in others:
+                for k in (key, other, key, other):
+                    self._restore_sensor(width, height, int(k[0]), pass_name, sky)
+                    if RUNTIME_SETTINGS:
+                        self.pass_integrators(pass_name, sky)
+                    dr.eval(self.frozen[k](*self.frozen_args[k], dr.opaque(self.mi.UInt32, 0)))
+        made = sum(getattr(f, "n_recordings", 0) for f in self.frozen.values()) - before
+        if made:
+            trim_jit_tables("switching samples")
+        print(f"[freeze] switching samples at {width}x{height}: {made} more recording(s) ({time.monotonic() - t:.1f} s)",
+              flush=True)
 
     def _restore_sensor(self, width: int, height: int, spp: int, pass_name: str, sky) -> None:
         """Before replaying a recording through the scene's one sensor, give the sensor's film storage and sampler
@@ -5758,7 +5797,7 @@ class Renderer:
             raise ValueError("light_scale factors must be 0..100")
         # motion blur: the camera's poses while the shutter is open (camera_to_world each, in time order); the frame's
         # samples are spread over them evenly (spp a multiple of their count), each pose its share, one denoise at the end
-        shutter = ()
+        shutter, blurs = (), bool(view.get("motion_blur"))
         if view.get("shutter_path"):
             path = [np.asarray(m, dtype=np.float64).reshape(4, 4) for m in view["shutter_path"]]
             if not 1 <= len(path) <= 16 or not all(np.all(np.isfinite(m)) for m in path):
@@ -5780,7 +5819,7 @@ class Renderer:
         look = (lights, env_map, env_scale, env_rot % 360.0, bands, flash_band, tuple(sorted(nir.items())), lighting,
                 mirrors, lamps, flash_scale, flash_pdf, flash_offset, max_depth, caustics, split, nir_range, rr_depth,
                 renderer, raster_aa, placed, moved, solid_filter, light_scale, ris, glass_nee, secondary_lod,
-                far_albedo, far_albedo_m, sun, shutter, portal, phasor, transient, nir_materials_on, max_radiance)
+                far_albedo, far_albedo_m, sun, shutter, blurs, portal, phasor, transient, nir_materials_on, max_radiance)
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None,
@@ -5797,7 +5836,7 @@ class Renderer:
                                                                         renderer, raster_aa, placed, moved,
                                                                         solid_filter, light_scale, ris, glass_nee,
                                                                         secondary_lod, far_albedo, far_albedo_m,
-                                                                        sun, shutter, portal, phasor, transient, nir_materials_on, max_radiance) = key
+                                                                        sun, shutter, blurs, portal, phasor, transient, nir_materials_on, max_radiance) = key
         if renderer == "cycles":  # a Blender process, not a Mitsuba scene: nothing of the path tracer is loaded for it
             return self._cycles_start(key, cams, started - submitted)
         if only_resident and not any(k[0] == scan for k in self.cache):
@@ -5848,13 +5887,13 @@ class Renderer:
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, glass_nee=glass_nee, secondary_lod=secondary_lod,
-                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)}
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)}
             else:  # one band per render
                 looks = {b: Look(hidden, lights, env, env_scale, env_rot, band=b, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, glass_nee=glass_nee, secondary_lod=secondary_lod,
-                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)
                          for b in {"rgb": (0,), "nir": (1,), "both": (0, 1)}[bands]}
             if renderer in ("raster", "solid"):  # the rasterized preview (raster.py): drawn here, one image a view
                 return self._raster_start(key, resident, cams, next(iter(looks.values())), follow, started - submitted,

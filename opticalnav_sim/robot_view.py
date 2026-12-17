@@ -99,19 +99,26 @@ def clean_render(client, view: dict, passes: int = 8, abort=None, denoise: bool 
 
 def _mean_of(client, outs: list, spp: float, denoise: bool) -> dict:
     """clean_render's answer of the passes ``outs``: their mean, fireflies held back, denoised when asked."""
-    from .gui import robust_mean
+    from .gui import FIREFLY_BUCKETS, robust_mean
     passes = len(outs)
-    keys = [k for k in ("s0", "s1", "s2", "radiance") if k in outs[0]]
-    acc = {("s0" if k == "radiance" else k): np.stack([np.asarray(o[k], dtype=np.float32) for o in outs]) * spp for k in keys}
-    mean = robust_mean(acc, [spp] * passes)
+    # the passes dealt into a few sums, as the editor's: every pass a bucket of its own, the median of 64 passes of 16
+    # samples was 0 wherever dim light is found by under half of them, and half the near-infrared light was cut as fireflies
+    buckets = [outs[i::FIREFLY_BUCKETS] for i in range(min(passes, FIREFLY_BUCKETS))]
+    # both lights of the view: the near-infrared lane (``nir``, ``nir_s*``) adds up like the RGB one. robust_mean knows
+    # a light's total by its S0's name, so an unpolarized render's two go in as ``s0`` and ``nir_s0``
+    names = {"radiance": "s0", "nir": "nir_s0"}
+    keys = [k for k in ("s0", "s1", "s2", "s3", "radiance", "nir", "nir_s0", "nir_s1", "nir_s2", "nir_s3") if k in outs[0]]
+    acc = {names.get(k, k): np.stack([sum(np.asarray(o[k], dtype=np.float32) for o in b) for b in buckets]) * spp for k in keys}
+    mean = robust_mean(acc, [spp * len(b) for b in buckets])
     if denoise and spp * passes >= SENSOR_DENOISE_MIN_SPP:   # (see SENSOR_DENOISE_MIN_SPP)
         try:
-            # an unpolarized render (``radiance``, the server's rgb mode) goes to the denoiser as ``radiance``: sent as ``s0`` alone
-            # the server wants s1 and s2 too, refused it (a 400), and the frame stayed as noisy as the mean
+            # an unpolarized render (``radiance``, the server's rgb mode) goes to the denoiser as ``radiance`` (and ``nir``): sent
+            # as ``s0`` alone the server wants s1 and s2 too, refused it (a 400), and the frame stayed as noisy as the mean
             if "radiance" in outs[0]:
-                mean["s0"] = client.denoise({"radiance": mean["s0"]})["radiance"]
-            else:
-                den = client.denoise({k: mean[k] for k in ("s0", "s1", "s2") if k in mean})
+                den = client.denoise({k: mean[names[k]] for k in ("radiance", "nir") if k in keys})
+                mean.update({names[k]: den[k] for k in den})
+            else:   # (S3 is left as the mean: the denoiser takes S0, S1, S2 of each light)
+                den = client.denoise({k: mean[k] for k in ("s0", "s1", "s2", "nir_s0", "nir_s1", "nir_s2") if k in mean})
                 mean.update({k: den[k] for k in den if k in mean})
         except (ConnectionError, OSError, RuntimeError) as exc:
             if not getattr(_mean_of, "said", False):   # the mean as it is rather than nothing, but said once
@@ -119,7 +126,7 @@ def _mean_of(client, outs: list, spp: float, denoise: bool) -> dict:
                 print(f"[robot] denoise failed, frames stay as the mean: {type(exc).__name__}: {exc}", flush=True)
     out = dict(outs[-1])
     for k in keys:
-        out[k] = mean["s0" if k == "radiance" else k]
+        out[k] = mean[names.get(k, k)]
     return out
 
 
@@ -621,13 +628,23 @@ class RobotSession:
                 self.sim_rate, ticks, t_rate = ticks / (now - t_rate), 0, now
             time.sleep(max(0.0, world.dt * 0.5 - (time.monotonic() - now)))
 
-    def _sensor_view(self, view: dict, template: dict | None, polarized: bool = False) -> tuple[dict, str]:
+    def _sensor_view(self, view: dict, template: dict | None, polarized: bool = False, emitter=None,
+                     lit: bool = True) -> tuple[dict, str]:
         """A sensor's view with the editor's look, and that look as a key (a still image is of one look). Its mode: see
-        camera_mode."""
+        camera_mode. ``emitter``: the camera's own light, on (``lit``) or off by its own switch: the editor's variant and
+        flash do not decide it."""
         if template is not None and template.get("scan") == self.scene:
             for k in LOOK:
                 if k in template:
                     view[k] = template[k]
+        if emitter is not None:
+            for k in ("flash_band", "flash_offset", "flash_scale"):
+                view.pop(k, None)
+            if lit:
+                view.update(emitter.view_fields())
+            elif view.get("variant") == "active_polar":   # nor is the editor's flash this camera's
+                view["variant"] = "base"
+                view.pop("mirrors", None)
         view["mode"] = self.camera_mode(polarized)
         # what the sensor asked for stays (an event camera's depth, a NIR camera's band, a LiDAR's renderer); the rest
         # gets the defaults (the editor's look never carries these)
@@ -646,7 +663,7 @@ class RobotSession:
         return "rgb" if self.polar_policy == "off" else "polar" if self.polar_policy == "unified" or polarized else "rgb"
 
     SETTING_KEYS = ("pass_spp", "target_spp", "accumulate", "scale", "isp", "denoise", "view", "auto_exposure", "ev",
-                    "exposure_ms", "gain_db", "lidar_mode")
+                    "exposure_ms", "gain_db", "lidar_mode", "illuminator")
     AE_TARGET = 0.27   # hw.sensor.ExposureControl's target at 0 EV (LUCID's default brightness)
 
     def sensor_settings(self, name: str, mode: str | None = None) -> dict:
@@ -690,6 +707,8 @@ class RobotSession:
                    "isp": True if getattr(spec, "kind", None) == "camera" else None,
                    # the denoiser on this camera's renders (from SENSOR_DENOISE_MIN_SPP samples on); geometry sensors have none
                    "denoise": True if spec.denoisable else None,
+                   # a camera's own light (hw.emitter, a night rig's LED): on or off, whatever the editor's flash is
+                   "illuminator": True if getattr(spec, "kind", None) == "camera" and getattr(spec, "emitter", None) is not None else None,
                    # what its picture shows, of the model's VIEWS (a LiDAR: 3D points, depth, intensity, all): the sub viewer's buttons
                    "view": getattr(spec, "display", None) if getattr(spec, "VIEWS", None) else None,
                    "views": [list(v) for v in getattr(spec, "VIEWS", ())] or None}
@@ -764,6 +783,10 @@ class RobotSession:
                     raise ValueError(f"lidar_mode: one of {', '.join(modes)}")
                 own["lidar_mode"] = str(changes["lidar_mode"])
                 self._apply_lidar_mode(name, actor)
+            if "illuminator" in changes:
+                if getattr(actor.spec, "kind", None) != "camera" or getattr(actor.spec, "emitter", None) is None:
+                    raise ValueError(f"{name} has no light of its own")
+                own["illuminator"] = bool(changes["illuminator"])
             if "isp" in changes:
                 if getattr(actor.spec, "kind", None) != "camera":
                     raise ValueError(f"{name} is not a camera: it has no ISP")
@@ -829,11 +852,16 @@ class RobotSession:
             request = spec.request(world, actor, spp=spp,
                                    denoise=bool(denoise and spec.denoisable and not settled and spp >= SENSOR_DENOISE_MIN_SPP),
                                    preview=False)
-            looks = [self._sensor_view(v, template, spec.polarized) for v in request["views"]]
+            emitter = getattr(spec, "emitter", None) if getattr(spec, "kind", None) == "camera" else None
+            lit = emitter is not None and bool(self.settings.get(name, {}).get("illuminator", True))
+            looks = [self._sensor_view(v, template, spec.polarized, emitter, lit) for v in request["views"]]
         if not looks:   # a sensor that renders nothing (an IMU): its reading is of the poses alone, one a moment of world time
             look = f"t={float(request.get('time', 0.0)):.4f}"
             return None if before is not None and not before(look) else (actor, request, [], 0, look)
         views, look = [v for v, _ in looks], looks[0][1]
+        if getattr(world, "motion_blur", False) and getattr(spec, "kind", None) == "camera":
+            # a camera that blurs when the robot moves: the server records the blurred frame's samples with the still ones'
+            views = [dict(v, motion_blur=True) for v in views]
         if before is not None and not before(look):
             return None
         client = client or world.client

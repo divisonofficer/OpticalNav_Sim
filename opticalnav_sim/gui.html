@@ -489,6 +489,7 @@ dialog#help::backdrop { background: rgba(5, 8, 10, .62); }
           <div class="toggles sc-camera-only">
             <label class="tg" for="sc-auto" title="멈춰 있으면 목표 spp까지 패스를 쌓고(흰 점은 눌러 두고) 디노이저를 겁니다. 끄면 멈춰 있어도 움직일 때처럼 한 패스"><input type="checkbox" class="sw" id="sc-auto" checked> 멈추면 누적</label>
             <label class="tg" for="sc-denoise" title="이 카메라의 렌더에 OptiX 디노이저를 겁니다(16 spp부터: 움직이는 동안의 한 패스도). 렌더의 몬테카를로 노이즈만 지우고, 센서 노이즈는 그 뒤에 센서 모델이 더합니다"><input type="checkbox" class="sw" id="sc-denoise" checked> 디노이저</label>
+            <label class="tg" id="sc-lamp-row" for="sc-lamp" title="이 카메라에 달린 조명(야간 구성의 850 nm LED). 에디터의 플래시 설정과 따로 켜고 끕니다. 처음 바꿀 때는 freeze를 한 번 기록합니다" hidden><input type="checkbox" class="sw" id="sc-lamp"> 카메라 조명</label>
             <label class="tg" for="sc-isp" title="켜면 렌더가 이 카메라의 센서 모델(자동 노출, 노이즈, 모자이크, 비트 깊이)과 ISP(디모자이크, 화이트 밸런스, 톤)를 거쳐 카메라가 내놓을 영상이 됩니다. 끄면 렌즈 왜곡만 입힌 렌더를 톤만 맞춰 보여 줍니다(빠름)"><input type="checkbox" class="sw" id="sc-isp" checked> 센서·ISP</label>
           </div>
           <div class="fields one sc-camera-only">
@@ -2685,6 +2686,7 @@ $("sc-scale").addEventListener("change", () => setSensorSetting({ scale: Number(
 $("sc-auto").addEventListener("change", () => setSensorSetting({ accumulate: $("sc-auto").checked }));
 $("sc-isp").addEventListener("change", () => setSensorSetting({ isp: $("sc-isp").checked }));
 $("sc-denoise").addEventListener("change", () => setSensorSetting({ denoise: $("sc-denoise").checked }));
+$("sc-lamp").addEventListener("change", () => setSensorSetting({ illuminator: $("sc-lamp").checked }));
 $("robot-add").addEventListener("click", openRobots);
 $("robot-swap").addEventListener("click", openRobots);
 $("robots-close").addEventListener("click", closeRobots);
@@ -2776,6 +2778,8 @@ function renderCams() {
   if (document.activeElement !== $("sc-auto")) $("sc-auto").checked = st.accumulate !== false;
   if (document.activeElement !== $("sc-isp")) $("sc-isp").checked = st.isp !== false;
   if (document.activeElement !== $("sc-denoise")) $("sc-denoise").checked = st.denoise !== false;
+  $("sc-lamp-row").hidden = st.illuminator == null;   // only a camera with a light of its own
+  if (document.activeElement !== $("sc-lamp")) $("sc-lamp").checked = st.illuminator !== false;
   for (const id of ["sc-pass", "sc-target", "sc-auto", "sc-isp", "sc-denoise"]) $(id).disabled = !lit;
   $("sc-scale").disabled = st.scale == null;
   // a LiDAR: its own modes (columns x Hz), no samples to set; a depth camera: nothing of a camera's render either

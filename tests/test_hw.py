@@ -1108,6 +1108,72 @@ def test_clean_render_holds_fireflies_back_before_the_denoiser():
     assert np.allclose(out["radiance"][0, 0], 0.5)
 
 
+def test_clean_render_accumulates_the_near_infrared_lane():
+    """A camera standing still averages its near-infrared light over the passes too, not the last pass alone."""
+    from opticalnav_sim import robot_view
+
+    class Client:
+        def __init__(self, keys):
+            self.keys, self.n, self.denoised = keys, 0, None
+
+        def render(self, views, dtype):
+            self.n += 1
+            return [{k: np.full((6, 8, 3) if k == "radiance" else (6, 8), float(self.n), np.float32) for k in self.keys}]
+
+        def denoise(self, images):
+            self.denoised = sorted(images)
+            return {k: v + 100.0 for k, v in images.items()}
+
+    for keys in (("radiance", "nir"), ("s0", "s1", "s2", "s3", "nir_s0", "nir_s1", "nir_s2", "nir_s3")):
+        out = robot_view.clean_render(Client(keys), {"scan": "s", "spp": 16}, passes=4, denoise=False)
+        for k in keys:
+            assert np.allclose(out[k], 2.5), (k, float(out[k].mean()))   # passes 1, 2, 3, 4
+    client = Client(("radiance", "nir"))
+    out = robot_view.clean_render(client, {"scan": "s", "spp": 16}, passes=4, denoise=True)
+    assert client.denoised == ["nir", "radiance"]
+    assert np.allclose(out["radiance"], 102.5) and np.allclose(out["nir"], 102.5)
+
+    class Sparse(Client):   # light found by one pass in three, as dim near-infrared indoors: not a firefly
+        def render(self, views, dtype):
+            self.n += 1
+            return [{"nir": np.full((6, 8), float(self.n % 3 == 0), np.float32),
+                     "radiance": np.full((6, 8, 3), float(self.n % 3 == 0), np.float32)}]
+
+    out = robot_view.clean_render(Sparse(()), {"scan": "s", "spp": 16}, passes=64, denoise=False)
+    assert np.allclose(out["nir"], 21 / 64) and np.allclose(out["radiance"], 21 / 64)
+
+
+def test_a_cameras_own_light_is_its_switch_not_the_editors_flash():
+    """The JAI night rig's illuminator is that camera's setting (on by default): the editor's look neither puts it out
+    nor, switched off, lights the camera with the editor's flash instead."""
+    from opticalnav_sim import robot_view
+    session = robot_view.RobotSession("http://127.0.0.1:1", calibration="")
+    robot = hw.config.spawn(hw.World(), "ranger_mini", rig="jai_fusion_night")
+    session.sensors, session.scene = dict(robot.sensors), "scene"
+    emitter = robot.sensors["fusion"].spec.emitter
+    asked = {"scan": "scene", **emitter.view_fields()}                    # what the camera itself asks for
+    editors = ({"scan": "scene", "variant": "base"}, {"scan": "scene", "variant": "active_polar", "flash_band": "rgb"},
+               {"scan": "scene", "variant": "perturbed"}, None)
+
+    assert session.sensor_settings("fusion")["illuminator"] is True
+    for template in editors:
+        view, _ = session._sensor_view(dict(asked), template, emitter=emitter, lit=True)
+        assert view["variant"] == "active_polar" and view["flash_band"] == "nir" and view["mirrors"] == emitter.view_fields()["mirrors"]
+        assert view["flash_offset"] == emitter.view_fields()["flash_offset"]
+    for template, variant in zip(editors, ("base", "base", "perturbed", "base")):
+        view, _ = session._sensor_view(dict(asked), template, emitter=emitter, lit=False)
+        assert view["variant"] == variant and not {"flash_band", "flash_offset", "flash_scale"} & set(view)
+
+    assert session.set_sensor_settings("fusion", {"illuminator": False})["illuminator"] is False
+    other = hw.config.spawn(hw.World(), "ranger_mini", rig="hdr_12bit_mast")   # cameras without a light: no switch,
+    session.sensors = dict(other.sensors)                                     # the editor's flash is theirs too
+    assert session.sensor_settings("hdr")["illuminator"] is None
+    with pytest.raises(ValueError):
+        session.set_sensor_settings("hdr", {"illuminator": True})
+    view, _ = session._sensor_view({"scan": "scene"}, {"scan": "scene", "variant": "active_polar", "flash_band": "rgb"})
+    assert view["variant"] == "active_polar" and view["flash_band"] == "rgb"
+
+
 def test_recording_frame_layout_and_follow_modes(tmp_path):
     from opticalnav_sim import gui, robot_record
     robot = {"x": 2.0, "y": 3.0, "z": 0.0, "yaw_deg": 30.0, "vx": 0.4, "vy": 0.0, "wz": 0.1, "command": [0.5, 0.0, 0.1],
