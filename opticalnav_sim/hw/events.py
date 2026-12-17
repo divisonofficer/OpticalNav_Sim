@@ -267,6 +267,8 @@ def warp(image, depth, source, target, hfov_deg: float) -> tuple[np.ndarray, np.
     y = np.rint((1.0 - p[..., 1] / s / (t * h / w)) * h / 2.0 - 0.5)
     ok &= (x >= 0) & (x < w) & (y >= 0) & (y < h)
     at = (y * w + x)[ok].astype(np.int64)
+    if not at.size:   # nothing of the source is in the target's view (the pose jumped): all holes
+        return np.full((h, w), np.nan), np.full((h, w), np.nan)
     inv = (q / s)[ok]
     order = np.lexsort((-inv, at))                         # by target pixel, the nearest first
     at, first = at[order], order[np.r_[True, at[order][1:] != at[order][:-1]]]

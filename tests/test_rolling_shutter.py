@@ -77,3 +77,12 @@ def test_a_still_camera_is_not_warped_and_bands_scale_with_skew():
     request, out = shots[-1]
     assert cam.spec.rolling_out(world, cam, request, out) is out
     assert rolling.bands(0.2, 384) == 1 and rolling.bands(3.0, 384) == 2 and rolling.bands(300.0, 384) == 32
+
+
+def test_warp_to_a_view_that_sees_nothing_of_the_source_is_all_holes():
+    """A pose jump (turned right round): no pixel of the source lands in the target; that is an empty picture, not a crash."""
+    from opticalnav_sim.hw import events
+    img, depth = np.ones((12, 16)), np.zeros((12, 16))                       # the sky: only the turn counts
+    back = np.diag([-1.0, 1.0, -1.0, 1.0])                                     # turned 180 degrees about the up axis
+    out, inv = events.warp(img, depth, np.eye(4), back, 60.0)
+    assert np.isnan(out).all() and np.isnan(inv).all()
