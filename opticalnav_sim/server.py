@@ -6575,7 +6575,7 @@ def make_handler(renderer: Renderer, token: str | None = None, robot=None):
                     served = renderer.served()
                     from . import blend_scenes
                     return self._json(200, {
-                        "activity": ACTIVITY.snapshot(), "freeze": renderer.freeze, "freeze_spp": renderer.freeze_spp,
+                        "nir_materials": NIR_MATERIALS, "activity": ACTIVITY.snapshot(), "freeze": renderer.freeze, "freeze_spp": renderer.freeze_spp,
                         "converting": {k: dict(x) for k, x in list(blend_scenes.PROGRESS.items())},  # .blend conversions: fraction, stage
                         # every variant a resident scene renders (an active variant and its flash-off twin share one)
                         "resident": [list(k) for k, _, _ in served],
@@ -6622,7 +6622,7 @@ def make_handler(renderer: Renderer, token: str | None = None, robot=None):
                 if parts == ["v1", "info"]:
                     return self._json(200, {
                         "robot": robot is not None,
-                        "server": "opticalnav_sim", "mitsuba_variant": renderer.variant,
+                        "server": "opticalnav_sim", "mitsuba_variant": renderer.variant, "nir_materials": NIR_MATERIALS,
                         "mitsuba_version": getattr(getattr(renderer, "mi", None), "__version__", None),
                         "modes": renderer.variant_of, "path_nocaustics": renderer.has_nocaustics,
                         "mode_bands": {m: mode_bands(v, bool(renderer.has_rgb2nir)) for m, v in renderer.variant_of.items()},
