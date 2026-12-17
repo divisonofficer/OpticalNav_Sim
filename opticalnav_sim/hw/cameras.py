@@ -303,6 +303,14 @@ class CameraSpec(Sensor):
             Visual("box", (body, w, h), Transform((-0.002 - length - body / 2.0, 0.0, 0.0)), grey)]}
 
 
+def _machine_isp(exposure: float = 1.0):
+    """A machine-vision camera's output: the exposure and gain its auto exposure set, the sRGB curve (their gamma 0.45 is close to
+    it), no stretch of each frame to its brightest pixels. In the dark the picture is dark: the read noise, dark current and fixed
+    pattern, not noise stretched to white. (A phone or a depth camera's own processing, the OAK-D's, does stretch.)"""
+    from .isp import Isp
+    return Isp(exposure=exposure, tone="srgb")
+
+
 def LucidTDR054S(lens: LensSpec | None = None, **kw) -> CameraSpec:
     """LUCID Triton HDR TDR054S (Sony IMX490, 5.4 MP, 24-bit HDR)."""
     return CameraSpec(sensor=IMX490, lens=lens or FujinonHF6XA5M(), model="LUCID TDR054S", **kw)
@@ -311,6 +319,7 @@ def LucidTDR054S(lens: LensSpec | None = None, **kw) -> CameraSpec:
 def LucidTRI032S(lens: LensSpec | None = None, datasheet: bool = False, **kw) -> CameraSpec:
     """LUCID Triton TRI032S (Sony IMX265, 3.2 MP, 12-bit). ``datasheet``: the maker's EMVA 1288 numbers in full (K, dark
     current, DSNU, PRNU: IMX265_EMVA) and the lens's published relative illumination instead of cos^4."""
+    kw.setdefault("isp", _machine_isp())
     return CameraSpec(sensor=IMX265_EMVA if datasheet else IMX265,
                       lens=lens or FujinonHF6XA5M(datasheet_falloff=datasheet), model="LUCID TRI032S", **kw)
 
@@ -318,12 +327,16 @@ def LucidTRI032S(lens: LensSpec | None = None, datasheet: bool = False, **kw) ->
 def LucidTRI032S_NIR(lens: LensSpec | None = None, **kw) -> CameraSpec:
     """LUCID Triton TRI032S-M (Sony IMX265 mono, 3.2 MP, 12-bit) with an 850 nm band-pass filter: a near-infrared camera
     (IMX265_NIR: its EMVA numbers, its assumed NIR response)."""
+    kw.setdefault("isp", _machine_isp())
     return CameraSpec(sensor=IMX265_NIR, lens=lens or FujinonHF6XA5M(), model="LUCID TRI032S-M (850 nm)", **kw)
 
 
 def FlirBFS51S5PC(lens: LensSpec | None = None, **kw) -> CameraSpec:
     """Teledyne FLIR Blackfly S BFS-U3-51S5PC-C (Sony IMX250MYR, 5.0 MP, colour polarization)."""
     kw.setdefault("body_mm", (29.0, 29.0, 30.0))
+    # a polarization sensor's picture is S0, the sum of two crossed polarizers' light: half of it is the level its pixels (and so
+    # its auto exposure) are at, else the picture came out twice as bright as a plain camera's
+    kw.setdefault("isp", _machine_isp(0.5))
     return CameraSpec(sensor=IMX250MYR, lens=lens or FujinonHF6XA5M(), model="FLIR BFS-U3-51S5PC-C", **kw)
 
 
@@ -423,17 +436,9 @@ class PrismCameraSpec(CameraSpec):
         state.exposure, state.exposure_nir = copy.copy(snap[0]), copy.copy(snap[1])
 
 
-def _jai_isp():
-    """A machine-vision camera's output: the exposure and gain its ALC set, the black level off, the sRGB curve (JAI's
-    gamma 0.45 is close to it), no stretch of each frame to its brightest pixels. In the dark the picture is dark: the
-    read noise, dark current and fixed pattern, not noise stretched to white."""
-    from .isp import Isp
-    return Isp(exposure=1.0, tone="srgb")
-
-
 def _jai(sensor, nir_sensor, model, lens, kw) -> PrismCameraSpec:
-    kw.setdefault("isp", _jai_isp())
-    kw.setdefault("nir_isp", _jai_isp())
+    kw.setdefault("isp", _machine_isp())
+    kw.setdefault("nir_isp", _machine_isp())
     # ALC per channel (manual: shutter from 100 us, gain 0 .. +24 dB); the longest time is the robot's, not the camera's
     # (8 s): 30 ms, about 17 px of blur on the full 2048 px picture at an 18 deg/s turn. Darker than 30 ms at +24 dB
     # reaches: the sensor's own dark noise, as a real one shows.

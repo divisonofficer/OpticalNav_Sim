@@ -150,3 +150,22 @@ def test_plain_cameras_ask_for_the_unpolarized_render_and_nir_cameras_for_exact_
     assert "far_albedo" not in seen["rgb"] and seen["nir"]["far_albedo"] is False and seen["jai"]["far_albedo"] is False
     cam = world.spawn(config.CAMERAS["lucid_tri032s"](), attach_to=base, mount=mount)
     assert cam.spec.request(world, cam, mode="polar")["view"]["mode"] == "polar"             # the call's own wins
+
+
+def test_machine_vision_cameras_do_not_stretch_the_dark_and_the_server_still_can():
+    """LUCID and FLIR develop as the JAI does: dark stays dark; the server's "isp_exposure": "auto" still stretches."""
+    for key, factor in (("lucid_tri032s", 1.0), ("flir_bfs_51s5pc", 0.5), ("lucid_tri032s_nir", 1.0), ("jai_fs3200d", 1.0)):
+        assert config.CAMERAS[key]().processing().exposure == factor, key      # the polar picture is S0: half of it
+    world = hw.SimWorld(scene="s", client=Dark(), dt=0.1)
+    base = world.spawn(Spec(), at=Transform())
+    cam = world.spawn(config.CAMERAS["lucid_tri032s"](drawn=False), attach_to=base, mount=Transform((0.0, 0.0, 0.5)))
+    for _ in range(10):
+        r = world.sense(cam)
+        world.tick()
+    assert np.asarray(r.picture, np.float64).mean() < 25.0                     # it was stretched to a bright noise before
+    from opticalnav_sim.server import Renderer
+    view = {"hfov_deg": 70, "seed": 1, "exposure_s": 0.01}
+    scene = lambda: {"radiance": np.full((48, 64, 3), 2e-3, np.float32)}
+    fixed = Renderer._camera_image(dict(view, camera={"exposure_s": 0.001}), scene())
+    auto = Renderer._camera_image(dict(view, camera={"exposure_s": 0.001, "isp_exposure": "auto"}), scene())
+    assert np.asarray(auto["rgb"], np.float64).mean() > np.asarray(fixed["rgb"], np.float64).mean() + 30.0

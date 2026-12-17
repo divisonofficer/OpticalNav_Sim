@@ -6302,7 +6302,10 @@ class Renderer:
             exposure_s, auto_gain = sensor.ExposureControl().settle(frame, spec, light)
             gain_db += auto_gain
         cfg = spec.processing()
-        if cfg.tone == "srgb" and cam.get("isp_exposure", "fixed") != "auto":
+        if cfg.tone == "srgb" and cam.get("isp_exposure", "fixed") == "auto":   # asked: the 99th percentile to white, as a phone does
+            import dataclasses
+            cfg = dataclasses.replace(cfg, exposure="auto")
+        elif cfg.tone == "srgb":
             # a machine vision camera's output is its raw scaled to 8 bits: no digital re-exposure after the sensor's
             # own (the ISP's "auto" stretches the 99th percentile to white, which lifts a dark frame again)
             import dataclasses
