@@ -5261,6 +5261,14 @@ class Renderer:
             # variant switch loaded, with another process holding 8.8 GB) and freeze recordings fail
             self.dr.flush_malloc_cache()
             trim_host_memory()
+        # what decides the peak memory: is the old scene gone now, before the new one is read?
+        if self.__dict__.get("_evicted"):
+            gc.collect()
+            for name, gone in self._evicted:
+                print(f"[evict] {name} before the next load: {'freed' if gone() is None else 'STILL REFERENCED'}", flush=True)
+                if gone() is not None:
+                    for line in _holders(gone()):
+                        print(f"[evict]   {line}", flush=True)
         base = self.scene_dir(scan)  # XML asset paths are relative to this directory
         # the flash of the active variant this scene file carries (or, two-pass, takes from flash_xml)
         flash = next((v["flash"] for v in self.meta[scan]["variants"].values()
@@ -5340,11 +5348,8 @@ class Renderer:
         gc.collect()
         self.dr.flush_malloc_cache()
         trim_host_memory()
-        print(f"[evict] {name}: {'freed' if gone() is None else 'STILL REFERENCED (memory kept)'}, "
-              f"host memory {before:.1f} -> {host_rss_gb():.1f} GB", flush=True)
-        if gone() is not None:   # who holds it: the chains of references up to it, to be let go too
-            for line in _holders(gone()):
-                print(f"[evict]   {line}", flush=True)
+        # no verdict here: the caller still holds the argument. "before the next load" (_resident) says whether it went
+        print(f"[evict] {name}: let go, host memory {before:.1f} -> {host_rss_gb():.1f} GB", flush=True)
 
     def _load_resident(self, *args, **kwargs) -> Resident:
         """Resident(...), but a load that runs the GPU out of memory while the Blender process holds some gives that back
