@@ -4646,6 +4646,14 @@ class MainThreadExecutor:
     def __init__(self):
         self.jobs: "queue.Queue[tuple]" = queue.Queue()
         self.main = threading.get_ident()
+        self.pending = None   # (finish, future) of the pipelined job whose GPU work is in flight
+
+    def flush(self) -> None:
+        """Finish the job in flight now. Its closure holds the scene it rendered, so a scene being let go has to
+        wait for it (main thread; a no-op when nothing is in flight)."""
+        pending, self.pending = self.pending, None
+        if pending:
+            self._complete(pending)
 
     def submit(self, fn, *args) -> Future:
         future = Future()
@@ -4672,22 +4680,17 @@ class MainThreadExecutor:
             future.set_exception(exc)
 
     def run_forever(self) -> None:
-        pending = None  # (finish, future) of the job whose GPU work is in flight
         while True:
             try:  # with work in flight, take the next job only if it is already waiting
-                fn, args, future, pipelined = self.jobs.get(timeout=0.002) if pending else self.jobs.get()
+                fn, args, future, pipelined = self.jobs.get(timeout=0.002) if self.pending else self.jobs.get()
             except queue.Empty:
-                self._complete(pending)
-                pending = None
+                self.flush()
                 continue
             if fn is None:
-                if pending:
-                    self._complete(pending)
+                self.flush()
                 return
             if not pipelined:
-                if pending:
-                    self._complete(pending)
-                    pending = None
+                self.flush()
                 try:
                     future.set_result(fn(*args))
                 except BaseException as exc:  # noqa: BLE001
@@ -4698,9 +4701,11 @@ class MainThreadExecutor:
             except BaseException as exc:  # noqa: BLE001
                 future.set_exception(exc)
                 continue
-            if pending:
-                self._complete(pending)
-            pending = (finish, future)
+            finally:
+                fn = args = None
+            self.flush()
+            self.pending = (finish, future)
+            finish = None   # no local keeps a finished job's closure (and its scene) until the next one
 
 
 class Renderer:
@@ -4976,8 +4981,7 @@ class Renderer:
             return self.executor.submit(self.free_mitsuba).result()
         had = bool(self.cache)
         while self.cache:   # each let go as an eviction does (its recordings close over it: _evict)
-            _, old = self.cache.popitem(last=False)
-            self._evict(old)
+            self._evict(self.cache.popitem(last=False)[1])
         gc.collect()
         self.dr.flush_malloc_cache()
         if had:
@@ -5002,8 +5006,10 @@ class Renderer:
         if threading.current_thread() is not threading.main_thread():
             return self.executor.submit(self.drop_scene, scan).result()
         keys = [k for k in self.cache if k[0] == scan]
-        for k in keys:
-            del self.cache[k]
+        if keys:
+            self.executor.flush()
+        for k in keys:   # as an eviction: its recordings close over it, so dropping the cache's entry frees nothing
+            self._evict(self.cache.pop(k))
         self.last_solid = None
         gc.collect()
         self.dr.flush_malloc_cache()
@@ -5248,8 +5254,8 @@ class Renderer:
             self.free_cycles()
         SWITCH_NEED.begin("mitsuba", scan)   # done after its first recordings (Resident._absorb)   # (the host's memory as well as the GPU's: see cycles_worker)
         while len(self.cache) >= self.max_resident:
-            _, old = self.cache.popitem(last=False)
-            self._evict(old)
+            self.executor.flush()   # a frame in flight holds the scene that is about to go
+            self._evict(self.cache.popitem(last=False)[1])
             # Dr.Jit keeps freed GPU buffers in its allocation cache; hand them back before the next scene
             # loads, or the old scene's memory and the new one's add up (28 of 32.6 GB on Device 1 while a
             # variant switch loaded, with another process holding 8.8 GB) and freeze recordings fail
