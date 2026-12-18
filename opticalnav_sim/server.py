@@ -762,6 +762,80 @@ def procedural_off_text(text: str) -> str:
     return _CYCLESTEX.sub(_program_preview, text)
 
 
+# At most this many octaves in a cyclestex noise op (0: as authored). Noise was most of the shading time: BUNDANG at
+# night, 256 spp on a 3090, 13.2 -> 10.7 s a frame; its finest detail shows only up close.
+NOISE_OCTAVES = float(os.environ.get("OPTICALNAV_NOISE_OCTAVES", "4"))
+_NOISE_DETAIL = re.compile(r'(?<=[";])(noise \S+ \S+ )([0-9.]+)(?= )')
+_BSDF_TAG = re.compile(r'<bsdf\b[^>]*?(/?)>|</bsdf>')
+
+
+def load_scene(mi, text: str, parallel: bool = False):
+    """mi.load_string, but a scene with shadow_pass shapes keeps its meshes apart: Mitsuba's loader merges meshes of one
+    material and the merged mesh has no id, so no pane was left with the SHADOW_PASS_PREFIX shadow rays go by (the sun
+    stopped at every window)."""
+    if f'id="{SHADOW_PASS_PREFIX}' not in text:
+        return mi.load_string(text, parallel=parallel)
+    config = mi.parser.ParserConfig(mi.variant())
+    config.merge_meshes, config.parallel = False, parallel
+    state = mi.parser.parse_string(config, text)
+    mi.parser.transform_all(config, state)
+    return mi.parser.instantiate(config, state)
+
+
+def noise_octaves_text(text: str, cap: float = NOISE_OCTAVES) -> str:
+    """Every cyclestex ``noise`` op (x dims detail ...) with a constant detail above ``cap`` cut to it."""
+    if cap <= 0:
+        return text
+    return _PROGRAM_VALUE.sub(lambda p: _NOISE_DETAIL.sub(
+        lambda m: m.group(1) + (f"{cap:g}" if float(m.group(2)) > cap else m.group(2)), p.group(0)), text)
+
+
+def _flattened_blend(block: str) -> str | None:
+    """blend(blend(A, B, w1), A, w2) as blend(A, B, w1 (1 - w2)), the same BSDF with A evaluated once; None: not that."""
+    def parts(e):
+        kids = [c for c in e if c.tag in ("bsdf", "ref") and c.get("name") != "weight"]
+        w = [c for c in e if c.get("name") == "weight"]
+        return kids, (w[0] if len(w) == 1 and w[0].tag == "float" else None)
+
+    def canon(e):
+        return e.tag, sorted((k, v) for k, v in e.attrib.items() if k != "id"), [canon(c) for c in e]
+
+    outer = ET.fromstring(block)
+    kids, w2 = parts(outer)
+    if w2 is None or len(kids) != 2 or kids[0].get("type") != "blendbsdf":
+        return None
+    inner, w1 = parts(kids[0])
+    if w1 is None or len(inner) != 2 or canon(inner[0]) != canon(kids[1]):
+        return None
+    w2.set("value", repr(float(w1.get("value")) * (1.0 - float(w2.get("value")))))
+    for c in kids:
+        outer.remove(c)
+    outer.extend(inner)
+    outer.tail = None
+    return ET.tostring(outer, encoding="unicode")
+
+
+FLATTEN_BLENDS = os.environ.get("OPTICALNAV_FLATTEN_BLENDS", "1") != "0"
+
+
+def flatten_blends_text(text: str) -> str:
+    """Every nested blendbsdf that evaluates one material twice flattened (_flattened_blend); the rest stays as it is."""
+    opened, spans = [], []
+    for m in _BSDF_TAG.finditer(text):
+        if m.group(0) == "</bsdf>":
+            start, blend = opened.pop()
+            if blend:
+                spans.append((start, m.end()))
+        elif not m.group(1):
+            opened.append((m.start(), 'type="blendbsdf"' in m.group(0)))
+    out, done = [], 0
+    for start, end in sorted(spans):
+        if start >= done and (flat := _flattened_blend(text[start:end])) is not None:
+            out += [text[done:start], flat]
+            done = end
+    return "".join(out) + text[done:]
+
+
 # Distinct procedural programs a scene keeps (the most used; the rest as their previews). Each distinct program is code of its
 # own in the render kernel: floorM2 (289) died of host memory in its first recording, shopL (135) spent 24 min in OptiX
 # codegen on one kernel of 5.7 M ops. 0: no limit.
@@ -2730,6 +2804,7 @@ class Resident:
         self.rgbn = "_rgbn" in mi.variant()
         started = time.monotonic()
         text = lit_scene_text(xml, flash_xml) if flash_xml is not None else xml.read_text()
+        text = noise_octaves_text(flatten_blends_text(text) if FLATTEN_BLENDS else text)
         if bodies:  # robots and their equipment (bodies.scene_xml): instances a view places (set_bodies)
             end = text.rindex("</scene>")
             text = text[:end] + bodies + text[end:]
@@ -2827,7 +2902,7 @@ class Resident:
                 with contextlib.suppress(OSError):
                     (Path(os.environ["OPTICALNAV_DUMP_SCENE"]) / f"{xml.parent.name}_{mode}.xml").write_text(load_text)
             try:
-                self.scene = mi.load_string(load_text, parallel=LOAD_PARALLEL)
+                self.scene = load_scene(mi, load_text, parallel=LOAD_PARALLEL)
             finally:
                 if pack_reader is not None:
                     scenepack.detach(pack_reader)
@@ -3237,9 +3312,15 @@ class Resident:
         for k in ("grid_meta", "grid_pdf", "grid_prob", "grid_alias", "grid_lut"):
             p[prefix + k] = grid[k]
         p.update()
-        if not getattr(self, "grid_used", False):
+        first = not getattr(self, "grid_used", False)
+        if first:
             print("[resident] light grid in the integrator: emitters picked per place", flush=True)
         self.grid_used = True
+        if first:
+            # _write_look skips the reweighting while no integrator has the grid: a scene first shown at night kept the
+            # grid of its load (sun and sky at full weight) until some later view changed the look, so the same view came
+            # out differently on a fresh server and after a day view (2026-12-18)
+            self._reweight_grid(self.look)
         return True
 
     def _key(self, spp: int, width: int, height: int, pass_name: str, dual, sky) -> tuple:
