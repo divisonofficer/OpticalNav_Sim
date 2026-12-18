@@ -137,6 +137,9 @@ def _jpeg(image: np.ndarray, quality: int = 82) -> bytes:
     return buf.getvalue()
 
 
+_PHYSICS_BUILD = threading.Lock()   # RobotSession._physics: one push-world build at a time
+
+
 class RobotSession:
     def __init__(self, server_url: str | None = None, calibration: str | None = None, client=None, config: str | None = None,
                  remember: bool = False, token: str | None = None):
@@ -526,7 +529,13 @@ class RobotSession:
             with self.lock:
                 if self.run_id == run:
                     self.blockers = blockers
-            push = PushWorld.from_scene(folder, np.asarray(spec.footprint())[:, :2], height)
+            # One build at a time, and none for a robot already taken away: a build cannot be stopped once under way, and spawns a
+            # few seconds apart (a script checking start points) started one each. GYEONGGI14_02: 110-130 s and 2.8 GB a build, six
+            # spawns in 3 minutes put the server at 12.7 GB and the memory guard ended it (2026-12-18).
+            with _PHYSICS_BUILD:
+                if not self._alive(run):
+                    return
+                push = PushWorld.from_scene(folder, np.asarray(spec.footprint())[:, :2], height)
         except Exception as exc:  # noqa: BLE001 - the robot drives without it
             print(f"[physics] {type(exc).__name__}: {exc}", flush=True)
             return
