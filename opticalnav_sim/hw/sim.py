@@ -47,14 +47,58 @@ def _visual_dict(v) -> dict:
             "material": [v.material[0], list(v.material[1]), float(v.material[2])], **({"mesh": v.mesh} if v.mesh else {})}
 
 
-def nir_as_stokes(out: dict) -> dict:
+def suppress_fireflies(images: list, size: int = 5, z: float = 3.0, floor: float = 0.2) -> tuple:
+    """Single-pixel path-tracing outliers out of a render: a pixel of ``images[0]`` (the intensity) above its ``size`` x ``size``
+    neighbourhood's median by more than ``z`` robust standard deviations (1.4826 x the median absolute deviation) and ``floor``
+    (the lane's own units), none of its 8 neighbours above that level too, is taken for a firefly, and every image gets its
+    neighbourhood's median there (the Stokes components of one pixel are replaced together). A bright feature two pixels wide
+    or more, or a thin line, has bright neighbours and stays. The near-infrared lane's light comes by long indirect paths: at
+    256 spp a few pixels in a thousand carry a sample 10-100 x the surface's level, 1 % of the lane's energy, white dots on a
+    flat wall. Measured on BUNDANG r092 at night (256 spp, against 4 x 1024 spp) with the isolation test left out: 0.5 % of the
+    pixels changed, the 9 x 9 block error 0.19 -> 0.025, the mean 1.5 % under the reference.
+    Returns ``(filtered images, share of pixels replaced)``."""
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    r = size // 2
+    a0 = np.asarray(images[0], np.float32)
+    padded = [np.pad(np.asarray(im, np.float32), r, mode="edge") for im in images]
+    out = [np.array(im, np.float32) for im in images]
+    changed = 0
+    for y0 in range(0, a0.shape[0], 64):   # in bands of rows: the windows of a full-size frame would be 25 x the frame
+        y1 = min(y0 + 64, a0.shape[0])
+        win = sliding_window_view(padded[0][y0:y1 + 2 * r], (size, size)).reshape(y1 - y0, a0.shape[1], size * size)
+        med = np.median(win, -1)
+        mad = np.median(np.abs(win - med[..., None]), -1) * 1.4826
+        thr = med + z * mad + floor
+        hot = a0[y0:y1] > thr
+        if hot.any():   # alone: no neighbour of the 3 x 3 is over the same level
+            near = win.reshape(y1 - y0, a0.shape[1], size, size)[:, :, r - 1:r + 2, r - 1:r + 2].reshape(y1 - y0, a0.shape[1], 9)
+            hot &= np.delete(near, 4, axis=-1).max(-1) <= thr
+        if not hot.any():
+            continue
+        changed += int(hot.sum())
+        for k, im in enumerate(padded):
+            w = win if k == 0 else sliding_window_view(im[y0:y1 + 2 * r], (size, size)).reshape(y1 - y0, a0.shape[1], size * size)
+            m = med if k == 0 else np.median(w, -1)
+            out[k][y0:y1][hot] = m[hot]
+    return out, changed / max(a0.size, 1)
+
+
+def nir_as_stokes(out: dict, fireflies: bool = False) -> dict:
     """A render server answer's near-infrared lane as the Stokes images a camera reads (H x W x 3, the same in each
-    channel): ``nir_s0`` .. ``nir_s3`` (polarized), or ``nir`` (S1 = S2 = S3 = 0). Raises when the view had no NIR."""
+    channel): ``nir_s0`` .. ``nir_s3`` (polarized), or ``nir`` (S1 = S2 = S3 = 0). Raises when the view had no NIR.
+    ``fireflies``: the lane's single-pixel outliers replaced first (suppress_fireflies)."""
     if "nir_s0" in out:
-        return dict(out, **{f"s{k}": np.repeat(np.asarray(out[f"nir_s{k}"], np.float32)[..., None], 3, axis=2)
-                            for k in range(4) if f"nir_s{k}" in out})
+        keys = [f"nir_s{k}" for k in range(4) if f"nir_s{k}" in out]
+        comps = [np.asarray(out[k], np.float32) for k in keys]
+        if fireflies:
+            comps, _ = suppress_fireflies(comps)
+        return dict(out, **{f"s{k[-1]}": np.repeat(c[..., None], 3, axis=2) for k, c in zip(keys, comps)})
     if "nir" in out:
-        s0 = np.repeat(np.asarray(out["nir"], np.float32)[..., None], 3, axis=2)
+        nir = np.asarray(out["nir"], np.float32)
+        if fireflies:
+            nir = suppress_fireflies([nir])[0][0]
+        s0 = np.repeat(nir[..., None], 3, axis=2)
         return dict(out, s0=s0, **{n: np.zeros_like(s0) for n in ("s1", "s2", "s3")})
     raise ValueError('a near-infrared camera needs its view rendered with "bands": "nir"')
 
@@ -73,6 +117,8 @@ class SimWorld(World):
         # motion blur: a moving camera's frame is rendered at its poses while the shutter is open (shutter_path), its
         # exposure time the one its auto exposure set for this frame. Off: every frame a still instant, as before.
         self.motion_blur = True
+        # a near-infrared camera's render without the lane's single-pixel path-tracing outliers (suppress_fireflies). False: as rendered.
+        self.firefly_filter = True
         self._tracks: dict[str, list] = {}   # camera name -> its last two (time, camera matrix) at distinct times
 
     # --- the scene ------------------------------------------------------------------------------------------------
@@ -312,7 +358,7 @@ class SimWorld(World):
 
         image = np.clip(np.rint(lens(out["rgb"])), 0, 255).astype(np.uint8) if "rgb" in out else None
         if request.get("band") == "nir":   # a near-infrared camera's light: the NIR lane, grey in the three channels
-            out = nir_as_stokes(out)
+            out = nir_as_stokes(out, self.firefly_filter)
         if "s0" not in out and "radiance" in out:   # rendered without polarization (the view's mode "rgb"): S1 = S2 = S3 = 0
             rad = np.asarray(out["radiance"], dtype=np.float32)
             out = dict(out, s0=rad, **{n: np.zeros_like(rad) for n in ("s1", "s2", "s3") if n in components})
