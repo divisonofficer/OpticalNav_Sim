@@ -72,10 +72,12 @@ so both MIS strategies drop the same set of paths.
      (Default: none)
  * - hidden_specular
    - |string|
-   - Shapes whose id starts with this are lights seen only by diffuse bounces (Blender's light with camera, glossy and
-     transmission visibility off): invisible to the camera, and to a ray whose last bounce was not diffuse (a mirror or
-     metal reflection, glass transmission, a rough glossy bounce), front and back. They still light the scene (the
-     emitter sample of a diffuse or glossy surface). Handled like ``hidden`` otherwise (a hidden prefix of its own is
+   - Shapes whose id starts with this are lights a mirror or smooth glass does not show (from Blender's light with
+     camera, glossy and transmission visibility off): invisible to the camera, and to a ray whose last bounce was a
+     delta (a mirror, smooth glass), front and back. A rough glossy bounce sees them, as its light sample lights them
+     there (MIS needs both: left out, the light came short by a share that changes with the light pmf). They still
+     light the scene (the emitter sample of a diffuse or glossy surface). Handled like ``hidden`` otherwise (a hidden
+     prefix of its own is
      not needed). (Default: none)
  * - sky_nir
    - |float|
@@ -98,6 +100,10 @@ public:
         m_caustics = props.get<bool>("caustics", false);
         m_sky_nir = props.get<ScalarFloat>("sky_nir", 1.f);
         m_max_radiance = props.get<ScalarFloat>("max_radiance", 0.f);   // 0: no clamp (Omniverse RTX's default is 3200)
+        // clamp_indirect: as Cycles' Clamp Indirect, each contribution after the first bounce (a light sample or a light
+        // hit at the second vertex on) scaled so its brightest visible channel is at most this; the near-infrared lane of
+        // RGBN variants is left as it is. 0: off. With runtime_settings an input (rt_clamp_indirect)
+        m_clamp_indirect = props.get<ScalarFloat>("clamp_indirect", 0.f);
         m_unpolarized = props.get<bool>("unpolarized", false);
         // runtime_settings: max_depth, rr_depth, caustics, sky_nir and unpolarized are inputs (opaque, traversed as
         // rt_*), not constants of the traced code: one frozen recording serves every camera's settings
@@ -162,6 +168,7 @@ public:
             m_rt_caustics = dr::opaque<UInt32>(m_caustics ? 1u : 0u);
             m_rt_unpolarized = dr::opaque<UInt32>(m_unpolarized ? 1u : 0u);
             m_rt_sky_nir = dr::opaque<Float>(m_sky_nir);
+            m_rt_clamp = dr::opaque<Float>(m_clamp_indirect);
             m_rt_ris = dr::opaque<UInt32>(std::max(m_ris, 1u));
             m_rt_glass = dr::opaque<UInt32>(m_glass_nee ? 1u : 0u);
             m_rt_lod = dr::opaque<UInt32>(m_secondary_lod ? 1u : 0u);
@@ -337,6 +344,7 @@ public:
             cb->put("rt_caustics", m_rt_caustics, ParamFlags::NonDifferentiable);
             cb->put("rt_unpolarized", m_rt_unpolarized, ParamFlags::NonDifferentiable);
             cb->put("rt_sky_nir", m_rt_sky_nir, ParamFlags::NonDifferentiable);
+            cb->put("rt_clamp_indirect", m_rt_clamp, ParamFlags::NonDifferentiable);
             cb->put("rt_ris", m_rt_ris, ParamFlags::NonDifferentiable);
             cb->put("rt_glass", m_rt_glass, ParamFlags::NonDifferentiable);
             cb->put("rt_lod", m_rt_lod, ParamFlags::NonDifferentiable);
@@ -940,10 +948,10 @@ public:
                     hit_active &= !(ls.glass_chain && (m_runtime ? Mask(m_rt_glass != 0u) : Mask(true)));
                 // the environment: daylight's near-infrared share in the near-infrared lane (RGBN) or slot
                 Float ph0 = m_phasor_w.empty() ? Float(0.f) : phasor_scalar(ls.result);
-                ls.result = spec_fma(
+                ls.result += clamp_indirect(spec_fma(
                     ls.throughput,
                     sky_nir(lift<S>(ds.emitter->eval(si, hit_active)) * mis_bsdf, !si.is_valid(), ls.ray.time),
-                    ls.result);
+                    dr::zeros<S>()), ls.depth > 0u);
                 if (!m_phasor_w.empty())
                     phasor_add(ls.ph, phasor_scalar(ls.result) - ph0, ls.dist, si.is_valid());
             }
@@ -1137,8 +1145,8 @@ public:
 
                 // Accumulate, being careful with polarization (see spec_fma)
                 Float ph1 = m_phasor_w.empty() ? Float(0.f) : phasor_scalar(ls.result);
-                ls.result[active_em] = spec_fma(
-                    ls.throughput, bsdf_val * em_weight * mis_em, ls.result);
+                ls.result[active_em] = ls.result + clamp_indirect(spec_fma(
+                    ls.throughput, bsdf_val * em_weight * mis_em, dr::zeros<S>()), ls.depth > 0u);
                 if (!m_phasor_w.empty())
                     phasor_add(ls.ph, phasor_scalar(ls.result) - ph1, ls.dist + dr::norm(ds.p - si.p), active_em);
             }
@@ -1213,9 +1221,10 @@ public:
             dr::masked(ls.prev_si, moved) = Interaction3f(si);
             dr::masked(ls.prev_bsdf_pdf, moved) = bsdf_sample.pdf;
             dr::masked(ls.prev_bsdf_delta, moved) = has_flag(bsdf_sample.sampled_type, BSDFFlags::Delta);
-            dr::masked(ls.prev_nondiffuse, moved) =
-                !(has_flag(bsdf_sample.sampled_type, BSDFFlags::DiffuseReflection) ||
-                  has_flag(bsdf_sample.sampled_type, BSDFFlags::DiffuseTransmission));
+            /* hidden_specular lights pass a ray whose bounce was a delta (mirror, smooth glass) only: after a rough glossy one
+               the light sample there (weighed by MIS) needs this hit, else the light came short by the hit's share, which
+               changes with the light pmf (r092's 18 lamps: the light grid +8-10 %) */
+            dr::masked(ls.prev_nondiffuse, moved) = has_flag(bsdf_sample.sampled_type, BSDFFlags::Delta);
 
             Mask near_specular =
                 has_flag(bsdf_sample.sampled_type, BSDFFlags::Delta) ||
@@ -1359,6 +1368,30 @@ public:
         }
     }
 
+    /// ``c`` (one contribution) clamped as clamp_indirect says where ``indirect``: its visible lanes scaled together
+    template <typename S> S clamp_indirect(const S &c, Mask indirect) const {
+        if (!m_runtime && m_clamp_indirect <= 0.f)
+            return c;
+        Float limit = m_runtime ? m_rt_clamp : Float(m_clamp_indirect);
+        UnpolarizedSpectrum u = unpolarized_spectrum(c);
+        Float peak = u[0];
+        for (size_t i = 1; i < 3; ++i)
+            peak = dr::maximum(peak, u[i]);
+        Float k = dr::select(indirect && (limit > 0.f) && (peak > limit), limit / peak, 1.f);
+        UnpolarizedSpectrum f(k);
+        if constexpr (is_rgbn_v<Spectrum>)
+            f[3] = 1.f;
+        S out = c;
+        if constexpr (is_polarized_v<S>) {
+            for (size_t i = 0; i < 4; ++i)
+                for (size_t j = 0; j < 4; ++j)
+                    out.entry(i, j) *= f;
+        } else {
+            out *= f;
+        }
+        return out;
+    }
+
     /// Compute a multiple importance sampling weight using the power heuristic
     Float mis_weight(Float pdf_a, Float pdf_b) const {
         pdf_a *= pdf_a;
@@ -1404,6 +1437,8 @@ public:
     Float m_albedo_tab;   // far_albedo: shape registry id -> 4 floats (R, G, B, N), the server's
     UInt32 m_rt_max_depth, m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized;   // runtime_settings: the inputs
     Float m_rt_sky_nir;
+    ScalarFloat m_clamp_indirect = 0.f;
+    Float m_rt_clamp;
     std::string m_assist;
     std::string m_hidden;
     std::string m_hidden_spec;
@@ -1458,7 +1493,7 @@ public:
 
     MI_DECLARE_CLASS(PathNoCausticsIntegrator)
     MI_TRAVERSE_CB(Base, m_grid_meta, m_grid_pdf, m_grid_prob, m_grid_alias, m_grid_lut, m_hidden_tab, m_rt_max_depth,
-                   m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized, m_rt_sky_nir, m_rt_ris, m_rt_glass, m_rt_lod,
+                   m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized, m_rt_sky_nir, m_rt_clamp, m_rt_ris, m_rt_glass, m_rt_lod,
                    m_rt_far_on, m_rt_far_near, m_rt_far_far, m_albedo_tab, m_rt_portal, m_portal_tab, m_rt_gate_lo, m_rt_gate_hi)
 };
 
