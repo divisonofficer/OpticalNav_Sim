@@ -733,6 +733,7 @@ DENOISE_GUIDES = os.environ.get("OPTICALNAV_DENOISE_GUIDES", "1") != "0"
 RIS_CANDIDATES = int(os.environ.get("OPTICALNAV_RIS", "16"))
 # a frame's replays compared before they are averaged, fireflies capped (fireflies.PassCap); a view's "cap_passes": false: plain mean
 CAP_PASSES = os.environ.get("OPTICALNAV_CAP_PASSES", "1") != "0"
+CAP_POSE_PASSES = 4   # replays a pose of a moving exposure needs to be compared on its own
 FREEZE_DEBUG = os.environ.get("OPTICALNAV_FREEZE_DEBUG", "0") != "0"   # name what changed when a replay records
 # Settling (Resident._absorb) leaves the sky map alone: its first change after a recording records the render again
 # (Dr.Jit: 12 more opaque inputs, inside the envmap; 64 s on PH56, every load) while a robot or a dataset never changes
@@ -4270,18 +4271,25 @@ class Resident:
             if len(shutter) > 1:
                 self._set_camera(shutter[0], width, height, hfov_deg, follow, look)
             img = self.frozen[key](*args, dr.opaque(mi.UInt32, (int(seed) * repeats) & 0xFFFFFFFF))  # replays (the seed wraps in 32 bits: a seed of 4e9 x 64 repeats overflowed), launching the kernels
-            # not over a moving exposure (a highlight that moves is in some passes only) nor on phasor sums (signed)
-            cap = None
-            if repeats > 1 and look.cap_passes and len(shutter) < 2 and dual is None and not look.phasor:
+            # A moving exposure: each of its poses on its own when it has CAP_POSE_PASSES replays, else all together over 5x5
+            # pixels (the poses are about 1.5 px apart: a small lamp that moves is found again next to where it was; over 3x3
+            # its streak came out 18-32 % darker than plainly averaged, over 5x5 4-12 %; 8 poses of 8 spp still 21 %). Not on phasor sums (signed)
+            caps = None
+            if repeats > 1 and look.cap_passes and dual is None and not look.phasor:
                 from .fireflies import PassCap
-                cap = PassCap(mi, bool(look.unpolarized))
-                cap.add(img)
+                each = len(shutter) > 1 and per_pose >= CAP_POSE_PASSES
+                new_cap = lambda: PassCap(mi, bool(look.unpolarized), reach=2 if len(shutter) > 1 and not each else 1)
+                caps = [new_cap()]
+                caps[0].add(img)
             for i in range(1, repeats):  # same distribution as one render at spp x repeats
                 if len(shutter) > 1 and i % per_pose == 0:   # the camera where it is at this share of the exposure
                     self._set_camera(shutter[i // per_pose], width, height, hfov_deg, follow, look)
                 one = self.frozen[key](*args, dr.opaque(mi.UInt32, (int(seed) * repeats + i) & 0xFFFFFFFF))
-                if cap is not None:
-                    cap.add(one)
+                if caps is not None:
+                    if each and i % per_pose == 0:   # the pose before is complete
+                        caps[-1] = caps[-1].result()
+                        caps.append(new_cap())
+                    caps[-1].add(one)
                 else:
                     img = img + one
             if len(shutter) > 1:   # back where the view says it is (the guides and depth images are of that pose)
@@ -4294,8 +4302,13 @@ class Resident:
             trim_jit_tables(f"recording again {key[:4]}")   # a recording's trace grew the tables as the first did
             self._sig_diff(f"replay {key[:4]}")
         self._sig_note(f"replay {key[:4]}")
-        if cap is not None:
-            img = cap.result()
+        if caps is not None:
+            caps[-1] = caps[-1].result()
+            img = caps[0]
+            for one in caps[1:]:
+                img = img + one
+            if len(caps) > 1:
+                img = img / float(len(caps))
         elif repeats > 1:
             img = img / float(repeats)
         breakdown["replay_s"] = time.perf_counter() - t2

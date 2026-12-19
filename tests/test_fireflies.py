@@ -123,3 +123,12 @@ def test_pass_cap_intensity_only_matches_the_whole_film_and_black_stays_black(mi
     assert np.allclose(whole[..., [0, 1, 2, 6]], some[..., [0, 1, 2, 6]], rtol=1e-4, atol=1e-6)
     assert np.all(whole[:20] == 0.0)
     assert np.allclose(_cap(mi, x[:1]), x[0])                     # one pass: nothing to compare
+
+
+def test_pass_cap_lights_no_patch_around_a_firefly(mi):
+    x = _passes(k=4, seed=3)
+    x[1, 20:24, 20:24:3] *= 500.0     # a few fireflies in one corner
+    out, clean = _cap(mi, x)[..., 0], _passes(k=4, seed=3).mean(0)[..., 0]
+    gain = lambda part: out[part].mean() / clean[part].mean()
+    near, far = gain(np.s_[12:19, 12:32]), gain(np.s_[40:60, 60:90])
+    assert abs(near / far - 1) < 0.05     # a gain around them made that corner flash in a video

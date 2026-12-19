@@ -3,19 +3,19 @@
 A 256 spp frame is 16 replays of a 16 spp recording. Light that is there comes in every replay; a firefly (a path that met a lamp
 by chance) in one. Each pixel keeps its RANK brightest passes; a pass counts as real up to the RANK-th brightest found in the 3x3
 pixels around (9 K passes), above that it is scaled down to it, polarization state and colour kept. What was taken is light all the
-same, so it goes back as a smooth gain over the neighbourhood (a wide blur of the plain mean over one of the capped mean): the level
-stays, where a clamp darkens (Clamp Indirect 10: 11-18 % on GYEONGGI14_02). No pixel is mixed with its neighbours: edges and texture
-are the samples' own, the ordinary grain stays.
+same, so it goes back as one gain over the whole picture: the level stays, where a clamp darkens (Clamp Indirect 10: 11-18 % on
+GYEONGGI14_02). No pixel is mixed with its neighbours: edges and texture are the samples' own, the ordinary grain stays. (The gain
+was a blur 12 px wide at first: closer in a still, but in a video the patches around each frame's fireflies lit up and went out, as
+if a torch swept the room. 64 spp, dim: areas 6 px wide swung by 1.45 of 255 from frame to frame, 0.60 plainly averaged, 0.47 now.)
 
-GYEONGGI14_02, 512 x 384, 256 spp against 8192 spp, with RIS 16 (dots: 5x5-median outliers the reference has not): evening 510 -> 67,
-dim 2219 -> 121, normal 10625 -> 4085 (mostly grain); the mean within 0.5 % of the reference's."""
+GYEONGGI14_02, 512 x 384, 256 spp against 8192 spp, with RIS 16 (dots: 5x5-median outliers the reference has not): evening 510 -> 63,
+dim 2219 -> 123, normal 10625 -> 3936 (mostly grain); the mean within 1 % of the reference's. The price of one gain: a region that
+gets more of its light as fireflies than the rest stays a little dark, the rest a little bright (16 px blocks off by 1.9 of 255 in dim
+and 3.2 in normal, 2.1 and 3.6 plainly averaged; near-infrared 2.2 against 1.6)."""
 from __future__ import annotations
-
-import math
 
 RANK = 4
 GAIN_MAX = 2.0
-SIGMA_SHARE = 12.0 / 512.0   # the gain's blur, of the image's width
 
 
 def lane_groups(channels: int, intensity_only: bool = False) -> list[tuple[list[int], list[int]]] | None:
@@ -36,9 +36,10 @@ class PassCap:
     """``add`` each pass's film (a Dr.Jit tensor, H x W x C), then ``result``: their mean with the outliers capped. Memory: the sum
     and RANK - 1 passes, whatever the number of passes (above the pooled RANK-th value lie at most RANK - 1 of a pixel's own)."""
 
-    def __init__(self, mi, intensity_only: bool = False):
+    def __init__(self, mi, intensity_only: bool = False, reach: int = 1):
+        """``reach``: pixels around compared with (1: 3x3)."""
         import drjit as dr
-        self.mi, self.dr, self.intensity_only = mi, dr, intensity_only
+        self.mi, self.dr, self.intensity_only, self.reach = mi, dr, intensity_only, reach
         self.n, self.total, self.shape, self.groups = 0, None, None, None
 
     def _level(self, get, lanes):
@@ -71,23 +72,6 @@ class PassCap:
             self.top[g], self.kept[g] = new_top, new_kept
         dr.eval(self.total, self.top, self.kept)
 
-    def _blur(self, v, sigma: float):
-        dr, mi = self.dr, self.mi
-        H, W = self.shape[:2]
-        reach = int(math.ceil(3.0 * sigma))
-        weights = [math.exp(-0.5 * (k / sigma) ** 2) for k in range(-reach, reach + 1)]
-        norm = sum(weights)
-        index = dr.arange(mi.UInt32, H * W)
-        x, y = mi.Int32(index % W), mi.Int32(index // W)
-        for along_x in (True, False):
-            out = dr.zeros(mi.Float, H * W)
-            for k, w in zip(range(-reach, reach + 1), weights):
-                at = (y * W + dr.clip(x + k, 0, W - 1)) if along_x else (dr.clip(y + k, 0, H - 1) * W + x)
-                out = dr.fma(dr.gather(mi.Float, v, mi.UInt32(at)), w / norm, out)
-            dr.eval(out)
-            v = out
-        return v
-
     def result(self):
         dr, mi = self.dr, self.mi
         if self.n < 2 or not self.groups:
@@ -98,9 +82,10 @@ class PassCap:
         out = dr.copy(self.total.array) / float(self.n)
         dr.eval(out)
         for g, (chans, lanes) in enumerate(self.groups):
-            best = [dr.zeros(mi.Float, H * W) for _ in range(RANK)]   # the RANK brightest of the 9 pixels' passes
-            for dy in (-1, 0, 1):
-                for dx in (-1, 0, 1):
+            best = [dr.zeros(mi.Float, H * W) for _ in range(RANK)]   # the RANK brightest of the pixels' passes around
+            around = range(-self.reach, self.reach + 1)
+            for dy in around:
+                for dx in around:
                     at = mi.UInt32(dr.clip(y + dy, 0, H - 1) * W + dr.clip(x + dx, 0, W - 1))
                     for t in self.top[g]:
                         v = dr.gather(mi.Float, t, at)
@@ -112,11 +97,9 @@ class PassCap:
             capped = {c: plain[c] - sum(l * k[j] for l, k in zip(less, self.kept[g])) / float(self.n) for j, c in enumerate(chans)}
             level, level_capped = self._level(plain.__getitem__, lanes), self._level(capped.__getitem__, lanes)
             dr.eval(capped, level, level_capped)
-            sigma = max(1.0, SIGMA_SHARE * W)
-            # a pixel that is not finite would spread over the blur
-            ok = dr.isfinite(level) & dr.isfinite(level_capped)
-            a, b = (self._blur(dr.select(ok, v, 0.0), sigma) for v in (level, level_capped))
-            gain = dr.select(b > 0.0, dr.clip(a / dr.maximum(b, 1e-20), 1.0, GAIN_MAX), 1.0)
+            ok = dr.isfinite(level) & dr.isfinite(level_capped)   # one bad pixel would take the whole gain
+            before, after = (dr.sum(dr.select(ok, v, 0.0)) for v in (level, level_capped))
+            gain = dr.select(after > 0.0, dr.clip(before / dr.maximum(after, 1e-20), 1.0, GAIN_MAX), 1.0)
             for c in chans:
                 dr.scatter(out, capped[c] * gain, self.base + c)
         dr.eval(out)
