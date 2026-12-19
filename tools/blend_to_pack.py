@@ -1411,7 +1411,10 @@ def run_inside(cfg: dict) -> None:
             tint = value_of(base)
             tint_xml = ""
             if tint is not None and tint.a is None and min(tint.c[:3]) < 0.95:
-                tint_xml = f'{ind}  <rgb name="specular_transmittance" value="{rgb(tint.c)}" />\n'
+                # Cycles' Principled tints each crossing by the square root of the Base Color, so a pane (in and out) has the colour once
+                # (kernel/svm/closure.h, transmission_tint); a Glass BSDF by its Color itself (below). The plain colour here made
+                # BUNDANG11_08's blue lift (0.16 0.28 0.40) black and its windows 10 % darker
+                tint_xml = f'{ind}  <rgb name="specular_transmittance" value="{rgb(np.sqrt(np.clip(tint.c[:3], 0.0, 1.0)))}" />\n'
             if rv >= 0.15:
                 core = f'{ind}<bsdf type="roughdielectric">\n{ind}  <float name="int_ior" value="{f(ior, 4)}" />\n' \
                        f'{ind}  <float name="alpha" value="{f(rv ** 2)}" />\n{tint_xml}{ind}</bsdf>\n'
