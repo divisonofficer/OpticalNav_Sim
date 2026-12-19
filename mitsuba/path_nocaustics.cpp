@@ -1162,8 +1162,17 @@ public:
                 active_f &= (ds_f.pdf != 0.f);
                 if (dr::any_or<true>(active_f)) {
                     // hidden shapes do not block the flash (as in 'only')
-                    Mask occluded = (hidden_shapes.empty() && pass_shapes.empty())
-                        ? scene->ray_test(si.spawn_ray_to(ds_f.p), active_f) : shadow_blocked(si, ds_f, active_f);
+                    Mask occluded;
+                    /* The lamps' light sample went through the shadow loop: the flash's goes through it too. With
+                       shadow_blocked's own traces after that loop a polarized path whose lamp sample was traced lost its
+                       flash (OptiX; GYEONGGI14_02 dim, near-infrared median 0.003 instead of 0.062; unpolarized fine) */
+                    if (m_glass_nee || m_shadow_loop) {
+                        auto [blocked_f, T_f, through_f] = glass_shadow(si, ds_f, active_f);
+                        occluded = blocked_f;
+                        em_f = T_f * em_f;
+                    } else
+                        occluded = (hidden_shapes.empty() && pass_shapes.empty())
+                            ? scene->ray_test(si.spawn_ray_to(ds_f.p), active_f) : shadow_blocked(si, ds_f, active_f);
                     active_f &= !occluded;
                     Vector3f wo_f = si.to_local(ds_f.d);
                     auto [val_f_m, pdf_f] = bsdf->eval_pdf(bsdf_ctx, si_b, wo_f, active_f);
