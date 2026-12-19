@@ -698,7 +698,7 @@ PORTAL_MIN_AREA_M2 = 0.3
 # out (what it gives wins), and at least REFERENCE_MIN_SPP samples. All are runtime settings (rt_ inputs): switching is
 # no new kernel. glass_nee takes effect only on a server started with OPTICALNAV_GLASS_NEE=1 (compiled in).
 QUALITY_REFERENCE = {"caustics": True, "glass_nee": True, "far_albedo": False, "secondary_lod": False,
-                     "max_depth": 12, "rr_depth": 10}
+                     "max_depth": 12, "rr_depth": 10, "cap_passes": False}
 REFERENCE_MIN_SPP = 1024
 # a view's "temporal": {"stream": id}: OptiX's temporal denoiser, fed the stream's last output moved along the camera's
 # motion (render_views, Renderer._temporal). Streams kept (least recently used dropped): each holds its last output
@@ -727,7 +727,12 @@ SECONDARY_LOD = os.environ.get("OPTICALNAV_SECONDARY_LOD", "0") != "0"   # off: 
 # Resident.guide_images) for the OptiX denoiser, which then tells texture and edges from noise the same way in every
 # frame (without them a 16 spp frame's texture came out smeared differently from frame to frame).
 DENOISE_GUIDES = os.environ.get("OPTICALNAV_DENOISE_GUIDES", "1") != "0"
-RIS_CANDIDATES = int(os.environ.get("OPTICALNAV_RIS", "0"))   # off by default: on PH56 (sky-lit, lamps near walls) only 5-10% less noise
+# 16 since 2026-12-19: GYEONGGI14_02's lamp-lit frames a tenth to a third fewer dots, 32 gave little more (PH56: 5-10 % less noise).
+# MIS keeps the single draw's pmf: weighing with the candidates' (about 16 x) made BUNDANG11_08's day 9 % brighter (probably
+# its window panes: shadow rays pass them, other rays do not, so the two weights need not add up to one there). 0: compiled out
+RIS_CANDIDATES = int(os.environ.get("OPTICALNAV_RIS", "16"))
+# a frame's replays compared before they are averaged, fireflies capped (fireflies.PassCap); a view's "cap_passes": false: plain mean
+CAP_PASSES = os.environ.get("OPTICALNAV_CAP_PASSES", "1") != "0"
 FREEZE_DEBUG = os.environ.get("OPTICALNAV_FREEZE_DEBUG", "0") != "0"   # name what changed when a replay records
 # Settling (Resident._absorb) leaves the sky map alone: its first change after a recording records the render again
 # (Dr.Jit: 12 more opaque inputs, inside the envmap; 64 s on PH56, every load) while a robot or a dataset never changes
@@ -2453,6 +2458,7 @@ class Look:
     unpolarized: bool = False        # a polarized scene rendered without polarization (path_nocaustics unpolarized)
     ris: int = 0                     # light candidates per light sample (path_nocaustics ris); 0: RIS_CANDIDATES
     clamp_indirect: float = 0.0      # Cycles' Clamp Indirect on RGB (path_nocaustics clamp_indirect); 0: off
+    cap_passes: bool = CAP_PASSES    # fireflies found by comparing the frame's replays (fireflies.PassCap)
     glass_nee: bool = True           # light samples through thin glass (GLASS_NEE): off for this view when False
     secondary_lod: bool = True       # fewer noise octaves after the first vertex (SECONDARY_LOD): exact when False
     far_albedo: bool = True          # far surfaces' indirect light by albedo (FAR_ALBEDO): exact when False
@@ -4264,10 +4270,20 @@ class Resident:
             if len(shutter) > 1:
                 self._set_camera(shutter[0], width, height, hfov_deg, follow, look)
             img = self.frozen[key](*args, dr.opaque(mi.UInt32, (int(seed) * repeats) & 0xFFFFFFFF))  # replays (the seed wraps in 32 bits: a seed of 4e9 x 64 repeats overflowed), launching the kernels
+            # not over a moving exposure (a highlight that moves is in some passes only) nor on phasor sums (signed)
+            cap = None
+            if repeats > 1 and look.cap_passes and len(shutter) < 2 and dual is None and not look.phasor:
+                from .fireflies import PassCap
+                cap = PassCap(mi, bool(look.unpolarized))
+                cap.add(img)
             for i in range(1, repeats):  # same distribution as one render at spp x repeats
                 if len(shutter) > 1 and i % per_pose == 0:   # the camera where it is at this share of the exposure
                     self._set_camera(shutter[i // per_pose], width, height, hfov_deg, follow, look)
-                img = img + self.frozen[key](*args, dr.opaque(mi.UInt32, (int(seed) * repeats + i) & 0xFFFFFFFF))
+                one = self.frozen[key](*args, dr.opaque(mi.UInt32, (int(seed) * repeats + i) & 0xFFFFFFFF))
+                if cap is not None:
+                    cap.add(one)
+                else:
+                    img = img + one
             if len(shutter) > 1:   # back where the view says it is (the guides and depth images are of that pose)
                 self._set_camera(c2w, width, height, hfov_deg, follow, look)
         finally:
@@ -4278,7 +4294,9 @@ class Resident:
             trim_jit_tables(f"recording again {key[:4]}")   # a recording's trace grew the tables as the first did
             self._sig_diff(f"replay {key[:4]}")
         self._sig_note(f"replay {key[:4]}")
-        if repeats > 1:
+        if cap is not None:
+            img = cap.result()
+        elif repeats > 1:
             img = img / float(repeats)
         breakdown["replay_s"] = time.perf_counter() - t2
         breakdown["objects_s"] = self.__dict__.pop("objects_s", 0.0)   # pushed objects moved for this frame (set_objects)
@@ -5749,6 +5767,7 @@ class Renderer:
         # light samples through thin glass (GLASS_NEE): off unless a view asks ("quality": "reference" does), even on a server
         # started with OPTICALNAV_GLASS_NEE=1 (on for every view it added 4-8x noise at 16 spp on PH56)
         glass_nee = bool(view.get("glass_nee", False))
+        cap_passes = bool(view.get("cap_passes", CAP_PASSES))   # fireflies capped by comparing the replays (fireflies.py)
         secondary_lod = bool(view.get("secondary_lod", True))   # fewer noise octaves after the first vertex
         portal = float(view.get("portal", 0.0))
         if not 0.0 <= portal <= 0.9:
@@ -5910,7 +5929,7 @@ class Renderer:
                 mirrors, lamps, flash_scale, flash_pdf, flash_offset, max_depth, caustics, split, nir_range, rr_depth,
                 renderer, raster_aa, placed, moved, solid_filter, light_scale, ris, glass_nee, secondary_lod,
                 far_albedo, far_albedo_m, sun, shutter, blurs, portal, phasor, transient, nir_materials_on, max_radiance,
-                clamp_indirect)
+                clamp_indirect, cap_passes)
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None,
@@ -5928,7 +5947,7 @@ class Renderer:
                                                                         solid_filter, light_scale, ris, glass_nee,
                                                                         secondary_lod, far_albedo, far_albedo_m,
                                                                         sun, shutter, blurs, portal, phasor, transient, nir_materials_on, max_radiance,
-                                                                        clamp_indirect) = key
+                                                                        clamp_indirect, cap_passes) = key
         if renderer == "cycles":  # a Blender process, not a Mitsuba scene: nothing of the path tracer is loaded for it
             return self._cycles_start(key, cams, started - submitted)
         if only_resident and not any(k[0] == scan for k in self.cache):
@@ -5978,13 +5997,13 @@ class Renderer:
                 looks = {2: Look(hidden, lights, env, env_scale, env_rot, band=2, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
-                               light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, glass_nee=glass_nee, secondary_lod=secondary_lod,
+                               light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, cap_passes=cap_passes, glass_nee=glass_nee, secondary_lod=secondary_lod,
                                far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)}
             else:  # one band per render
                 looks = {b: Look(hidden, lights, env, env_scale, env_rot, band=b, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
-                               light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, glass_nee=glass_nee, secondary_lod=secondary_lod,
+                               light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, cap_passes=cap_passes, glass_nee=glass_nee, secondary_lod=secondary_lod,
                                far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)
                          for b in {"rgb": (0,), "nir": (1,), "both": (0, 1)}[bands]}
             if renderer in ("raster", "solid"):  # the rasterized preview (raster.py): drawn here, one image a view
