@@ -644,7 +644,8 @@ class RobotSession:
         flash do not decide it."""
         if template is not None and template.get("scan") == self.scene:
             for k in LOOK:
-                if k in template:
+                # an editor that set neither sends 0 ("the scene's own"): the sensor's own stands (a NIR camera's max_depth 10, rr_depth 2)
+                if k in template and not (k in ("max_depth", "rr_depth") and not template[k]):
                     view[k] = template[k]
         if emitter is not None:
             for k in ("flash_band", "flash_offset", "flash_scale"):

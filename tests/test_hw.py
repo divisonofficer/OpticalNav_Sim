@@ -823,6 +823,10 @@ def test_robot_routes_sensors_and_commands():
     session.polar_policy = "split"
     session.modes = ["polar"]
     assert session._sensor_view({"scan": "scene"}, {"scan": "scene", "mode": "polar"})[0]["mode"] == "polar"
+    # an editor that set no path length or roulette sends 0: the camera's own stand; one that did wins
+    own = {"scan": "scene", "max_depth": 10, "rr_depth": 2}
+    assert [session._sensor_view(dict(own), {"scan": "scene", "max_depth": 0, "rr_depth": 0})[0][k] for k in ("max_depth", "rr_depth")] == [10, 2]
+    assert [session._sensor_view(dict(own), {"scan": "scene", "max_depth": 4, "rr_depth": 5})[0][k] for k in ("max_depth", "rr_depth")] == [4, 5]
     other, _ = session._sensor_view({"scan": "scene", "variant": "base"}, {"scan": "elsewhere", "variant": "perturbed"})
     assert other["variant"] == "base"                                      # the editor shows another scene: not its look
 

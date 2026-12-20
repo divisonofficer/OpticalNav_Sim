@@ -218,7 +218,9 @@ class CameraSpec(Sensor):
         if self.nir_depth and (self.sensor.band != "rgb" or isinstance(self, PrismCameraSpec)):
             # far_albedo off: the server's far-surface shortcut (the shape's albedo from the second bounce, 1-10 m) leaves out most of the
             # NIR, which comes by long indirect paths: PH64 wall, NIR 20 % low with it (mean 0.796 of the exact), 2 % low without
-            options = {"far_albedo": False, **options}
+            # rr_depth 2: Russian roulette from the second bounce (the server's 5 otherwise), the same mean in about half the time for 2-6 %
+            # more noise. GYEONGGI14_02, moving, 256 spp denoised, NIR error of 255 by day: 7.4 in 1.67 s, 7.8 in 0.91 s with it
+            options = {"far_albedo": False, "rr_depth": 2, **options}
             if "max_depth" not in options:
                 options = dict(options, max_depth=int(self.nir_depth))
         return options

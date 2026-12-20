@@ -148,6 +148,9 @@ def test_plain_cameras_ask_for_the_unpolarized_render_and_nir_cameras_for_exact_
         seen[key] = cam.spec.request(world, cam)["view"]
     assert [seen[k]["mode"] for k in ("rgb", "polar", "nir", "jai")] == ["rgb", "polar", "rgb", "rgb"]
     assert "far_albedo" not in seen["rgb"] and seen["nir"]["far_albedo"] is False and seen["jai"]["far_albedo"] is False
+    assert "rr_depth" not in seen["rgb"] and seen["nir"]["rr_depth"] == 2 and seen["jai"]["rr_depth"] == 2      # half the time, the same mean
+    cam = world.spawn(config.CAMERAS["jai_fs3200d"](), attach_to=base, mount=mount)
+    assert cam.spec.request(world, cam, rr_depth=5)["view"]["rr_depth"] == 5                 # the call's own wins
     cam = world.spawn(config.CAMERAS["lucid_tri032s"](), attach_to=base, mount=mount)
     assert cam.spec.request(world, cam, mode="polar")["view"]["mode"] == "polar"             # the call's own wins
 
