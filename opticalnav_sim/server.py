@@ -768,6 +768,7 @@ DENOISE_GUIDES = os.environ.get("OPTICALNAV_DENOISE_GUIDES", "1") != "0"
 # host and back for each band, 12.8 of a 4 spp frame's 46 ms at 512 x 384 against 3.9 on the GPU, the same pictures. 0: as before.
 DENOISE_GPU = os.environ.get("OPTICALNAV_DENOISE_GPU", "1") != "0"
 JAI_GPU = os.environ.get("OPTICALNAV_JAI_GPU", "1") != "0"   # a view's JAI Fusion "camera" developed on the GPU (hw.jai_gpu); 0: hw.jai_picture on the host, 300 ms
+FLIR_GPU = os.environ.get("OPTICALNAV_FLIR_GPU", "1") != "0"   # a mosaic view's polarization camera developed on the GPU (hw.flir_gpu); 0: on the host, 40 ms
 # 16 since 2026-12-19: GYEONGGI14_02's lamp-lit frames a tenth to a third fewer dots, 32 gave little more (PH56: 5-10 % less noise).
 # MIS keeps the single draw's pmf: weighing with the candidates' (about 16 x) made BUNDANG11_08's day 9 % brighter (probably
 # its window panes: shadow rays pass them, other rays do not, so the two weights need not add up to one there). 0: compiled out
@@ -6218,10 +6219,12 @@ class Renderer:
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None,
-               only_resident: bool = False, aov: bool = False, jai: tuple | None = None, half: bool = False):
+               only_resident: bool = False, aov: bool = False, jai: tuple | None = None, half: bool = False,
+               flir: dict | None = None):
         """Main-thread half one: queue the views on the GPU. Returns the second half (see submit_pipelined).
         ``jai``: (JaiPictures, seed) of a single view's camera (_jai_behind): its picture is queued behind the denoiser (out["jai"]).
         ``half``: a polarized view's images may come as float16 (nothing but the reply reads them).
+        ``flir``: how a mosaic view's polarization camera takes it (_flir_behind), queued behind the denoiser too (out["developed"]).
         ``hfovs``: each camera's field of view (several cameras in one batch call); default the key's.
         ``only_resident``: render only if the scene is loaded now (checked here, on the thread that loads and evicts, so
         no request queued before this one can have swapped it unseen): a viewer asks so, and never takes the GPU back."""
@@ -6303,7 +6306,7 @@ class Renderer:
             if self.kernel_history:
                 self.dr.kernel_history()  # discard kernels launched before this call
             t0 = time.perf_counter()
-            denoised, jai_picture, unpack_stokes = False, None, None
+            denoised, jai_picture, unpack_stokes, flir_picture = False, None, None, None
             mosaic = polar_paths.startswith("mosaic")
             if len(cams) == 1:  # the pipelined path
                 # a two-pass frame (active = passive + flash, a linear Stokes sum) is one "active" render call
@@ -6357,6 +6360,8 @@ class Renderer:
                     t_clean = time.perf_counter()
                     flat, unpack_stokes = self._denoise_gpu_mosaic(only[0][0], guide, cams[0], bands) if mosaic \
                         else self._denoise_gpu_stokes(only[0][0], guide, cams[0], bands, half)
+                    if mosaic and flir is not None and bands != "nir":
+                        flir_picture = self._develop_flir(flir, flat, int(height), int(width), float(hfov))
                     split_ = {**only[0][1], "guides_s": t_clean - t_guides, "clean_s": time.perf_counter() - t_clean}
                     handles = {0: [(flat if self.readback is None else self.readback.start(flat, (self.dr.width(flat),)), split_)]}
                     denoised = True
@@ -6427,6 +6432,8 @@ class Renderer:
                      "material": np.array(ids[1], dtype=np.int32).reshape(int(height), int(width))} for g, ids in aovs]
                 jai_out = None if jai_picture is None else jai_picture[1](
                     jai_picture[0].result() if hasattr(jai_picture[0], "result") else np.array(jai_picture[0], dtype=np.float32))
+                flir_out = None if flir_picture is None else flir_picture[1](
+                    flir_picture[0].result() if hasattr(flir_picture[0], "result") else np.array(flir_picture[0], dtype=np.float32))
                 render_s = launch_s + time.perf_counter() - t1
 
             def assemble():
@@ -6464,6 +6471,8 @@ class Renderer:
                         out.update({name: np.ascontiguousarray(taken[k]) for name, k in (("mosaic", "s0"), ("nir_mosaic", "nir_s0")) if taken[k] is not None})
                 if jai_out is not None:
                     outs[0]["jai"] = jai_out
+                if flir_out is not None:
+                    outs[0]["developed"] = flir_out
                 for out, z in zip(outs, depth_maps or []):
                     out["depth"] = z
                 for out, a in zip(outs, aov_maps or []):
@@ -6798,6 +6807,8 @@ class Renderer:
         if spec.sensor.band == "nir":   # a near-infrared camera: the view's NIR lane (rendered with "bands": "nir" or "both")
             from .hw.sim import nir_as_stokes
             out = {k: v for k, v in nir_as_stokes(out).items() if k != "radiance"}
+        if out.get("developed") is not None:   # made behind the render already (_start, _develop_flir)
+            return dict(out["developed"])
         mosaic = out.get("mosaic")   # "polar_paths": "mosaic": the light behind each pixel's polarizer already
         if mosaic is not None and not spec.polarized:
             raise ValueError(f'"polar_paths": "mosaic" is a polarization sensor\'s light, {spec.model} has none')
@@ -6897,6 +6908,55 @@ class Renderer:
         if "_jai_gpu" not in self.__dict__:
             self._jai_gpu = JaiGpu(self.mi, static_cache)
         return self._jai_gpu
+
+    def _flir_behind(self, view: dict) -> dict | None:
+        """How a mosaic view's polarization camera takes it, as _camera_image reads the same options, when its picture can be made right
+        behind the denoiser (hw.flir_gpu); None: there, from the finished reply."""
+        import dataclasses
+        from .hw.flir_gpu import FlirGpu
+        cam = view.get("camera")
+        cam = {"model": cam} if isinstance(cam, str) else cam
+        if not (FLIR_GPU and self.freeze and isinstance(cam, dict)) or not str(view.get("polar_paths", "")).startswith("mosaic") \
+                or cam.get("isp_exposure", "fixed") == "auto":
+            return None
+        spec = self.camera_spec(cam)
+        cfg = spec.processing() if getattr(spec, "polarized", False) else None
+        if cfg is None or cfg.tone != "srgb":
+            return None
+        cfg = dataclasses.replace(cfg, exposure=float(cam.get("isp_gain", 1.0)))
+        if not FlirGpu.supports(spec, cfg):
+            return None
+        seconds, options = cam.get("exposure_s"), {}
+        if seconds and cam.get("auto_gain"):
+            options["limits"] = {"exposure_limits": (float(seconds), float(seconds))}
+        elif seconds:
+            options["setting"] = (float(seconds), 0.0)
+        return {"spec": spec, "cfg": cfg, "gain_db": float(cam.get("gain_db", 0.0)), "noise": bool(cam.get("noise", True)),
+                "seed": int(cam.get("seed", view.get("seed", 0))), "binning": float(cam.get("binning", 1.0)), **options}
+
+    def _develop_flir(self, plan: dict, planes, h: int, w: int, hfov_deg: float) -> tuple:
+        """Queue a polarization camera's picture of a denoised mosaic still on the GPU (``planes``: R, G, B one after the other)."""
+        import drjit as dr
+        from .hw import sensor
+        from .hw.flir_gpu import FlirGpu
+        from .hw.optics import Intrinsics
+        mi = self.mi
+        if "_flir_gpu" not in self.__dict__:
+            self._flir_gpu, self._flir_tables = FlirGpu(mi, static_cache), {}
+        options = dict(plan)
+        spec, cfg = options.pop("spec"), options.pop("cfg")
+        key = (h, w, round(hfov_deg, 6), float(spec.lens.falloff), spec.sensor.cfa)
+        if key not in self._flir_tables:
+            fx = (w / 2) / math.tan(math.radians(hfov_deg) / 2)
+            fall = sensor.vignetting(Intrinsics(w, h, fx, fx, (w - 1) / 2, (h - 1) / 2), spec.lens.falloff)
+            colour = sensor.mosaic(spec.sensor.cfa, h, w, spec.sensor.polarizer_deg)[0]
+            if len(self._flir_tables) > 8:
+                self._flir_tables.clear()
+            self._flir_tables[key] = (mi.Float(np.ascontiguousarray(fall, np.float32).ravel()),
+                                      mi.UInt32((colour * (h * w) + np.arange(h * w).reshape(h, w)).astype(np.uint32).ravel()))
+        fall, at = self._flir_tables[key]
+        got, unpack = self._flir_gpu.queue(spec, cfg, dr.gather(mi.Float, planes, at), fall, h, w, **options)
+        return (got if self.readback is None else self.readback.start(got, (dr.width(got),))), unpack
 
     @staticmethod
     def _half_reply(view: dict, dtype) -> bool:
@@ -7011,7 +7071,8 @@ class Renderer:
                                                   any(bool(v.get("resident_only")) for v in views[i:j]),
                                                   any(bool(v.get("aov")) for v in views[i:j]),
                                                   self._jai_behind(views[i]) if j == i + 1 else None,
-                                                  j == i + 1 and self._half_reply(views[i], dtype)).result()
+                                                  j == i + 1 and self._half_reply(views[i], dtype),
+                                                  self._flir_behind(views[i]) if j == i + 1 else None).result()
             outs, kernels, render_s, denoise_s = done() if callable(done) else done  # (see _start: assemble)
             self._keep_last(key, checked[i][1], outs[0] if outs else None, views[i])
             t0 = time.perf_counter()

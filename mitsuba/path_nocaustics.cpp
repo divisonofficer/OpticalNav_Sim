@@ -109,6 +109,10 @@ public:
            glass before it) only; from there on its light's intensity, by the unpolarized path. What is left out is the polarization
            of the light that reaches that vertex from other surfaces (lamps are unpolarized, and a diffuse surface keeps none of it). */
         m_polar_first = props.get<bool>("polar_first", false);
+        /* polar_keep: "rough" here is what takes polarization away, not what scatters: a vertex counts as the first one when its Mueller
+           matrix passes on less than this share of the polarization that reaches it (the matrix without its first column, over its
+           (0, 0) entry). Brushed metal is rough and passes all of it: cut there, a counter's steel lost 0.19 of its 0.45. */
+        m_polar_keep = props.get<ScalarFloat>("polar_keep", .5f);
         /* stokes_rows (polarized variants): the rows of a path's Mueller matrix it carries. The lights are unpolarized, so the picture is the
            matrix's first column and each of its entries needs its own row alone: 3 gives S0, S1 and S2 exactly (S3 is left 0), 0 or 4 all.
            analyzer_deg: one row, the response of a linear polarizer at that angle from the image's x axis (reference axis analyzer_up),
@@ -1009,6 +1013,7 @@ public:
             Bool rough_seen;
             Bool prev_caustic;
             Bool glass_chain;   // glass_nee: glass transmissions only since the last rough bounce
+            Bool settled;       // polar_first: a vertex that takes polarization away has been passed
             Float primary_dist; // far_albedo: the path's length to its first rough vertex
             Float dist;         // phasor_freqs: the path's length to its last vertex
             Point3f pos;        // phasor_freqs: that vertex (the ray's origin at first)
@@ -1018,7 +1023,7 @@ public:
 
             DRJIT_STRUCT(LoopState, ray, pi, throughput, result, eta, depth, \
                 valid_ray, prev_si, prev_bsdf_pdf, prev_bsdf_delta,
-                prev_nondiffuse, rough_seen, prev_caustic, glass_chain, primary_dist, dist, pos, ph, active, sampler)
+                prev_nondiffuse, rough_seen, prev_caustic, glass_chain, settled, primary_dist, dist, pos, ph, active, sampler)
         } ls = {
             ray,
             pi,
@@ -1034,6 +1039,7 @@ public:
             /* rough_seen   = */ Bool(false),
             /* prev_caustic = */ Bool(false),
             /* glass_chain  = */ Bool(false),
+            /* settled      = */ Bool(false),
             /* primary_dist = */ Float(0.f),
             /* dist = */ Float(0.f),
             /* pos = */ ray.o,
@@ -1099,8 +1105,8 @@ public:
         }
 
         dr::tie(ls) = dr::while_loop(dr::make_tuple(ls),
-            [stop = to != nullptr](const LoopState& ls) { return stop ? Bool(ls.active && !ls.rough_seen) : ls.active; },
-            [this, scene, bsdf_ctx, assist_emitter, &hidden_shapes, &shadow_blocked, &glass_shadow, &pass_shapes,
+            [stop = to != nullptr](const LoopState& ls) { return stop ? Bool(ls.active && !ls.settled) : ls.active; },
+            [this, scene, bsdf_ctx, assist_emitter, to, &hidden_shapes, &shadow_blocked, &glass_shadow, &pass_shapes,
              &is_hidden, &is_assist, &is_spec_hidden, &spec_shapes, &assist_shapes](LoopState& ls) {
 
             /* dr::while_loop implicitly masks all code in the loop using the
@@ -1453,6 +1459,19 @@ public:
                 (pdf_class > m_specular_pdf_threshold);
             dr::masked(ls.prev_caustic, moved) = near_specular && ls.rough_seen;
             ls.rough_seen |= moved && !near_specular;
+            if constexpr (is_polarized_v<S>) {
+                if (to) {   // polar_first: how much of the polarization that comes in goes on to the camera
+                    Float passed = 0.f;
+                    for (size_t l = 0; l < dr::size_v<UnpolarizedSpectrum>; ++l) {
+                        Float sum = 0.f;
+                        for (size_t i = 0; i < 4; ++i)
+                            for (size_t j = 1; j < 4; ++j)
+                                sum = dr::fmadd(bsdf_weight.entry(i, j)[l], bsdf_weight.entry(i, j)[l], sum);
+                        passed = dr::maximum(passed, sum - dr::square(m_polar_keep * bsdf_weight.entry(0, 0)[l]));
+                    }
+                    ls.settled |= moved && !near_specular && passed <= 0.f;
+                }
+            }
 
             // -------------------- Stopping criterion ---------------------
 
@@ -1664,6 +1683,7 @@ public:
     ScalarFloat m_max_radiance;
     bool m_unpolarized;
     bool m_polar_first = false;
+    ScalarFloat m_polar_keep = .5f;
     int m_stokes_rows = 0;
     bool m_analyzer = false;
     ScalarFloat m_analyzer_deg = 0.f;

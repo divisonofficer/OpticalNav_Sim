@@ -88,3 +88,26 @@ def test_roulette_before_the_first_rough_surface_loses_no_light(mi, options):
     full, cheap = _stokes(mi, scene, 1, rr_depth=1), _stokes(mi, scene, 1, rr_depth=1, **options)
     assert cheap[:, :, 0].mean() == pytest.approx(full[:, :, 0].mean(), rel=0.005)
     assert np.isfinite(cheap).all()
+
+
+def test_rough_metal_does_not_end_the_polarized_part(mi):
+    """Brushed steel that shows a shiny floor: it scatters light and keeps its polarization. Cut at the first rough surface, whatever
+    it is (polar_keep without a limit), the steel's degree of polarization came out wrong by a quarter of itself."""
+    T = mi.ScalarTransform4f
+    rgb = lambda v: {"type": "rgb", "value": v}
+    scene = mi.load_dict({
+        "type": "scene",
+        "floor": {"type": "rectangle", "to_world": T().rotate([1, 0, 0], -90).scale(4),
+                  "bsdf": {"type": "pplastic", "alpha": 0.1, "diffuse_reflectance": rgb([.15, .12, .1])}},
+        "steel": {"type": "sphere", "center": [0, 0.9, 0], "radius": 0.9, "bsdf": {"type": "roughconductor", "material": "Cr", "alpha": 0.2}},
+        "flash": {"type": "rectangle", "to_world": T().look_at(origin=[0, 1.9, 4.4], target=[0, .6, 0], up=[0, 1, 0]).scale(.3),
+                  "emitter": {"type": "area", "radiance": rgb(20.)}},
+        "sky": {"type": "constant", "radiance": rgb(0.3)},
+        "sensor": {"type": "perspective", "fov": 22, "to_world": T().look_at(origin=[0, 1.5, 4.3], target=[0, .75, 0], up=[0, 1, 0]),
+                   "film": {"type": "hdrfilm", "width": 96, "height": 72, "rfilter": {"type": "box"}}}})
+    dolp = lambda s: np.hypot(s[:, :, 1], s[:, :, 2]) / np.maximum(s[:, :, 0], 1e-9)
+    full, again, first, blunt = (dolp(_stokes(mi, scene, k, **o)) for k, o in ((1, {}), (2, {}), (3, {"polar_first": True}), (4, {"polar_first": True, "polar_keep": 1e9})))
+    on = np.s_[2:7, 3:9]                                                         # the sphere
+    error = lambda d: np.abs(d - full)[on].mean()
+    assert full[on].mean() > 0.04 and error(first) < error(again) + 0.005
+    assert error(blunt) > 2 * error(first)
