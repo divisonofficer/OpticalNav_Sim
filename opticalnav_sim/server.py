@@ -6452,13 +6452,17 @@ class Renderer:
         (default) is the camera's settled auto exposure (time up to 30 ms, then gain up to 24 dB), so dim light is darker
         and noisier. The ISP maps the raw to 8 bits with a fixed gain (``isp_gain``, 1: saturation is white) unless
         ``isp_exposure`` is "auto" (the 99th percentile to white, as a phone would). The reply adds "exposure": [seconds,
-        gain dB]. Noise follows the view's seed."""
+        gain dB]. Noise follows the view's seed.
+
+        A two-sensor JAI Fusion ("jai_fs1600d", "jai_fs3200d") takes a view rendered with "mode": "rgb", "bands": "both": see _prism_image."""
         from types import SimpleNamespace
         from .hw import cameras, isp, sensor
         from .hw.optics import Intrinsics
         cam = view["camera"]
         cam = {"model": cam} if isinstance(cam, str) else (dict(cam) if isinstance(cam, dict) else {})
         spec = Renderer.camera_spec(cam)
+        if hasattr(spec, "nir_sensor"):
+            return Renderer._prism_image(view, cam, out)
         if spec.sensor.band == "nir":   # a near-infrared camera: the view's NIR lane (rendered with "bands": "nir" or "both")
             from .hw.sim import nir_as_stokes
             out = {k: v for k, v in nir_as_stokes(out).items() if k != "radiance"}
@@ -6502,6 +6506,30 @@ class Renderer:
         if img.dtype != np.uint8:
             img = (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)
         return {"rgb": img, "exposure": np.array([raw.exposure_s, raw.gain_db], np.float32)}
+
+    @staticmethod
+    def _prism_image(view: dict, cam: dict, out: dict) -> dict[str, np.ndarray]:
+        """A view's "camera" that is a JAI Fusion: both channels as the camera puts them out (hw.jai_picture), each at its own auto exposure.
+        "rgb" (uint8, gamma and black level in), "nir_camera" (uint8, the same of the near-infrared sensor), "nir_linear" (float32 0..1, before
+        gamma, the black level off: for a policy that tone-maps near-infrared itself), "exposure" and "nir_exposure" ([seconds, gain dB]). The
+        reply's "radiance" and "nir" stay the render's light. Options: "gamma" (0.45), "black_level" (a share of the range, 16/1023 assumed),
+        "max_exposure_s" (0.03), "max_gain_db" (24), "exposure_s" (that time, auto gain), "noise", "seed", "unit"."""
+        from .hw.jai_picture import JaiPictures
+        if out.get("radiance") is None or out.get("nir") is None:
+            raise ValueError('"camera": a JAI Fusion needs the view in "mode": "rgb" with "bands": "both"')
+        if cam.get("lens"):
+            raise ValueError('"camera": {"lens"} is not made for a JAI Fusion yet')
+        gamma, top_s, top_db = float(cam.get("gamma", 0.45)), float(cam.get("max_exposure_s", 0.03)), float(cam.get("max_gain_db", 24.0))
+        black = cam.get("black_level")
+        if not 0.45 <= gamma <= 1.0 or not 1e-4 <= top_s <= 8.0 or not 0.0 <= top_db <= 24.0 or (black is not None and not 0.0 <= float(black) <= 0.25):
+            raise ValueError('a JAI Fusion: "gamma" 0.45..1, "max_exposure_s" 0.0001..8, "max_gain_db" 0..24, "black_level" 0..0.25')
+        fixed = cam.get("exposure_s")
+        limits = {"exposure_limits": (float(fixed), float(fixed)) if fixed else (1.0e-4, top_s), "gain_limits": (0.0, top_db)}
+        camera = JaiPictures(cam["model"], exposure=limits, nir_exposure=limits, black_level=None if black is None else float(black), gamma=gamma,
+                             noise=bool(cam.get("noise", True)), unit=int(cam.get("unit", 0)))
+        got = camera(np.asarray(out["radiance"])[..., :3], np.asarray(out["nir"]), seed=int(cam.get("seed", view.get("seed", 0))))
+        told = {k: np.array([v["exposure_ms"] / 1e3, v["gain_db"]], np.float32) for k, v in got["exposure"].items()}
+        return {"rgb": got["rgb"], "nir_camera": got["nir"], "nir_linear": got["nir_linear"], "exposure": told["rgb"], "nir_exposure": told["nir"]}
 
     # the outputs _finish handles itself (converted, left out on request, or internal); everything else passes through
     FINISHED_KEYS = frozenset({"rgb_src", "s0", "s1", "s2", "s3", "radiance", "nir", "nir_s0", "nir_s1", "nir_s2", "nir_s3",

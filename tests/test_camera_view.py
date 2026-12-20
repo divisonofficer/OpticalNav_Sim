@@ -180,3 +180,29 @@ def test_intensity_lanes_with_and_without_phasor_channels():
     film = np.arange(4 * 5 * 25, dtype=np.float32).reshape(4, 5, 25)       # 20 + 2 * 2 + 1
     got = phased.intensity_lanes(film)
     assert got.shape == (4, 5, 9) and np.array_equal(got[..., 4:], film[..., 20:])
+
+
+def test_a_jai_fusion_gives_both_channels_and_leaves_the_light():
+    rad, nir = room(0.02), room(0.01)[..., 0]
+    out = {"radiance": rad, "nir": nir}
+    got = Renderer._camera_image({"camera": "jai_fs1600d", "seed": 5}, out)
+    assert got["rgb"].shape == (96, 128, 3) and got["rgb"].dtype == np.uint8 and got["nir_camera"].shape == (96, 128)
+    assert got["nir_linear"].dtype == np.float32 and 0.0 < got["nir_linear"].mean() < 1.0
+    assert "nir" not in got and "radiance" not in got                                   # the render's own stay in the reply
+    assert np.corrcoef(got["nir_linear"].ravel(), nir.ravel())[0, 1] > 0.9
+    again = Renderer._camera_image({"camera": {"model": "jai_fs1600d"}, "seed": 5}, out)
+    assert np.array_equal(got["rgb"], again["rgb"]) and np.array_equal(got["nir_linear"], again["nir_linear"])
+
+
+def test_a_jai_fusions_settings():
+    out = {"radiance": np.zeros((48, 64, 3), np.float32), "nir": np.zeros((48, 64), np.float32)}
+    take = lambda **cam: Renderer._camera_image({"camera": {"model": "jai_fs1600d", **cam}, "seed": 1}, out)
+    assert take()["exposure"].tolist() == pytest.approx([0.03, 24.0]) and 30 < take()["rgb"].mean() < 50      # the black level, in the dark
+    assert take(black_level=0.0)["rgb"].mean() < 15
+    assert take(max_exposure_s=0.01, max_gain_db=12)["nir_exposure"].tolist() == pytest.approx([0.01, 12.0])
+    assert take(exposure_s=0.005)["exposure"][0] == pytest.approx(0.005)
+    for bad in (dict(gamma=2.2), dict(max_gain_db=48), dict(black_level=1.0), dict(lens=True)):
+        with pytest.raises(ValueError):
+            take(**bad)
+    with pytest.raises(ValueError, match="both"):
+        Renderer._camera_image({"camera": "jai_fs1600d"}, {"radiance": room(1.0)})

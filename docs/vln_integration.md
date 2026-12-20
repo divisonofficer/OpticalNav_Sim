@@ -102,6 +102,10 @@ img = out["radiance"]                        # float, H x W x 3, 선형 RGB
 - **조명 실험에는 `"camera": true`와 `"denoise": true`를 함께 쓰세요.** 기본 `rgb`(미리보기)는 프레임마다 상위 0.5% 밝기를 흰색에 맞춥니다. 그래서 dim이나 outage_night도 normal과 평균 밝기가 거의 같고 잡음도 없어, 조명 차이가 지워집니다.
   - 켜는 법: view에 `"camera": true`를 넣으면 `rgb`를 로봇 카메라 모델로 만듭니다. 세부 설정은 모델 이름 `"LucidTRI032S"`이나 `{"model", "exposure_s", "gain_db", "noise", "seed", "isp_exposure", "isp_gain", "motion", "previous_exposure_s"}`로 줍니다.
   - 응답: `exposure` = [초, dB]가 붙습니다. 한 장에 약 50 ms가 더 걸립니다.
+- **JAI Fusion(RGB + NIR 프리즘 카메라)**: `"camera": "jai_fs1600d"` 또는 `"jai_fs3200d"`에 `"mode": "rgb", "bands": "both"`를 함께 넣습니다. 서버가 센서 원본 크기에서 노출, 잡음, 게인, 10비트 변환, 베이어 보간, 감마, 블랙레벨을 적용한 뒤 요청한 크기로 줄입니다.
+  - 응답: `rgb`(uint8, 카메라 출력), `nir_camera`(uint8, NIR 카메라 출력), `nir_linear`(float32 0~1, 감마 전, 블랙레벨 제거), `exposure`와 `nir_exposure`([초, dB]). `radiance`와 `nir`은 렌더한 빛 그대로입니다.
+  - NIR을 직접 톤매핑하는 모델(NIRNav의 `nir_tonemap`)에는 `nir` 대신 `nir_linear`를 넣으세요. `nir_camera`에는 감마가 이미 들어 있습니다.
+  - 설정: `{"model": "jai_fs1600d", "gamma": 0.45, "black_level": 16/1023, "max_exposure_s": 0.03, "max_gain_db": 24, "noise": true}`. 게인과 감마 범위는 데이터시트 값, 블랙레벨과 노출 상한은 가정값입니다.
 - **잡음 모델**은 EMVA 1288 표준의 선형 카메라 모델입니다. 순서는 디노이즈된 렌더 → 센서 → ISP입니다.
   - 렌더러의 샘플링 잡음은 실제 빛이 아니므로 먼저 디노이저로 지웁니다. 그 평균 위에 카메라 잡음을 그립니다.
   - 픽셀별 계산:

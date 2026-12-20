@@ -57,7 +57,7 @@ def test_nir_as_stokes_filters_only_when_asked():
 @pytest.fixture(scope="module")
 def mi():
     mitsuba = pytest.importorskip("mitsuba")
-    if "cuda_rgbn_polarized" not in mitsuba.variants():
+    if not hasattr(mitsuba, "variants") or "cuda_rgbn_polarized" not in mitsuba.variants():   # (a bare package without its build)
         pytest.skip("no cuda_rgbn_polarized variant in this Mitsuba")
     mitsuba.set_variant("cuda_rgbn_polarized")
     try:
