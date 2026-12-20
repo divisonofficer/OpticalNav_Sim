@@ -1,0 +1,394 @@
+--- a/include/mitsuba/render/scene_ir.h
++++ b/include/mitsuba/render/scene_ir.h
+@@ -152,6 +152,11 @@
+ 
+     /// Per instance id: 1 for an ``instancer`` copy, and its transforms (24 floats: to_world, to_object, row-major 3x4).
+     std::vector<uint32_t> id_flat{ 0u };
++
++    /// Per ``Instance`` shape (its ShapeIR::ctx): its first instance id, its first entry in \ref instances, how many entries one of its
++    /// copies has, and its number of copies.
++    struct InstanceRange { const void *ctx; uint32_t id; uint32_t first; uint32_t blases; uint32_t copies; };
++    std::vector<InstanceRange> ranges;
+     std::vector<float> id_rows = std::vector<float>(24, 0.f);
+ };
+ 
+@@ -175,6 +180,10 @@
+      *    every BLAS of its referenced ShapeGroup.
+      */
+     static SceneIR build(Scene<Float, Spectrum> *scene);
++
++    /// The same without step 3 (no \ref SceneIR::instances and id tables): what a
++    /// rebuild needs when the instances are where they were.
++    static SceneIR build_geometry(Scene<Float, Spectrum> *scene);
+ };
+ 
+ MI_EXTERN_STRUCT(SceneIRBuilder)
+--- a/src/render/scene_ir.cpp
++++ b/src/render/scene_ir.cpp
+@@ -8,8 +8,40 @@
+ 
+ NAMESPACE_BEGIN(mitsuba)
+ 
++void scene_ir_rows(const float *tw, float *out) {
++    // row-major 3x4 to_world (tw is column-major: tw[col*3 + row]) and its affine inverse
++    double R[3][3], t[3], Ri[3][3];
++    for (int r = 0; r < 3; ++r) {
++        for (int c = 0; c < 3; ++c)
++            R[r][c] = tw[c * 3 + r];
++        t[r] = tw[9 + r];
++    }
++    double det = R[0][0] * (R[1][1] * R[2][2] - R[1][2] * R[2][1]) - R[0][1] * (R[1][0] * R[2][2] - R[1][2] * R[2][0])
++               + R[0][2] * (R[1][0] * R[2][1] - R[1][1] * R[2][0]);
++    double id_ = det != 0.0 ? 1.0 / det : 0.0;
++    Ri[0][0] = (R[1][1] * R[2][2] - R[1][2] * R[2][1]) * id_;
++    Ri[0][1] = (R[0][2] * R[2][1] - R[0][1] * R[2][2]) * id_;
++    Ri[0][2] = (R[0][1] * R[1][2] - R[0][2] * R[1][1]) * id_;
++    Ri[1][0] = (R[1][2] * R[2][0] - R[1][0] * R[2][2]) * id_;
++    Ri[1][1] = (R[0][0] * R[2][2] - R[0][2] * R[2][0]) * id_;
++    Ri[1][2] = (R[0][2] * R[1][0] - R[0][0] * R[1][2]) * id_;
++    Ri[2][0] = (R[1][0] * R[2][1] - R[1][1] * R[2][0]) * id_;
++    Ri[2][1] = (R[0][1] * R[2][0] - R[0][0] * R[2][1]) * id_;
++    Ri[2][2] = (R[0][0] * R[1][1] - R[0][1] * R[1][0]) * id_;
++    for (int r = 0; r < 3; ++r) {
++        for (int c = 0; c < 3; ++c)
++            *out++ = (float) R[r][c];
++        *out++ = (float) t[r];
++    }
++    for (int r = 0; r < 3; ++r) {
++        for (int c = 0; c < 3; ++c)
++            *out++ = (float) Ri[r][c];
++        *out++ = (float) -(Ri[r][0] * t[0] + Ri[r][1] * t[1] + Ri[r][2] * t[2]);
++    }
++}
++
+ template <typename Float, typename Spectrum>
+-SceneIR SceneIRBuilder<Float, Spectrum>::build(Scene<Float, Spectrum> *scene) {
++static SceneIR build_scene_ir(Scene<Float, Spectrum> *scene, bool flatten) {
+     SceneIR sd;
+ 
+     const auto &shapes = scene->shapes();        // top-level (incl. Instances)
+@@ -75,6 +107,9 @@
+         bucket_into_blases(std::move(group_geoms[i]), sd.group_blases[i]);
+     }
+ 
++    if (!flatten)
++        return sd;
++
+     // Flatten: one instance per top-level BLAS (no owner, identity transform)...
+     for (uint32_t bi : sd.top_blases) {
+         InstanceEntry e;
+@@ -85,6 +120,8 @@
+     for (const ShapeIR &inst : inst_shapes) {
+         uint32_t owner = jit_registry_id(inst.ctx);
+         size_t count = inst.to_worlds ? inst.instance_count : 1;
++        sd.ranges.push_back({ inst.ctx, (uint32_t) sd.id_owner.size(), (uint32_t) sd.instances.size(),
++                              (uint32_t) sd.group_blases[group_index.at(inst.group_id)].size(), (uint32_t) count });
+         for (size_t k = 0; k < count; ++k) {
+             const float *tw = inst.to_worlds ? inst.to_worlds + 12 * k : inst.to_world;
+             uint32_t id = (uint32_t) sd.id_owner.size();   // one number per (owner, slot): OptiX ids have 28 bits
+@@ -97,36 +134,8 @@
+             // pushed objects: +3 GB of host memory at the first recording, more with a robot's links)
+             bool flat = true;
+             sd.id_flat.push_back(flat ? 1u : 0u);
+-            {   // row-major 3x4 to_world (tw is column-major: tw[col*3 + row]) and its affine inverse
+-                double R[3][3], t[3], Ri[3][3];
+-                for (int r = 0; r < 3; ++r) {
+-                    for (int c = 0; c < 3; ++c)
+-                        R[r][c] = tw[c * 3 + r];
+-                    t[r] = tw[9 + r];
+-                }
+-                double det = R[0][0] * (R[1][1] * R[2][2] - R[1][2] * R[2][1]) - R[0][1] * (R[1][0] * R[2][2] - R[1][2] * R[2][0])
+-                           + R[0][2] * (R[1][0] * R[2][1] - R[1][1] * R[2][0]);
+-                double id_ = det != 0.0 ? 1.0 / det : 0.0;
+-                Ri[0][0] = (R[1][1] * R[2][2] - R[1][2] * R[2][1]) * id_;
+-                Ri[0][1] = (R[0][2] * R[2][1] - R[0][1] * R[2][2]) * id_;
+-                Ri[0][2] = (R[0][1] * R[1][2] - R[0][2] * R[1][1]) * id_;
+-                Ri[1][0] = (R[1][2] * R[2][0] - R[1][0] * R[2][2]) * id_;
+-                Ri[1][1] = (R[0][0] * R[2][2] - R[0][2] * R[2][0]) * id_;
+-                Ri[1][2] = (R[0][2] * R[1][0] - R[0][0] * R[1][2]) * id_;
+-                Ri[2][0] = (R[1][0] * R[2][1] - R[1][1] * R[2][0]) * id_;
+-                Ri[2][1] = (R[0][1] * R[2][0] - R[0][0] * R[2][1]) * id_;
+-                Ri[2][2] = (R[0][0] * R[1][1] - R[0][1] * R[1][0]) * id_;
+-                for (int r = 0; r < 3; ++r) {
+-                    for (int c = 0; c < 3; ++c)
+-                        sd.id_rows.push_back((float) R[r][c]);
+-                    sd.id_rows.push_back((float) t[r]);
+-                }
+-                for (int r = 0; r < 3; ++r) {
+-                    for (int c = 0; c < 3; ++c)
+-                        sd.id_rows.push_back((float) Ri[r][c]);
+-                    sd.id_rows.push_back((float) -(Ri[r][0] * t[0] + Ri[r][1] * t[1] + Ri[r][2] * t[2]));
+-                }
+-            }
++            sd.id_rows.resize(sd.id_rows.size() + 24);
++            scene_ir_rows(tw, sd.id_rows.data() + sd.id_rows.size() - 24);
+             for (uint32_t bi : sd.group_blases[group_index.at(inst.group_id)]) {
+                 InstanceEntry e;
+                 e.blas_index = bi;
+@@ -144,6 +153,16 @@
+     return sd;
+ }
+ 
++template <typename Float, typename Spectrum>
++SceneIR SceneIRBuilder<Float, Spectrum>::build(Scene<Float, Spectrum> *scene) {
++    return build_scene_ir<Float, Spectrum>(scene, true);
++}
++
++template <typename Float, typename Spectrum>
++SceneIR SceneIRBuilder<Float, Spectrum>::build_geometry(Scene<Float, Spectrum> *scene) {
++    return build_scene_ir<Float, Spectrum>(scene, false);
++}
++
+ // Instantiated for every enabled variant (tracks mitsuba.conf, incl. CUDA).
+ MI_INSTANTIATE_STRUCT(SceneIRBuilder)
+ 
+--- a/src/render/scene_optix.inl
++++ b/src/render/scene_optix.inl
+@@ -27,6 +27,9 @@
+ //  src/render/optix/accel.cpp.
+ // -----------------------------------------------------------------------
+ 
++/// A copy's transforms as SceneIR::id_rows has them (scene_ir.cpp)
++void scene_ir_rows(const float *to_world, float *out);
++
+ // Per scene OptiX state data structure (the by-value OptixAccel::state pimpl)
+ struct MiOptixSceneState {
+     OptixShaderBindingTable sbt = {};
+@@ -36,6 +39,9 @@
+         void* buffer = nullptr;  // Device-visible storage for IAS
+         void* inputs = nullptr;  // Device-visible storage for OptixInstance array
+     } ias_data;
++    /// What the IAS was built from, for a rebuild that writes only what moved (OptixAccel::rebuild)
++    size_t ias_count = 0;
++    std::vector<SceneIR::InstanceRange> ranges;
+     /// Per-shape SBT data buffers, owned here; refreshed on rebuild().
+     ShapeDataBuffers shape_data;
+     /// Per-ShapeGroup GAS, index-aligned with scene->m_shapegroups (sized once;
+@@ -351,7 +357,9 @@
+ static void optix_rebuild_accel(
+         Scene<Float, Spectrum> *scene, MiOptixSceneState *state,
+         dr::uint64_array_t<Float> &accel_handle,
+-        const SceneIR &sd) {
++        const SceneIR &sd,
++        const std::vector<std::pair<const ShapeIR *, const SceneIR::InstanceRange *>> *moved = nullptr) {
++    // ``moved``: \c sd has no instances (SceneIRBuilder::build_geometry); theirs are on the device, and these alone changed
+     using UInt64 = dr::uint64_array_t<Float>;
+     MiOptixSceneState &s = *state;
+ 
+@@ -372,6 +380,7 @@
+         // is rebuilt: moving one small shape (a light that follows the camera)
+         // no longer rebuilds every mesh of the scene (~40 ms a move on a large
+         // scene). The BLASes are the same kinds in the same order every time.
++        std::vector<size_t> rebuilt;   // top-level BLASes (their instances come first, in this order)
+         if (s.accel.gas.size() != sd.top_blases.size()) {
+             build_gas(s.context, sd.blases, sd.top_blases, s.accel,
+                       s.compact_accel);
+@@ -388,6 +397,7 @@
+                 if (s.accel.gas[k].buffer)
+                     jit_free(s.accel.gas[k].buffer);
+                 s.accel.gas[k] = one.gas[0];
++                rebuilt.push_back(k);
+                 one.gas.clear();  // now owned by s.accel
+             }
+         }
+@@ -406,37 +416,64 @@
+             }
+         }
+ 
+-        // Resolve, by global BLAS index, each BLAS's GAS traversable.
+-        std::vector<OptixTraversableHandle> blas_handle(sd.blases.size(), 0ull);
+-        for (size_t k = 0; k < sd.top_blases.size(); ++k)
+-            blas_handle[sd.top_blases[k]] = s.accel.gas[k].handle;
+-        for (size_t i = 0; i < shapegroups.size(); ++i) {
+-            const std::vector<uint32_t> &idx = sd.group_blases[i];
+-            for (size_t k = 0; k < idx.size(); ++k)
+-                blas_handle[idx[k]] = s.group_accel[i].gas[k].handle;
+-        }
+-
+-        // blas_sbt_offset[b] is the index of BLAS b's first hit record. There is
+-        // one record per geometry, written in BLAS order by fill_hitgroup_records,
+-        // so the offset is a prefix sum of the earlier BLASes' geometry counts.
+-        // The sum starts at sbt_record_base, which is nonzero only when this
+-        // scene's records are appended after another scene's in a shared SBT.
+-        std::vector<uint32_t> blas_sbt_offset(sd.blases.size());
+-        uint32_t off = s.sbt_record_base;
+-        for (size_t b = 0; b < sd.blases.size(); ++b) {
+-            blas_sbt_offset[b] = off;
+-            off += (uint32_t) sd.blases[b].geoms.size();
+-        }
+-
+-        // One OptixInstance per SceneIR instance. Size a host-visible shared
+-        // buffer up front, fill the OptixInstances straight into it (no host
+-        // staging), and upload it with a single migrate.
+-        size_t ias_count = sd.instances.size();
++        if (!moved) {
++            // Resolve, by global BLAS index, each BLAS's GAS traversable.
++            std::vector<OptixTraversableHandle> blas_handle(sd.blases.size(), 0ull);
++            for (size_t k = 0; k < sd.top_blases.size(); ++k)
++                blas_handle[sd.top_blases[k]] = s.accel.gas[k].handle;
++            for (size_t i = 0; i < shapegroups.size(); ++i) {
++                const std::vector<uint32_t> &idx = sd.group_blases[i];
++                for (size_t k = 0; k < idx.size(); ++k)
++                    blas_handle[idx[k]] = s.group_accel[i].gas[k].handle;
++            }
+ 
+-        auto *ias = (OptixInstance *) jit_malloc(
+-            JitBackend::CUDA, ias_count * sizeof(OptixInstance), /* shared = */ 1);
++            // blas_sbt_offset[b] is the index of BLAS b's first hit record. There is
++            // one record per geometry, written in BLAS order by fill_hitgroup_records,
++            // so the offset is a prefix sum of the earlier BLASes' geometry counts.
++            // The sum starts at sbt_record_base, which is nonzero only when this
++            // scene's records are appended after another scene's in a shared SBT.
++            std::vector<uint32_t> blas_sbt_offset(sd.blases.size());
++            uint32_t off = s.sbt_record_base;
++            for (size_t b = 0; b < sd.blases.size(); ++b) {
++                blas_sbt_offset[b] = off;
++                off += (uint32_t) sd.blases[b].geoms.size();
++            }
+ 
+-        prepare_ias(sd, blas_handle, blas_sbt_offset, ias);
++            // One OptixInstance per SceneIR instance. Size a host-visible shared
++            // buffer up front, fill the OptixInstances straight into it (no host
++            // staging), and upload it with a single migrate.
++            size_t ias_count = sd.instances.size();
++
++            auto *ias = (OptixInstance *) jit_malloc(
++                JitBackend::CUDA, ias_count * sizeof(OptixInstance), /* shared = */ 1);
++
++            prepare_ias(sd, blas_handle, blas_sbt_offset, ias);
++
++            jit_free(s.ias_data.inputs);
++            s.ias_data.inputs = jit_malloc_migrate(ias, JitBackend::CUDA, 1);
++            s.ias_count = ias_count;
++            s.ranges = sd.ranges;
++        } else {
++            // Written into the array on the device, in queue order (renders under way have their own, finished IAS)
++            auto write = [&](size_t offset, const void *src, size_t size) {
++                void *tmp = jit_malloc(JitBackend::CUDA, size, /* shared = */ 1);
++                memcpy(tmp, src, size);
++                tmp = jit_malloc_migrate(tmp, JitBackend::CUDA, 1);
++                jit_memcpy_async(JitBackend::CUDA, (uint8_t *) s.ias_data.inputs + offset, tmp, size);
++                jit_free(tmp);
++            };
++            for (size_t k : rebuilt)
++                write(k * sizeof(OptixInstance) + offsetof(OptixInstance, traversableHandle),
++                      &s.accel.gas[k].handle, sizeof(OptixTraversableHandle));
++            for (auto [g, range] : *moved) {
++                float t[12];
++                for (int row = 0; row < 3; ++row)
++                    for (int col = 0; col < 4; ++col)
++                        t[row * 4 + col] = g->to_world[col * 3 + row];
++                for (uint32_t b = 0; b < range->blases; ++b)
++                    write((range->first + b) * sizeof(OptixInstance) + offsetof(OptixInstance, transform), t, sizeof(t));
++            }
++        }
+ 
+         // Build a "master" IAS that contains all the GAS of the scene (meshes,
+         // custom shapes, curves, ...)
+@@ -446,15 +483,13 @@
+         accel_options.motionOptions.numKeys = 0;
+ 
+         jit_free(s.ias_data.buffer);
+-        jit_free(s.ias_data.inputs);
+-        s.ias_data = {};
+-        s.ias_data.inputs = jit_malloc_migrate(ias, JitBackend::CUDA, 1);
++        s.ias_data.buffer = nullptr;
+ 
+         OptixBuildInput build_input;
+         memset(&build_input, 0, sizeof(OptixBuildInput)); // Use memset due to union member.
+         build_input.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
+         build_input.instanceArray.instances = (CUdeviceptr) s.ias_data.inputs;
+-        build_input.instanceArray.numInstances = (unsigned int) ias_count;
++        build_input.instanceArray.numInstances = (unsigned int) s.ias_count;
+ 
+         OptixAccelBufferSizes buffer_sizes{};
+         jit_optix_check(optixAccelComputeMemoryUsage(
+@@ -658,6 +693,56 @@
+ template <typename Float, typename Spectrum>
+ void OptixAccel<Float, Spectrum>::rebuild(
+     Scene<Float, Spectrum> *scene) {
++    /* Only shapes of their own moved (the camera's flash), or single instances (a robot's links, a pushed object): the instance array on
++       the device is written where they are. Made anew, 736,000 copies of plants took 110 ms of every frame whose flash moved. */
++    MiOptixSceneState &s = *state;
++    bool small = s.ias_data.inputs != nullptr && s.ias_count > 0 && !s.accel.gas.empty();
++    for (auto &g : scene->shapegroups())
++        small &= !g->dirty();
++    std::vector<ShapeIR> links;
++    std::vector<const SceneIR::InstanceRange *> at;
++    if (small) {
++        for (auto &shape : scene->shapes()) {
++            if (!shape->dirty() || !shape->is_instance())
++                continue;
++            ShapeIR g;
++            shape->describe(g);
++            const SceneIR::InstanceRange *range = nullptr;
++            for (const SceneIR::InstanceRange &r : s.ranges)
++                if (r.ctx == g.ctx)
++                    range = &r;
++            if (!range || g.to_worlds || range->copies != 1) {
++                small = false;
++                break;
++            }
++            links.push_back(g);
++            at.push_back(range);
++        }
++    }
++    if (small) {
++        SceneIR sd = SceneIRBuilder<Float, Spectrum>::build_geometry(scene);
++        if (sd.top_blases.size() == s.accel.gas.size()) {
++            std::vector<std::pair<const ShapeIR *, const SceneIR::InstanceRange *>> moved;
++            for (size_t i = 0; i < links.size(); ++i)
++                moved.emplace_back(&links[i], at[i]);
++            optix_rebuild_accel<Float, Spectrum>(scene, state, accel_handle, sd, &moved);
++            if (!links.empty()) {   // their transforms in the table a hit reads, as new contents of the same array
++                std::vector<float> rows(24 * links.size());
++                std::vector<uint32_t> index(24 * links.size());
++                for (size_t i = 0; i < links.size(); ++i) {
++                    scene_ir_rows(links[i].to_world, rows.data() + 24 * i);
++                    for (uint32_t j = 0; j < 24; ++j)
++                        index[24 * i + j] = 24 * at[i]->id + j;
++                }
++                Shape::instance_rows() = {};   // (one owner: written in place, not copied first)
++                dr::scatter(inst_rows, dr::load<Float>(rows.data(), rows.size()), dr::load<UInt32>(index.data(), index.size()));
++                dr::eval(inst_rows);
++                Shape::instance_rows() = inst_rows;
++            }
++            return;
++        }
++    }
++
+     // Lower the scene once; the GAS and IAS phases read from this.
+     SceneIR sd = SceneIRBuilder<Float, Spectrum>::build(scene);
+ 
+--- a/src/shapes/instancer.cpp
++++ b/src/shapes/instancer.cpp
+@@ -180,11 +180,16 @@
+         const ScalarBoundingBox3f &bbox = m_shapegroup->bbox();
+         if (!bbox.valid())
+             return bbox;
+-        ScalarBoundingBox3f result;
+-        for (const auto &T : m_host)
+-            for (int i = 0; i < 8; ++i)
+-                result.expand(T * bbox.corner(i));
+-        return result;
++        // kept: the transforms never change, and the scene asks again whenever one of its shapes moves
++        if (!m_bbox.valid() || m_bbox_group != bbox) {
++            ScalarBoundingBox3f result;
++            for (const auto &T : m_host)
++                for (int i = 0; i < 8; ++i)
++                    result.expand(T * bbox.corner(i));
++            m_bbox = result;
++            m_bbox_group = bbox;
++        }
++        return m_bbox;
+     }
+ 
+     ScalarSize primitive_count() const override { return 1; }
+@@ -258,6 +263,7 @@
+     size_t m_count = 0;
+     std::vector<float> m_host_cm;                   // column-major 3x4 per instance (describe)
+     std::vector<ScalarAffineTransform4f> m_host;    // for the bounding box
++    mutable ScalarBoundingBox3f m_bbox, m_bbox_group;   // the box, and the group's it was made from
+     FloatStorage m_fwd, m_inv;                      // row-major 3x4 per instance: to_world, to_object
+     UInt32Storage m_child_of;                       // registry id -> index among the group's children
+ 

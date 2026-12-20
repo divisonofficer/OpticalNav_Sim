@@ -206,3 +206,27 @@ def test_a_jai_fusions_settings():
             take(**bad)
     with pytest.raises(ValueError, match="both"):
         Renderer._camera_image({"camera": "jai_fs1600d"}, {"radiance": room(1.0)})
+
+
+def test_a_mosaic_gives_the_polarization_cameras_picture():
+    """The light behind each pixel's polarizer ("polar_paths": "mosaic") against the whole Stokes images: the same raw, the same picture."""
+    from opticalnav_sim.hw import cameras, sensor
+    from opticalnav_sim.hw.optics import Intrinsics
+    from opticalnav_sim.hw.transform import camera_from_render, optical_pose
+    h, w = 48, 64
+    rng = np.random.default_rng(0)
+    s0 = 0.2 + 0.3 * rng.random((h, w, 3))
+    s1, s2 = 0.3 * s0, -0.2 * s0
+    view = {"camera": {"model": "flir_bfs_51s5pc", "noise": False}, "hfov_deg": 70, "camera_to_world": np.eye(4).tolist()}
+    whole = Renderer._camera_image(view, {"s0": s0, "s1": s1, "s2": s2})
+    chip, f = cameras.IMX250MYR, (w / 2) / np.tan(np.radians(35))
+    k, pose = Intrinsics(w, h, f, f, (w - 1) / 2, (h - 1) / 2), optical_pose(camera_from_render(np.eye(4).tolist()))
+    a, b = sensor.to_sensor_frame(s1, s2, sensor.sensor_frame_rotation(k, pose))
+    t, d = np.radians(2 * sensor.mosaic(chip.cfa, h, w, chip.polarizer_deg)[1])[..., None], (chip.extinction_ratio - 1) / (chip.extinction_ratio + 1)
+    got = Renderer._camera_image(view, {"mosaic": 0.5 * (s0 + d * (np.cos(t) * a + np.sin(t) * b))})
+    assert np.array_equal(got["rgb"], whole["rgb"]) and got["exposure"] == pytest.approx(whole["exposure"])
+    assert got["camera_raw"].shape == (h, w) and got["camera_s0"].shape == (h // 2, w // 2, 3)
+    dolp = np.hypot(got["camera_s1"], got["camera_s2"]) / got["camera_s0"]
+    assert np.median(dolp) == pytest.approx(np.hypot(0.3, 0.2), abs=0.03)
+    with pytest.raises(ValueError, match="polarization sensor"):
+        Renderer._camera_image({"camera": True, "hfov_deg": 70}, {"mosaic": s0})

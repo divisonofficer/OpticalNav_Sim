@@ -116,7 +116,26 @@ public:
         m_stokes_rows = props.get<int>("stokes_rows", 0);
         if (m_stokes_rows != 0 && m_stokes_rows != 3 && m_stokes_rows != 4)
             Throw("stokes_rows must be 0, 3 or 4");
-        m_analyzer = props.has_property("analyzer_deg");
+        /* analyzer_mosaic: four angles "a b c d", one a pixel as a polarization sensor has them (a b on even rows, c d on odd ones), from the
+           image's x axis towards its up as each pixel's ray sees it (hw.sensor.sensor_frame_rotation; taken from the ray differentials).
+           analyzer_width and analyzer_spp: the film's width and the samples a pixel of one render, which place a ray in the mosaic.
+           analyzer_contrast: (r - 1) / (r + 1) of the polarizers' extinction ratio r. */
+        std::string mosaic = props.get<std::string>("analyzer_mosaic", "");
+        if (!mosaic.empty()) {
+            std::istringstream is(mosaic);
+            for (ScalarFloat &a : m_mosaic)
+                if (!(is >> a))
+                    Throw("analyzer_mosaic must be four angles in degrees");
+            m_analyzer_width = props.get<uint32_t>("analyzer_width");
+            m_analyzer_spp = props.get<uint32_t>("analyzer_spp");
+            if (m_analyzer_width == 0 || m_analyzer_spp == 0)
+                Throw("analyzer_mosaic needs analyzer_width and analyzer_spp");
+        }
+        m_analyzer_contrast = props.get<ScalarFloat>("analyzer_contrast", 1.f);
+        /* analyzer_common: the four pixels of a 2 x 2 block draw the same random numbers (their top left pixel's). Polarization is the small
+           difference of the four, and their noise, made of the same paths but for the pixels' places, goes out of it. */
+        m_analyzer_common = props.get<bool>("analyzer_common", true);
+        m_analyzer = props.has_property("analyzer_deg") || m_analyzer_width > 0;
         m_analyzer_deg = props.get<ScalarFloat>("analyzer_deg", 0.f);
         m_analyzer_up = props.get<ScalarVector3f>("analyzer_up", ScalarVector3f(0.f, 1.f, 0.f));
         // runtime_settings: max_depth, rr_depth, caustics, sky_nir and unpolarized are inputs (opaque, traversed as
@@ -413,12 +432,32 @@ public:
                 if (m_analyzer) {
                     // the polarizer's row in the film's basis (as the stokes integrator turns it), taken to the ray's own
                     Float c, z;
-                    std::tie(z, c) = dr::sincos(Float(2.f * dr::deg_to_rad(m_analyzer_deg)));
-                    Spectrum rot = mueller::rotate_stokes_basis(-ray_.d, mueller::stokes_basis(-ray_.d),
-                                                                dr::cross(ray_.d, Vector3f(m_analyzer_up)));
+                    Vector3f axis;
+                    if (m_analyzer_width > 0) {
+                        UInt32 pixel = dr::arange<UInt32>(dr::width(ray_.d)) / m_analyzer_spp, y = pixel / m_analyzer_width,
+                               k = ((y & 1u) << 1) | ((pixel - y * m_analyzer_width) & 1u);
+                        c = 0.f; z = 0.f;
+                        for (uint32_t i = 0; i < 4; ++i) {
+                            ScalarFloat t = 2.f * dr::deg_to_rad(m_mosaic[i]);
+                            dr::masked(c, k == i) = dr::cos(t);
+                            dr::masked(z, k == i) = dr::sin(t);
+                        }
+                        axis = ray_.d_x - ray_.d;                       // one pixel to the right: the image's x axis across the ray
+                        axis = axis - ray_.d * dr::dot(ray_.d, axis);
+                    } else {
+                        std::tie(z, c) = dr::sincos(Float(2.f * dr::deg_to_rad(m_analyzer_deg)));
+                        axis = dr::cross(ray_.d, Vector3f(m_analyzer_up));
+                    }
+                    c *= m_analyzer_contrast;
+                    z *= m_analyzer_contrast;
+                    Spectrum rot = mueller::rotate_stokes_basis(-ray_.d, mueller::stokes_basis(-ray_.d), dr::normalize(axis));
                     Rows<1> a0;
                     for (size_t j = 0; j < 4; ++j)
                         a0[0][j] = .5f * (rot.entry(0, j) + c * rot.entry(1, j) + z * rot.entry(2, j));
+                    if (m_analyzer_width > 0 && m_analyzer_common) {
+                        ref<Sampler> common = common_numbers(sampler, (uint32_t) dr::width(ray_.d));
+                        return sample_rows<1>(scene, common.get(), ray_, medium, aovs, active, a0);
+                    }
                     return sample_rows<1>(scene, sampler, ray_, medium, aovs, active, a0);
                 }
                 if (m_stokes_rows == 3)
@@ -594,6 +633,28 @@ public:
             return si.to_world_mueller(x, wo_local, si.wi);
         else
             return unpolarized_spectrum(x);
+    }
+
+    /// analyzer_common: a copy of the sampler whose rays draw what the same sample of their 2 x 2 block's top left pixel draws
+    ref<Sampler> common_numbers(Sampler *sampler, uint32_t rays) const {
+        ref<Sampler> copy = sampler->clone();
+        if constexpr (dr::is_jit_v<Float>) {
+            UInt32 i = dr::arange<UInt32>(rays), pixel = i / m_analyzer_spp, y = pixel / m_analyzer_width, x = pixel - y * m_analyzer_width,
+                   from = ((y & ~1u) * m_analyzer_width + (x & ~1u)) * m_analyzer_spp + (i - pixel * m_analyzer_spp);
+            struct Payload { uint32_t from, mask, rays; std::vector<uint32_t> made; };
+            Mask all = true;
+            Payload payload{ from.index(), all.index(), rays, {} };
+            copy->traverse_1_cb_rw(&payload, [](void *p, uint64_t index, const char *, const char *) -> uint64_t {
+                Payload &q = *(Payload *) p;
+                if (jit_var_size((uint32_t) index) != q.rays)   // (a number for all rays: kept)
+                    return index;
+                q.made.push_back(jit_var_gather((uint32_t) index, q.from, q.mask));
+                return q.made.back();
+            });
+            for (uint32_t index : payload.made)   // (the sampler has taken references of its own)
+                jit_var_dec_ref(index);
+        }
+        return copy;
     }
 
     /// stokes_rows: N rows of a Mueller matrix, each entry R, G, B (and near-infrared), and what light gives each of them
@@ -1607,6 +1668,10 @@ public:
     bool m_analyzer = false;
     ScalarFloat m_analyzer_deg = 0.f;
     ScalarVector3f m_analyzer_up;
+    ScalarFloat m_mosaic[4] = { 0.f, 0.f, 0.f, 0.f };
+    ScalarFloat m_analyzer_contrast = 1.f;
+    uint32_t m_analyzer_width = 0, m_analyzer_spp = 0;
+    bool m_analyzer_common = true;
     bool m_runtime = false;
     bool m_runtime_polarization = false;
     uint32_t m_ris = 0;

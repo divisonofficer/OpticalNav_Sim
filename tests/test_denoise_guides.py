@@ -106,3 +106,30 @@ def test_the_last_views_jpeg_is_made_when_asked_for():
     server.Renderer._keep_last(r, ("s", "base", "rgb", 6, 4, 60.0, 16, 0, True), np.eye(4), {"radiance": np.ones((4, 6, 3), np.float32)}, {})
     assert "jpeg" not in r.last_view and r.last_view["meta"]["seq"] == 1
     assert server.Renderer.last_jpeg(r.last_view)[:2] == b"\xff\xd8" and "jpeg" in r.last_view
+
+
+@pytest.mark.parametrize("bands", ["both", "rgb", "nir"])
+def test_a_mosaic_is_denoised_angle_by_angle(gpu, bands):
+    """_denoise_gpu_mosaic: each polarizer's pixels as a picture of their own, against _denoise on the host."""
+    import types
+    h, w = 48, 64
+    rng = np.random.default_rng(2)
+    film = np.zeros((h, w, 19), np.float32)
+    film[..., 3:7] = rng.gamma(1.0, 0.5, (h, w, 4)) * np.linspace(0.2, 1.0, w)[None, :, None]
+    film[::2, ::2, 3:7] *= 3.0                                              # one angle far brighter: it must not leak into the others
+    film[20, 30, 3:7] = 300.0
+    albedo, nir_albedo, normals = rng.random((h, w, 3)).astype(np.float32), rng.random((h, w)).astype(np.float32), np.zeros((h, w, 3), np.float32)
+    normals[..., 1] = 1.0
+    r = types.SimpleNamespace(mi=gpu, denoisers={})
+    for _ in range(2):   # recorded, then replayed
+        out, unpack = server.Renderer._denoise_gpu_mosaic(r, gpu.TensorXf(film), [gpu.Float(a.ravel()) for a in (albedo, normals, nir_albedo)], np.eye(4), bands)
+    got = unpack(np.array(out))
+    assert {b: a.shape for b, a in got.items()} == {b: (h, w, 3 if b == 0 else 1) for b in {"both": (0, 1), "rgb": (0,), "nir": (1,)}[bands]}
+    for band, image in got.items():
+        for dy in (0, 1):
+            for dx in (0, 1):
+                cut = np.s_[dy::2, dx::2]
+                light = film[..., 3:6][cut] if band == 0 else np.repeat(film[..., 6:7][cut], 3, 2)
+                guide = albedo[cut] if band == 0 else np.repeat(nir_albedo[cut][..., None], 3, 2)
+                old = server.Renderer._denoise(r, "rgb", light, (guide, normals[cut], np.eye(4)))
+                np.testing.assert_allclose(image[cut], old if band == 0 else (old @ server.LUMA)[..., None], rtol=1e-3, atol=1e-4)

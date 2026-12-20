@@ -183,18 +183,25 @@ ALBEDO_WEIGHT_CAP = 30.0   # one sample's weight, against a lone outlier (a lobe
 POLAR_PATHS = {"full": {}, "first": {"polar_first": True}, "linear": {"stokes_rows": 3}, "linear_first": {"stokes_rows": 3, "polar_first": True}}
 
 
-def polar_options(name: str) -> dict:
-    """path_nocaustics's properties for a view's "polar_paths": one of POLAR_PATHS, or "analyzer:<degrees>" ("analyzer_first:..."): the
-    light behind a linear polarizer at that angle alone, as S0."""
+def polar_options(name: str, film: tuple | None = None) -> dict:
+    """path_nocaustics's properties for a view's "polar_paths": one of POLAR_PATHS, "analyzer:<degrees>" ("analyzer_first:..."): the
+    light behind a linear polarizer at that angle alone, as S0; or "mosaic" ("mosaic_first"): behind the polarizer each pixel of the
+    colour polarization sensor has (hw.cameras.IMX250MYR). ``film``: (width, samples a pixel of one pass), which a mosaic needs."""
     if name in POLAR_PATHS:
         return dict(POLAR_PATHS[name])
+    if name in ("mosaic", "mosaic_first"):
+        from .hw.cameras import IMX250MYR as chip
+        width, spp = film or (2, 1)
+        return {"analyzer_mosaic": " ".join(f"{a:g}" for a in chip.polarizer_deg), "analyzer_width": int(width), "analyzer_spp": int(spp),
+                "analyzer_contrast": (chip.extinction_ratio - 1.0) / (chip.extinction_ratio + 1.0),
+                **({"polar_first": True} if name == "mosaic_first" else {})}
     kind, _, degrees = name.partition(":")
     try:
         if kind in ("analyzer", "analyzer_first"):
             return {"analyzer_deg": float(degrees), **({"polar_first": True} if kind == "analyzer_first" else {})}
     except ValueError:
         pass
-    raise ValueError(f'"polar_paths" is one of {", ".join(POLAR_PATHS)} or "analyzer:<degrees>"')
+    raise ValueError(f'"polar_paths" is one of {", ".join(POLAR_PATHS)} "mosaic", "mosaic_first" or "analyzer:<degrees>"')
 
 
 def mean_reflectance(ids: np.ndarray, lanes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -3185,7 +3192,7 @@ class Resident:
         mi = self.mi
         phasor = tuple(getattr(self, "phasor", ())) if name == "flash" else ()
         key = ("runtime", name, pdf, bool(self.unpolarized), float(self.max_radiance)) + (("phasor", phasor) if phasor else ()) \
-            + ((self.polar_paths,) if getattr(self, "polar_paths", "full") != "full" else ())
+            + ((self.polar_paths, self.mosaic_film) if getattr(self, "polar_paths", "full") != "full" else ())
         spec = dict(self.depth["passive" if name == "split" else name])
         if name == "split":
             spec["max_depth"] = max(spec["max_depth"], self.depth["flash"]["max_depth"])
@@ -3216,7 +3223,7 @@ class Resident:
         if it is None:
             inner = {"type": "path_nocaustics", "runtime_settings": True, "max_depth": spec["max_depth"],
                      "sky_nir": float(sky), "caustics": bool(caustics), "unpolarized": bool(self.unpolarized)}
-            inner.update(polar_options(getattr(self, "polar_paths", "full")))
+            inner.update(polar_options(getattr(self, "polar_paths", "full"), getattr(self, "mosaic_film", None)))
             if self.max_radiance > 0.0:
                 inner["max_radiance"] = float(self.max_radiance)
             if RIS_CANDIDATES:
@@ -4225,6 +4232,7 @@ class Resident:
         self.ris = int(look.ris or RIS_CANDIDATES)  # light candidates (an input of the runtime integrators)
         self.clamp_indirect = float(look.clamp_indirect)  # likewise
         self.polar_paths = "full" if self.unpolarized else look.polar_paths   # a constant of the traced code: a recording of its own
+        self.mosaic_film = None                                               # (width, spp) of a pass, for a mosaic's integrator
         self.glass_nee = bool(look.glass_nee)  # light samples through glass (likewise)
         self.secondary_lod = bool(look.secondary_lod)  # fewer noise octaves after the first vertex (likewise)
         self.portal = float(look.portal)  # the share of bounces aimed at the glass panes (likewise)
@@ -4261,6 +4269,8 @@ class Resident:
             spp, repeats = self.freeze_spp, spp // self.freeze_spp
         per_pose = repeats
         repeats *= max(1, len(shutter))
+        if self.polar_paths.startswith("mosaic"):
+            self.mosaic_film = (int(width), int(spp))
         key = self._key(spp, width, height, pass_name, dual, sky)
         t2 = time.perf_counter()
         if key not in self.frozen:  # spp and film size are baked into each recording
@@ -5729,6 +5739,82 @@ class Renderer:
             return got
         return out, unpack
 
+    def _denoise_gpu_mosaic(self, img, guide: tuple, c2w, bands: str):
+        """A mosaic film ("polar_paths": "mosaic": each pixel behind its own polarizer, in S0) denoised on the GPU: the pixels of each of the
+        four angles are a picture of half the size, denoised as _denoise does with the guides of those pixels, and go back to their
+        places. Returns (a flat GPU array, what makes {0: H x W x 3, 1: H x W x 1} of it once read back, for ``bands``)."""
+        import drjit as dr
+        mi = self.mi
+        h, w, channels = (int(v) for v in img.shape)
+        off, n, hw, hh = {19: 3, 20: 4}[channels], w * h, w // 2, h // 2
+        wanted = {"rgb": (0,), "nir": (1,)}.get(bands, (0, 1))
+        fkey = (w, h, channels, wanted, len(guide) > 2)
+        frozen = self.__dict__.setdefault("_mosaic_frozen", {})
+        if fkey not in frozen:
+            def places():
+                i = dr.arange(mi.UInt32, hw * hh)
+                y, x = i // hw, i % hw
+                return i, mi.Int32(y), mi.Int32(x), [(2 * y + (p >> 1)) * w + 2 * x + (p & 1) for p in range(4)]
+
+            def three(i, values):
+                out = dr.zeros(mi.Float, 3 * hw * hh)
+                for k in range(3):
+                    dr.scatter(out, values[k % len(values)], i * 3 + k)
+                return out
+
+            def prepare(flat, albedo, normals, nir_albedo, ratio=4.0):
+                i, y, x, at = places()
+                seen = []
+                for p in range(4):
+                    for band in wanted:
+                        c = [dr.gather(mi.Float, flat, at[p] * channels + off + lane) for lane in ((0, 1, 2) if band == 0 else (3,))]
+                        c = [dr.clip(dr.select(dr.isnan(v), 0.0, v), 0.0, float(np.finfo(np.float32).max)) for v in c]
+                        seen.append((sum(c[1:], c[0]) / len(c), c))
+                dr.eval(seen)
+                images = []
+                for lum, c in seen:
+                    near = dr.zeros(mi.Float, hw * hh)
+                    for dy in (-1, 0, 1):
+                        for dx in (-1, 0, 1):
+                            if dy or dx:
+                                near = dr.maximum(near, dr.gather(mi.Float, lum, mi.UInt32(dr.clip(y + dy, 0, hh - 1) * hw + dr.clip(x + dx, 0, hw - 1))))
+                    scale = dr.select(lum > ratio * near + 1e-6, near / dr.maximum(lum, 1e-12), 1.0)
+                    images.append(three(i, [v * scale for v in c]))
+                pick = lambda a, p: three(i, [dr.gather(mi.Float, a, at[p] * 3 + k) for k in range(3)])
+                greys = [three(i, [dr.gather(mi.Float, nir_albedo, at[p])]) if nir_albedo is not None else pick(albedo, p) for p in range(4)]
+                return images, [pick(albedo, p) for p in range(4)], [pick(normals, p) for p in range(4)], greys
+
+            def combine(*images):
+                i, _, _, at = places()
+                out = dr.zeros(mi.Float, sum(3 if band == 0 else 1 for band in wanted) * n)
+                for p in range(4):
+                    plane = 0
+                    for b, band in enumerate(wanted):
+                        c = [dr.gather(mi.Float, images[p * len(wanted) + b], i * 3 + k) for k in range(3)]
+                        for v in (c if band == 0 else [sum(q * float(l) for q, l in zip(c, LUMA))]):
+                            dr.scatter(out, v, at[p] + plane * n)
+                            plane += 1
+                return out
+            freeze = lambda f: static_cache(dr.freeze(f, backend=dr.JitBackend.CUDA, auto_opaque=False))
+            frozen[fkey] = freeze(prepare), freeze(combine)
+        prepare, combine = frozen[fkey]
+        images, albedos, normals, greys = prepare(img.array, guide[0], guide[1], guide[2] if len(guide) > 2 else None)
+        done = []
+        for p in range(4):
+            clean = Renderer._optix_guided(self, hw, hh, normals[p], c2w)
+            done += [clean(images[p * len(wanted) + b], albedos[p] if band == 0 else greys[p]).array for b, band in enumerate(wanted)]
+        out = combine(*done)
+        dr.eval(out)
+
+        def unpack(a: np.ndarray) -> dict:
+            planes, at, got = a.reshape(-1, h, w), 0, {}
+            for band in wanted:
+                k = 3 if band == 0 else 1
+                got[band] = np.ascontiguousarray(planes[at:at + k].transpose(1, 2, 0))
+                at += k
+            return got
+        return out, unpack
+
     def _denoise_stokes(self, mode: str, s0, s1, s2, guide: tuple | None = None) -> tuple:
         """An intensity denoiser cannot take signed S1/S2: denoise what linear polarizers at 0/90/45/135
         degrees would see, then recombine (S3 stays as given)."""
@@ -5950,6 +6036,12 @@ class Renderer:
         # biased and darker, the near-infrared lane untouched. 0 or absent: off
         polar_paths = str(view.get("polar_paths", "full"))   # how a polarized path is carried (POLAR_PATHS)
         polar_options(polar_paths)                           # (ValueError for an unknown one)
+        if polar_paths.startswith("mosaic"):
+            if mode != "polar" or not RUNTIME_SETTINGS or not self.freeze:
+                raise ValueError('"polar_paths": "mosaic" needs "mode": "polar" on a server with frozen passes and runtime settings')
+            if int(view["width"]) % 2 or int(view["height"]) % 2 or view.get("shutter_path") or view.get("upscale") \
+                    or float(view.get("render_scale", 1.0)) != 1.0 or (isinstance(view.get("camera"), dict) and view["camera"].get("lens")):
+                raise ValueError('"polar_paths": "mosaic" is a sensor\'s pixels: an even size, no motion blur, scaling or lens')
         if mode != "polar" or not RUNTIME_SETTINGS:
             polar_paths = "full"
         clamp_indirect = float(view.get("clamp_indirect") or 0.0)
@@ -5959,6 +6051,8 @@ class Renderer:
         # started with OPTICALNAV_GLASS_NEE=1 (on for every view it added 4-8x noise at 16 spp on PH56)
         glass_nee = bool(view.get("glass_nee", False))
         cap_passes = bool(view.get("cap_passes", CAP_PASSES))   # fireflies capped by comparing the replays (fireflies.py)
+        if polar_paths.startswith("mosaic"):
+            cap_passes = False   # (neighbours see other polarizers: PassCap would take their difference for a firefly)
         secondary_lod = bool(view.get("secondary_lod", True))   # fewer noise octaves after the first vertex
         portal = float(view.get("portal", 0.0))
         if not 0.0 <= portal <= 0.9:
@@ -6210,6 +6304,7 @@ class Renderer:
                 self.dr.kernel_history()  # discard kernels launched before this call
             t0 = time.perf_counter()
             denoised, jai_picture, unpack_stokes = False, None, None
+            mosaic = polar_paths.startswith("mosaic")
             if len(cams) == 1:  # the pipelined path
                 # a two-pass frame (active = passive + flash, a linear Stokes sum) is one "active" render call
                 run = ("active",) if passes == ("passive", "flash") else passes
@@ -6260,7 +6355,8 @@ class Renderer:
                     t_guides = time.perf_counter()
                     guide = resident.guide_images(cams[0], width, height, hfov)
                     t_clean = time.perf_counter()
-                    flat, unpack_stokes = self._denoise_gpu_stokes(only[0][0], guide, cams[0], bands, half)
+                    flat, unpack_stokes = self._denoise_gpu_mosaic(only[0][0], guide, cams[0], bands) if mosaic \
+                        else self._denoise_gpu_stokes(only[0][0], guide, cams[0], bands, half)
                     split_ = {**only[0][1], "guides_s": t_clean - t_guides, "clean_s": time.perf_counter() - t_clean}
                     handles = {0: [(flat if self.readback is None else self.readback.start(flat, (self.dr.width(flat),)), split_)]}
                     denoised = True
@@ -6362,6 +6458,10 @@ class Renderer:
                             phasor_raw[..., :-1].reshape(phasor_raw.shape[0], phasor_raw.shape[1], len(phasor), 2)
                             .transpose(2, 3, 0, 1))
                         out["phasor_total"] = np.ascontiguousarray(phasor_raw[..., -1])
+                if mosaic and not denoised:   # the film's S0 holds it
+                    for out in outs:
+                        taken = {k: out.pop(k, None) for k in ("rgb_src", "s0", "s1", "s2", "s3", "nir_s0", "nir_s1", "nir_s2", "nir_s3")}
+                        out.update({name: np.ascontiguousarray(taken[k]) for name, k in (("mosaic", "s0"), ("nir_mosaic", "nir_s0")) if taken[k] is not None})
                 if jai_out is not None:
                     outs[0]["jai"] = jai_out
                 for out, z in zip(outs, depth_maps or []):
@@ -6503,6 +6603,13 @@ class Renderer:
         for i in range(len(cams)):
             out = {}
             guide, nir_guide = guides[i] if guides else None, nir_guides[i] if nir_guides else None
+            if denoised and mode != "rgb" and all(b[0][i].shape[2] < 4 for b in per_band.values()):   # (_denoise_gpu_mosaic)
+                if 1 in per_band:
+                    out["nir_mosaic"] = per_band[1][0][i][:, :, 0]
+                if 0 in per_band:
+                    out["mosaic"] = per_band[0][0][i]
+                outs.append(out)
+                continue
             if denoised and mode != "rgb":   # S0..S3 a band (_denoise_gpu_stokes)
                 if 1 in per_band:
                     out.update({f"nir_s{k}": per_band[1][0][i][:, :, k] for k in range(4)})
@@ -6691,7 +6798,10 @@ class Renderer:
         if spec.sensor.band == "nir":   # a near-infrared camera: the view's NIR lane (rendered with "bands": "nir" or "both")
             from .hw.sim import nir_as_stokes
             out = {k: v for k, v in nir_as_stokes(out).items() if k != "radiance"}
-        s0 = out.get("radiance") if out.get("radiance") is not None else out.get("s0")
+        mosaic = out.get("mosaic")   # "polar_paths": "mosaic": the light behind each pixel's polarizer already
+        if mosaic is not None and not spec.polarized:
+            raise ValueError(f'"polar_paths": "mosaic" is a polarization sensor\'s light, {spec.model} has none')
+        s0 = mosaic if mosaic is not None else out.get("radiance") if out.get("radiance") is not None else out.get("s0")
         if s0 is None:
             raise ValueError('"camera" needs an image (rgb or polar mode)')
         s0 = np.asarray(s0, np.float64)[..., :3]
@@ -6699,16 +6809,20 @@ class Renderer:
         if intrinsics is None:   # a pinhole of the view's field of view
             fx = (w / 2) / math.tan(math.radians(float(view.get("hfov_deg", 60.0))) / 2)
             intrinsics = Intrinsics(w, h, fx, fx, (w - 1) / 2, (h - 1) / 2)
-        if spec.polarized and (out.get("s1") is None or out.get("s2") is None):
+        if spec.polarized and mosaic is None and (out.get("s1") is None or out.get("s2") is None):
             raise ValueError(f'"camera" {spec.model} is a polarization camera: render the view in mode "polar"')
         from .hw.transform import camera_from_render, optical_pose
         pose = optical_pose(camera_from_render(view["camera_to_world"])) if view.get("camera_to_world") is not None else None
         frame = SimpleNamespace(s0=s0, s1=out.get("s1"), s2=out.get("s2"), s3=None, pose=pose, time=0.0, intrinsics=intrinsics)
         exposure_s, gain_db = cam.get("exposure_s"), float(cam.get("gain_db", 0.0))
-        light = sensor.irradiance(frame, spec)
+        if mosaic is not None:
+            colour = sensor.mosaic(spec.sensor.cfa, h, w, spec.sensor.polarizer_deg)[0]
+            light = np.maximum(np.take_along_axis(s0, colour[..., None], 2)[..., 0] * sensor.vignetting(intrinsics, spec.lens.falloff), 0.0)
+        else:
+            light = sensor.irradiance(frame, spec)
         if exposure_s and cam.get("auto_gain"):   # a time the motion blur fixed: the auto exposure's gain for it
             t = float(exposure_s)
-            gain_db += sensor.ExposureControl(exposure_limits=(t, t)).settle(frame, spec)[1]
+            gain_db += sensor.ExposureControl(exposure_limits=(t, t)).settle(frame, spec, light)[1]
         elif not exposure_s:   # a still view has no frames before it: the auto exposure as it settles on this one
             exposure_s, auto_gain = sensor.ExposureControl().settle(frame, spec, light)
             gain_db += auto_gain
@@ -6730,7 +6844,11 @@ class Renderer:
         img = np.asarray(img)
         if img.dtype != np.uint8:
             img = (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)
-        return {"rgb": img, "exposure": np.array([raw.exposure_s, raw.gain_db], np.float32)}
+        told = {"rgb": img, "exposure": np.array([raw.exposure_s, raw.gain_db], np.float32)}
+        if mosaic is not None:   # what the sensor puts out, and what its maker's SDK makes of it, at half the size
+            pol = isp.polarization(raw)
+            told.update(camera_raw=raw.data, **{f"camera_{k}": np.asarray(pol[k], np.float32) for k in ("s0", "s1", "s2")})
+        return told
 
     @staticmethod
     def _prism_image(view: dict, cam: dict, out: dict, jai=None) -> dict[str, np.ndarray]:
@@ -6884,7 +7002,7 @@ class Renderer:
         while i < len(checked):
             key = checked[i][0]
             j = i + 1
-            while j < len(checked) and batchable(checked[j][0]) == batchable(key):
+            while j < len(checked) and batchable(checked[j][0]) == batchable(key) and not str(key[9][-1]).startswith("mosaic"):
                 j += 1
             hfovs = [k[5] for k, _ in checked[i:j]]
             done = self.executor.submit_pipelined(self._start, key, [c for _, c in checked[i:j]],
