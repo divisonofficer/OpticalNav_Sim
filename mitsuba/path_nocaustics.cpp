@@ -104,6 +104,13 @@ public:
         // hit at the second vertex on) scaled so its brightest visible channel is at most this; the near-infrared lane of
         // RGBN variants is left as it is. 0: off. With runtime_settings an input (rt_clamp_indirect)
         m_clamp_indirect = props.get<ScalarFloat>("clamp_indirect", 0.f);
+        /* glass_split: at the first two surfaces a camera path meets, where they are smooth glass, the reflection is taken with this chance
+           in place of Fresnel's (a pane's 4 % a side: at 16 samples what a window mirrors came in one or two of them, and the dot removal
+           and the denoiser took it for fireflies), each branch weighed by Fresnel's share over its chance: unbiased. Roulette goes by the
+           throughput without that weight. 0: off. With runtime_settings an input (rt_glass_split) */
+        m_glass_split = props.get<ScalarFloat>("glass_split", 0.f);
+        if (m_glass_split < 0.f || m_glass_split > .9f)
+            Throw("glass_split must be 0 .. 0.9");
         m_unpolarized = props.get<bool>("unpolarized", false);
         /* polar_first (polarized variants): a path carries its Mueller matrix through its first rough vertex (and the mirrors and
            glass before it) only; from there on its light's intensity, by the unpolarized path. What is left out is the polarization
@@ -206,6 +213,7 @@ public:
             m_rt_unpolarized = dr::opaque<UInt32>(m_unpolarized ? 1u : 0u);
             m_rt_sky_nir = dr::opaque<Float>(m_sky_nir);
             m_rt_clamp = dr::opaque<Float>(m_clamp_indirect);
+            m_rt_split = dr::opaque<Float>(m_glass_split);
             m_rt_ris = dr::opaque<UInt32>(std::max(m_ris, 1u));
             m_rt_glass = dr::opaque<UInt32>(m_glass_nee ? 1u : 0u);
             m_rt_lod = dr::opaque<UInt32>(m_secondary_lod ? 1u : 0u);
@@ -382,6 +390,7 @@ public:
             cb->put("rt_unpolarized", m_rt_unpolarized, ParamFlags::NonDifferentiable);
             cb->put("rt_sky_nir", m_rt_sky_nir, ParamFlags::NonDifferentiable);
             cb->put("rt_clamp_indirect", m_rt_clamp, ParamFlags::NonDifferentiable);
+            cb->put("rt_glass_split", m_rt_split, ParamFlags::NonDifferentiable);
             cb->put("rt_ris", m_rt_ris, ParamFlags::NonDifferentiable);
             cb->put("rt_glass", m_rt_glass, ParamFlags::NonDifferentiable);
             cb->put("rt_lod", m_rt_lod, ParamFlags::NonDifferentiable);
@@ -733,7 +742,7 @@ public:
         PreliminaryIntersection3f pi;
         UnpolarizedSpectrum throughput;
         dr::Array<UnpolarizedSpectrum, 4> stokes;
-        Float eta, prev_bsdf_pdf, primary_dist;
+        Float eta, prev_bsdf_pdf, primary_dist, fair;
         UInt32 depth;
         Interaction3f prev_si;
         Bool valid_ray, prev_bsdf_delta, prev_nondiffuse, rough_seen, prev_caustic, glass_chain, active;
@@ -1015,6 +1024,7 @@ public:
             Bool glass_chain;   // glass_nee: glass transmissions only since the last rough bounce
             Bool settled;       // polar_first: a vertex that takes polarization away has been passed
             Float primary_dist; // far_albedo: the path's length to its first rough vertex
+            Float fair;         // glass_split: the weight its choices have put on the path
             Float dist;         // phasor_freqs: the path's length to its last vertex
             Point3f pos;        // phasor_freqs: that vertex (the ray's origin at first)
             dr::Array<Float, 9> ph;   // phasor_freqs: Re, Im per frequency, and the total
@@ -1023,7 +1033,7 @@ public:
 
             DRJIT_STRUCT(LoopState, ray, pi, throughput, result, eta, depth, \
                 valid_ray, prev_si, prev_bsdf_pdf, prev_bsdf_delta,
-                prev_nondiffuse, rough_seen, prev_caustic, glass_chain, settled, primary_dist, dist, pos, ph, active, sampler)
+                prev_nondiffuse, rough_seen, prev_caustic, glass_chain, settled, primary_dist, fair, dist, pos, ph, active, sampler)
         } ls = {
             ray,
             pi,
@@ -1041,6 +1051,7 @@ public:
             /* glass_chain  = */ Bool(false),
             /* settled      = */ Bool(false),
             /* primary_dist = */ Float(0.f),
+            /* fair = */ Float(1.f),
             /* dist = */ Float(0.f),
             /* pos = */ ray.o,
             /* ph = */ dr::zeros<dr::Array<Float, 9>>(),
@@ -1057,6 +1068,7 @@ public:
                 ls.prev_bsdf_delta = from->prev_bsdf_delta;  ls.prev_nondiffuse = from->prev_nondiffuse;
                 ls.rough_seen = from->rough_seen;            ls.prev_caustic = from->prev_caustic;
                 ls.glass_chain = from->glass_chain;          ls.primary_dist = from->primary_dist;
+                ls.fair = from->fair;
             }
         }
 
@@ -1278,6 +1290,17 @@ public:
             Float sample_1 = ls.sampler->next_1d();
             Point2f sample_2 = ls.sampler->next_2d();
 
+            // glass_split: the branch chosen here, the BSDF told so by a sample at either end of its range
+            Float split = m_runtime ? m_rt_split : Float(m_glass_split);
+            Mask pane = false, mirrored = false;
+            if (m_runtime || m_glass_split > 0.f) {
+                UInt32 fl = bsdf->flags();
+                pane = (split > 0.f) && !ls.rough_seen && (ls.depth < 2u) && has_flag(fl, BSDFFlags::DeltaTransmission) &&
+                       has_flag(fl, BSDFFlags::DeltaReflection) && !has_flag(fl, BSDFFlags::Smooth) && !has_flag(fl, BSDFFlags::Null);
+                mirrored = sample_1 < split;
+                dr::masked(sample_1, pane) = dr::select(mirrored, 0.f, dr::OneMinusEpsilon<Float>);
+            }
+
             // secondary_lod: after the path's first vertex the BSDF sees a marked copy (cyclestex: fewer noise octaves)
             SurfaceInteraction3f si_b = si;
             if (m_secondary_lod) {
@@ -1286,6 +1309,14 @@ public:
             }
             auto [bsdf_val_m, bsdf_pdf, bsdf_sample, bsdf_weight_m]
                 = bsdf->eval_pdf_sample(bsdf_ctx, si_b, wo, sample_1, sample_2);
+            if (m_runtime || m_glass_split > 0.f) {
+                // (its pdf is the branch's Fresnel share; 1: total reflection, taken either way)
+                Float chance = dr::select(bsdf_sample.pdf > 1.f - 1e-6f, 1.f, dr::select(mirrored, split, 1.f - split)),
+                      scale = bsdf_sample.pdf / chance;
+                dr::masked(bsdf_weight_m, pane) = bsdf_weight_m * scale;
+                dr::masked(bsdf_sample.pdf, pane) = chance;
+                dr::masked(ls.fair, pane) = ls.fair * scale;
+            }
             Float cos_far = 0.f;   // far_albedo: the light sample's cosine on the shading side
             if (m_far_albedo) {
                 Float side = dr::mulsign(Float(1.f), Frame3f::cos_theta(si.wi));
@@ -1477,7 +1508,7 @@ public:
 
             dr::masked(ls.depth, si.is_valid()) += 1;
 
-            Float throughput_max = dr::max(intensity(ls.throughput));
+            Float throughput_max = dr::max(intensity(ls.throughput)) / ls.fair;
 
             Float rr_prob = dr::minimum(throughput_max * dr::square(ls.eta), .95f);
             Mask rr_active = m_runtime ? Mask(ls.depth >= m_rt_rr_depth) : Mask(ls.depth >= m_rr_depth),
@@ -1555,7 +1586,7 @@ public:
         if constexpr (is_polarized_v<S>) {
             if (to) {
                 UnpolarizedSpectrum t = intensity(ls.throughput), inv = dr::select(t > 0.f, dr::rcp(t), 0.f);
-                *to = { ls.ray, ls.pi, t, {}, ls.eta, ls.prev_bsdf_pdf, ls.primary_dist, ls.depth, ls.prev_si, ls.valid_ray,
+                *to = { ls.ray, ls.pi, t, {}, ls.eta, ls.prev_bsdf_pdf, ls.primary_dist, ls.fair, ls.depth, ls.prev_si, ls.valid_ray,
                         ls.prev_bsdf_delta, ls.prev_nondiffuse, ls.rough_seen, ls.prev_caustic, ls.glass_chain, ls.active };
                 for (size_t i = 0; i < 4; ++i) {
                     if constexpr (is_rows_v<Carried>)
@@ -1715,6 +1746,8 @@ public:
     Float m_rt_sky_nir;
     ScalarFloat m_clamp_indirect = 0.f;
     Float m_rt_clamp;
+    ScalarFloat m_glass_split = 0.f;
+    Float m_rt_split;
     std::string m_assist;
     std::string m_hidden;
     std::string m_hidden_spec;
@@ -1774,7 +1807,7 @@ public:
 
     MI_DECLARE_CLASS(PathNoCausticsIntegrator)
     MI_TRAVERSE_CB(Base, m_grid_meta, m_grid_pdf, m_grid_prob, m_grid_alias, m_grid_lut, m_hidden_tab, m_rt_max_depth,
-                   m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized, m_rt_sky_nir, m_rt_clamp, m_rt_ris, m_rt_glass, m_rt_lod,
+                   m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized, m_rt_sky_nir, m_rt_clamp, m_rt_split, m_rt_ris, m_rt_glass, m_rt_lod,
                    m_rt_far_on, m_rt_far_near, m_rt_far_far, m_albedo_tab, m_rt_portal, m_portal_tab, m_rt_gate_lo, m_rt_gate_hi)
 };
 

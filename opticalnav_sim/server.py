@@ -775,6 +775,9 @@ FLIR_GPU = os.environ.get("OPTICALNAV_FLIR_GPU", "1") != "0"   # a mosaic view's
 RIS_CANDIDATES = int(os.environ.get("OPTICALNAV_RIS", "16"))
 # a frame's replays compared before they are averaged, fireflies capped (fireflies.PassCap); a view's "cap_passes": false: plain mean
 CAP_PASSES = os.environ.get("OPTICALNAV_CAP_PASSES", "1") != "0"
+# At the first two surfaces of a camera path, where they are smooth glass, the reflection is taken with this chance in place of Fresnel's 4 %
+# (path_nocaustics glass_split): unbiased, the mirrored room in a pane comes in a quarter of the samples. A view's "glass_split"; 0: off.
+GLASS_SPLIT = float(os.environ.get("OPTICALNAV_GLASS_SPLIT", "0.25"))
 CAP_POSE_PASSES = 4   # replays a pose of a moving exposure needs to be compared on its own
 FREEZE_DEBUG = os.environ.get("OPTICALNAV_FREEZE_DEBUG", "0") != "0"   # name what changed when a replay records
 # Settling (Resident._absorb) leaves the sky map alone: its first change after a recording records the render again
@@ -2501,6 +2504,7 @@ class Look:
     unpolarized: bool = False        # a polarized scene rendered without polarization (path_nocaustics unpolarized)
     ris: int = 0                     # light candidates per light sample (path_nocaustics ris); 0: RIS_CANDIDATES
     clamp_indirect: float = 0.0      # Cycles' Clamp Indirect on RGB (path_nocaustics clamp_indirect); 0: off
+    glass_split: float = 0.0         # the chance of a pane's reflection for a camera path (GLASS_SPLIT); 0: Fresnel's own
     polar_paths: str = "full"        # how a polarized path is carried (POLAR_PATHS, or "analyzer:<degrees>")
     cap_passes: bool = CAP_PASSES    # fireflies found by comparing the frame's replays (fireflies.PassCap)
     glass_nee: bool = True           # light samples through thin glass (GLASS_NEE): off for this view when False
@@ -3203,7 +3207,8 @@ class Resident:
                   "rt_caustics": int(bool(caustics)),
                   "rt_sky_nir": float(sky),
                   # Cycles' Clamp Indirect on the visible lanes (an RGB lights pass's fireflies); a plugin without it ignores it
-                  "rt_clamp_indirect": float(getattr(self, "clamp_indirect", 0.0)) if name in ("passive", "split", "own") else 0.0}
+                  "rt_clamp_indirect": float(getattr(self, "clamp_indirect", 0.0)) if name in ("passive", "split", "own") else 0.0,
+                  "rt_glass_split": float(getattr(self, "glass_split", 0.0))}
         if RIS_CANDIDATES:
             values["rt_ris"] = max(int(getattr(self, "ris", 0) or RIS_CANDIDATES), 1)
         if GLASS_NEE:
@@ -3285,7 +3290,7 @@ class Resident:
             for k in p.keys():
                 short = k.rsplit(".", 1)[-1]
                 if short in values:   # opaque: a new value, the same recording
-                    p[k] = dr.opaque(mi.Float if short in ("rt_sky_nir", "rt_far_near", "rt_far_far", "rt_portal", "rt_gate_lo", "rt_gate_hi", "rt_clamp_indirect") else mi.UInt32, values[short])
+                    p[k] = dr.opaque(mi.Float if short in ("rt_sky_nir", "rt_far_near", "rt_far_far", "rt_portal", "rt_gate_lo", "rt_gate_hi", "rt_clamp_indirect", "rt_glass_split") else mi.UInt32, values[short])
             p.update()
             self._runtime_written[key] = dict(values)
         return it
@@ -4232,6 +4237,7 @@ class Resident:
         self.split = bool(look.split)  # likewise
         self.ris = int(look.ris or RIS_CANDIDATES)  # light candidates (an input of the runtime integrators)
         self.clamp_indirect = float(look.clamp_indirect)  # likewise
+        self.glass_split = float(look.glass_split)        # likewise
         self.polar_paths = "full" if self.unpolarized else look.polar_paths   # a constant of the traced code: a recording of its own
         self.mosaic_film = None                                               # (width, spp) of a pass, for a mosaic's integrator
         self.glass_nee = bool(look.glass_nee)  # light samples through glass (likewise)
@@ -6048,6 +6054,9 @@ class Renderer:
         clamp_indirect = float(view.get("clamp_indirect") or 0.0)
         if not 0.0 <= clamp_indirect <= 1e9:
             raise ValueError("clamp_indirect out of range")
+        glass_split = float(view.get("glass_split", GLASS_SPLIT))   # the chance a camera path takes a pane's reflection; 0: Fresnel's own
+        if not 0.0 <= glass_split <= 0.9:
+            raise ValueError("glass_split is 0..0.9")
         # light samples through thin glass (GLASS_NEE): off unless a view asks ("quality": "reference" does), even on a server
         # started with OPTICALNAV_GLASS_NEE=1 (on for every view it added 4-8x noise at 16 spp on PH56)
         glass_nee = bool(view.get("glass_nee", False))
@@ -6215,7 +6224,7 @@ class Renderer:
                 mirrors, lamps, flash_scale, flash_pdf, flash_offset, max_depth, caustics, split, nir_range, rr_depth,
                 renderer, raster_aa, placed, moved, solid_filter, light_scale, ris, glass_nee, secondary_lod,
                 far_albedo, far_albedo_m, sun, shutter, blurs, portal, phasor, transient, nir_materials_on, max_radiance,
-                clamp_indirect, cap_passes, polar_paths)
+                clamp_indirect, cap_passes, glass_split, polar_paths)
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None,
@@ -6237,7 +6246,7 @@ class Renderer:
                                                                         solid_filter, light_scale, ris, glass_nee,
                                                                         secondary_lod, far_albedo, far_albedo_m,
                                                                         sun, shutter, blurs, portal, phasor, transient, nir_materials_on, max_radiance,
-                                                                        clamp_indirect, cap_passes, polar_paths) = key
+                                                                        clamp_indirect, cap_passes, glass_split, polar_paths) = key
         if renderer == "cycles":  # a Blender process, not a Mitsuba scene: nothing of the path tracer is loaded for it
             return self._cycles_start(key, cams, started - submitted)
         if only_resident and not any(k[0] == scan for k in self.cache):
@@ -6287,13 +6296,13 @@ class Renderer:
                 looks = {2: Look(hidden, lights, env, env_scale, env_rot, band=2, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
-                               light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, cap_passes=cap_passes, polar_paths=polar_paths, glass_nee=glass_nee, secondary_lod=secondary_lod,
+                               light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, cap_passes=cap_passes, glass_split=glass_split, polar_paths=polar_paths, glass_nee=glass_nee, secondary_lod=secondary_lod,
                                far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)}
             else:  # one band per render
                 looks = {b: Look(hidden, lights, env, env_scale, env_rot, band=b, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
-                               light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, cap_passes=cap_passes, polar_paths=polar_paths, glass_nee=glass_nee, secondary_lod=secondary_lod,
+                               light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, cap_passes=cap_passes, glass_split=glass_split, polar_paths=polar_paths, glass_nee=glass_nee, secondary_lod=secondary_lod,
                                far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)
                          for b in {"rgb": (0,), "nir": (1,), "both": (0, 1)}[bands]}
             if renderer in ("raster", "solid"):  # the rasterized preview (raster.py): drawn here, one image a view
