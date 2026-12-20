@@ -1,0 +1,353 @@
+diff --git a/Source/Falcor/Core/Platform/Linux/Linux.cpp b/Source/Falcor/Core/Platform/Linux/Linux.cpp
+index 28a8a7c..6006cc7 100644
+--- a/Source/Falcor/Core/Platform/Linux/Linux.cpp
++++ b/Source/Falcor/Core/Platform/Linux/Linux.cpp
+@@ -31,7 +31,6 @@
+ #include "Utils/Logger.h"
+ #include "Utils/StringUtils.h"
+ 
+-#include <gtk/gtk.h>
+ 
+ #include <iostream>
+ #include <unistd.h>
+@@ -92,34 +91,7 @@ uint32_t msgBox(
+     uint32_t defaultButtonId
+ )
+ {
+-    if (!gtk_init_check(0, nullptr))
+-        FALCOR_THROW("Failed to initialize GTK.");
+-
+-    GtkWidget* pParent = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+-    GtkWidget* pDialog = gtk_message_dialog_new(
+-        GTK_WINDOW(pParent), // parent
+-        GTK_DIALOG_MODAL,    // flags
+-        GTK_MESSAGE_INFO,    // type
+-        GTK_BUTTONS_NONE,    // buttons
+-        "%s",                // message_format
+-        msg.c_str()          // args
+-    );
+-
+-    for (const auto& button : buttons)
+-    {
+-        gtk_dialog_add_button(GTK_DIALOG(pDialog), button.title.c_str(), (gint)button.id);
+-    }
+-
+-    gtk_window_set_title(GTK_WINDOW(pDialog), title.c_str());
+-    gint result = gtk_dialog_run(GTK_DIALOG(pDialog));
+-    gtk_widget_destroy(pDialog);
+-    gtk_widget_destroy(pParent);
+-    while (gtk_events_pending())
+-    {
+-        gtk_main_iteration();
+-    }
+-
+-    return result;
++    (void)title; (void)msg; (void)buttons; (void)icon; return defaultButtonId; // headless: no GTK
+ }
+ 
+ size_t executeProcess(const std::string& appName, const std::string& commandLineArgs)
+@@ -268,71 +240,7 @@ std::optional<std::string> getEnvironmentVariable(const std::string& varName)
+ template<bool bOpen>
+ bool fileDialogCommon(const FileDialogFilterVec& filters, std::filesystem::path& path)
+ {
+-    if (!gtk_init_check(0, nullptr))
+-        FALCOR_THROW("Failed to initialize GTK.");
+-
+-    GtkWidget* pParent = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+-    GtkWidget* pDialog = nullptr;
+-    gint result = 0;
+-
+-    bool success = false;
+-    if (bOpen)
+-    {
+-        pDialog = gtk_file_chooser_dialog_new(
+-            "Open File",                  // title
+-            GTK_WINDOW(pParent),          // parent
+-            GTK_FILE_CHOOSER_ACTION_OPEN, // action
+-            "_Cancel",                    // button text
+-            GTK_RESPONSE_CANCEL,          // button response id
+-            "_Open",                      // button text
+-            GTK_RESPONSE_ACCEPT,          // button response id
+-            NULL                          // end of buttons
+-        );
+-
+-        result = gtk_dialog_run(GTK_DIALOG(pDialog));
+-        if (result == GTK_RESPONSE_ACCEPT)
+-        {
+-            gchar* gtkFilename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(pDialog));
+-            path = static_cast<const char*>(gtkFilename);
+-            g_free(gtkFilename);
+-            success = true;
+-        }
+-    }
+-    else
+-    {
+-        pDialog = gtk_file_chooser_dialog_new(
+-            "Save File",                  // title
+-            GTK_WINDOW(pParent),          // parent
+-            GTK_FILE_CHOOSER_ACTION_SAVE, // action
+-            "_Cancel",                    // button text
+-            GTK_RESPONSE_CANCEL,          // button response id
+-            "_Save",                      // button text
+-            GTK_RESPONSE_ACCEPT,          // button response id
+-            NULL                          // end of buttons
+-        );
+-
+-        GtkFileChooser* pAsChooser = GTK_FILE_CHOOSER(pDialog);
+-
+-        gtk_file_chooser_set_do_overwrite_confirmation(pAsChooser, TRUE);
+-        gtk_file_chooser_set_current_name(pAsChooser, "");
+-
+-        result = gtk_dialog_run(GTK_DIALOG(pDialog));
+-        if (result == GTK_RESPONSE_ACCEPT)
+-        {
+-            char* gtkFilename = gtk_file_chooser_get_filename(pAsChooser);
+-            path = std::filesystem::path(gtkFilename);
+-            g_free(gtkFilename);
+-            success = true;
+-        }
+-    }
+-
+-    gtk_widget_destroy(pDialog);
+-    gtk_widget_destroy(pParent);
+-    while (gtk_events_pending())
+-    {
+-        gtk_main_iteration();
+-    }
+-    return success;
++    (void)filters; (void)path; return false; // headless: no GTK
+ }
+ 
+ bool openFileDialog(const FileDialogFilterVec& filters, std::filesystem::path& path)
+diff --git a/Source/Falcor/Core/Platform/Linux/ProgressBarLinux.cpp b/Source/Falcor/Core/Platform/Linux/ProgressBarLinux.cpp
+index 83679da..40adf3d 100644
+--- a/Source/Falcor/Core/Platform/Linux/ProgressBarLinux.cpp
++++ b/Source/Falcor/Core/Platform/Linux/ProgressBarLinux.cpp
+@@ -28,94 +28,12 @@
+ #include "Core/Platform/ProgressBar.h"
+ #include "Core/Error.h"
+ 
+-#include <gtk/gtk.h>
+-
+-#include <chrono>
+-#include <thread>
+-
+ namespace Falcor
+ {
+-struct ProgressBar::Window
+-{
+-    bool running;
+-    std::thread thread;
+-
+-    Window(const std::string& msg)
+-    {
+-        running = true;
+-        thread = std::thread(threadFunc, this, msg);
+-    }
+-
+-    ~Window()
+-    {
+-        running = false;
+-        thread.join();
+-    }
+-
+-    static void threadFunc(ProgressBar::Window* pThis, std::string msg)
+-    {
+-        // Create window
+-        GtkWidget* pWindow = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+-        gtk_window_set_position(GTK_WINDOW(pWindow), GTK_WIN_POS_CENTER_ALWAYS);
+-        gtk_window_set_decorated(GTK_WINDOW(pWindow), FALSE);
+-
+-        GtkWidget* pVBox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+-        gtk_container_add(GTK_CONTAINER(pWindow), pVBox);
+-
+-        // Create label for message
+-        GtkWidget* pLabel = gtk_label_new(msg.c_str());
+-        gtk_label_set_justify(GTK_LABEL(pLabel), GTK_JUSTIFY_CENTER);
+-        gtk_label_set_lines(GTK_LABEL(pLabel), 1);
+-        gtk_box_pack_start(GTK_BOX(pVBox), pLabel, TRUE, FALSE, 0);
+-
+-        // Create and attach progress bar
+-        GtkWidget* pBar = gtk_progress_bar_new();
+-        gtk_box_pack_start(GTK_BOX(pVBox), pBar, TRUE, FALSE, 0);
+-
+-        guint pulseTimerId = g_timeout_add(100, pulseTimer, pBar);
+-
+-        gtk_widget_show_all(pWindow);
+-
+-        while (pThis->running || gtk_events_pending())
+-        {
+-            gtk_main_iteration_do(FALSE);
+-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+-        }
+-
+-        gtk_window_close(GTK_WINDOW(pWindow));
+-
+-        g_source_remove(pulseTimerId);
+-        gtk_widget_destroy(pWindow);
+-    }
+-
+-    // At regular intervals, pulse the progress bar
+-    static gboolean pulseTimer(gpointer pGtkData)
+-    {
+-        GtkWidget* pBar = (GtkWidget*)pGtkData;
+-        gtk_progress_bar_pulse(GTK_PROGRESS_BAR(pBar));
+-        return TRUE;
+-    }
+-};
+-
++// headless build: no GTK, the progress bar shows nothing
++struct ProgressBar::Window {};
+ ProgressBar::ProgressBar() {}
+-
+-ProgressBar::~ProgressBar()
+-{
+-    close();
+-}
+-
+-void ProgressBar::show(const std::string& msg)
+-{
+-    close();
+-
+-    if (!gtk_init_check(0, nullptr))
+-        FALCOR_THROW("Failed to initialize GTK.");
+-
+-    mpWindow = std::make_unique<Window>(msg);
+-}
+-
+-void ProgressBar::close()
+-{
+-    mpWindow.reset();
+-}
++ProgressBar::~ProgressBar() { close(); }
++void ProgressBar::show(const std::string&) {}
++void ProgressBar::close() { mpWindow.reset(); }
+ } // namespace Falcor
+diff --git a/Source/Falcor/Scene/Material/BasicMaterial.h b/Source/Falcor/Scene/Material/BasicMaterial.h
+index 2d78199..15c6bb3 100644
+--- a/Source/Falcor/Scene/Material/BasicMaterial.h
++++ b/Source/Falcor/Scene/Material/BasicMaterial.h
+@@ -210,6 +210,8 @@ namespace Falcor
+         /** Get the specular transmission.
+         */
+         float getSpecularTransmission() const { return (float)mData.specularTransmission; }
++        /// opticalnav: transmissive materials are non-opaque geometry, so shadow rays can pass glass (RaytracingInline).
++        bool isOpaque() const override { return Material::isOpaque() && getSpecularTransmission() == 0.f; }
+ 
+         /** Set the volume absorption (absorption coefficient).
+         */
+diff --git a/Source/Falcor/Scene/RaytracingInline.slang b/Source/Falcor/Scene/RaytracingInline.slang
+index 5d56119..f162996 100644
+--- a/Source/Falcor/Scene/RaytracingInline.slang
++++ b/Source/Falcor/Scene/RaytracingInline.slang
+@@ -33,6 +33,7 @@
+ */
+ #include "Scene/SceneDefines.slangh"
+ import Utils.Attributes;
++import Rendering.Materials.LobeType;
+ import Scene.Intersection;
+ import Scene.SDFs.SDFGridHitData;
+ __exported import Scene.Shading;
+@@ -265,6 +266,8 @@ bool traceSceneVisibilityRayImpl<let Flags : int>(const bool useAlphaTest, inout
+             const uint materialID = gScene.getMaterialID(hit.instanceID);
+ 
+             if (gScene.materials.alphaTest(v, materialID, 0.f)) continue;
++            // opticalnav: thin glass lets shadow rays through (as the Mitsuba server's pass-through); ponytail: no Fresnel loss (~8 %/pane)
++            if ((gScene.materials.getMaterialHeader(materialID).getActiveLobes() & (uint)LobeType::Transmission) != 0) continue;
+ 
+             rayQuery.CommitNonOpaqueTriangleHit();
+         }
+diff --git a/Source/Modules/CMakeLists.txt b/Source/Modules/CMakeLists.txt
+index 26a66af..d1a790f 100644
+--- a/Source/Modules/CMakeLists.txt
++++ b/Source/Modules/CMakeLists.txt
+@@ -1 +1,3 @@
+-add_subdirectory(USDUtils)
++if(FALCOR_ENABLE_USD AND FALCOR_HAS_NV_USD)  # headless build without USD: only USDImporter uses it
++    add_subdirectory(USDUtils)
++endif()
+diff --git a/Source/RenderPasses/CMakeLists.txt b/Source/RenderPasses/CMakeLists.txt
+index ea3f310..2adcfb5 100644
+--- a/Source/RenderPasses/CMakeLists.txt
++++ b/Source/RenderPasses/CMakeLists.txt
+@@ -10,6 +10,7 @@ add_subdirectory(FLIPPass)
+ add_subdirectory(GBuffer)
+ add_subdirectory(ImageLoader)
+ add_subdirectory(MinimalPathTracer)
++add_subdirectory(OpticalNavPT)
+ add_subdirectory(ModulateIllumination)
+ add_subdirectory(NRDPass)
+ add_subdirectory(OptixDenoiser)
+diff --git a/dependencies.xml b/dependencies.xml
+index 9ed0665..ed7b81a 100644
+--- a/dependencies.xml
++++ b/dependencies.xml
+@@ -9,13 +9,7 @@
+     <dependency name="tools_ninja" linkPath="tools/.packman/ninja">
+         <package name="ninja" version="1.10.2+pipeline2996563-${platform}" platforms="windows-x86_64 linux-x86_64" />
+     </dependency>
+-    <dependency name="tools_clang-format" linkPath="tools/.packman/clang-format">
+-        <package name="clang-format" version="15.0.6-windows-x86_64" platforms="windows-x86_64"/>
+-    </dependency>
+     <!-- Media -->
+-    <dependency name="media" linkPath="media">
+-        <package name="falcor_media" version="7acdf8b0" />
+-    </dependency>
+     <!-- Libraries -->
+     <dependency name="falcor_dependencies" linkPath="external/packman/deps">
+         <package name="falcor_dependencies" version="f80dd590-${platform}" platforms="windows-x86_64 linux-x86_64" />
+@@ -24,38 +18,18 @@
+     <dependency name="slang" linkPath="external/packman/slang">
+         <package name="slang" version="2024.1.34" remotes="github-slang" platforms="windows-x86_64 linux-x86_64"/>
+     </dependency>
+-    <dependency name="pix" linkPath="external/packman/pix">
+-        <package name="WinPixEventRuntime" version="1.0.190604001" platforms="windows-x86_64" />
+-    </dependency>
+     <dependency name="python" linkPath="external/packman/python">
+         <package name="python" version="3.10.11+nv1-${platform}" platforms="windows-x86_64 linux-x86_64" />
+     </dependency>
+     <dependency name="nanovdb" linkPath="external/packman/nanovdb">
+         <package name="nanovdb" version="32.3.3-37-${platform}-release" platforms="windows-x86_64 linux-x86_64" />
+     </dependency>
+-    <dependency name="dxcompiler" linkPath="external/packman/dxcompiler">
+-        <package name="dxcompiler" version="1.7.2207" platforms="windows-x86_64" />
+-    </dependency>
+-    <dependency name="agility-sdk" linkPath="external/packman/agility-sdk">
+-        <package name="agility-sdk" version="1.4.10" platforms="windows-x86_64"/>
+-    </dependency>
+     <dependency name="nvtt" linkPath="external/packman/nvtt">
+         <package name="nvtt" version="3.1.6-${platform}" platforms="windows-x86_64 linux-x86_64" />
+     </dependency>
+-    <dependency name="nv-usd-release" linkPath="external/packman/nv-usd-release">
+-        <package name="nv-usd" version="22.11.nv.0.2.424.27f22922-win64_nopy_release-dev_omniverse" platforms="windows-x86_64" />
+-        <package name="nv-usd" version="22.11.nv.0.2.424.27f22922-linux64_nopy-centos_release-dev_omniverse" platforms="linux-x86_64" />
+-    </dependency>
+-    <dependency name="nv-usd-debug" linkPath="external/packman/nv-usd-debug">
+-        <package name="nv-usd" version="22.11.nv.0.2.424.27f22922-win64_nopy_debug-dev_omniverse" platforms="windows-x86_64" />
+-        <package name="nv-usd" version="22.11.nv.0.2.424.27f22922-linux64_nopy-centos_debug-dev_omniverse" platforms="linux-x86_64" />
+-    </dependency>
+     <dependency name="rtxdi" linkPath="external/packman/rtxdi">
+         <package name="rtxdi" version="1.3.0-falcor" platforms="windows-x86_64 linux-x86_64" />
+     </dependency>
+-    <dependency name="nrd" linkPath="external/packman/nrd">
+-        <package name="nrd" version="3.1.0-falcor-windows-x86_64" platforms="windows-x86_64" />
+-    </dependency>
+     <dependency name="dlss" linkPath="external/packman/dlss">
+         <package name="dlss" version="3.5.0" platforms="windows-x86_64 linux-x86_64" />
+     </dependency>
+diff --git a/external/CMakeLists.txt b/external/CMakeLists.txt
+index 1ac4d68..b1cf968 100644
+--- a/external/CMakeLists.txt
++++ b/external/CMakeLists.txt
+@@ -8,10 +8,7 @@ target_link_libraries(d3d12 INTERFACE dxgi.lib d3d12.lib)
+ 
+ # On Linux, we need GTK3.
+ if(FALCOR_LINUX)
+-    find_package(GTK3 REQUIRED)
+-    add_library(gtk3 INTERFACE)
+-    target_include_directories(gtk3 INTERFACE ${GTK3_INCLUDE_DIRS})
+-    target_link_libraries(gtk3 INTERFACE ${GTK3_LIBRARIES})
++    add_library(gtk3 INTERFACE)  # headless build: no GTK
+ endif()
+ 
+ # -----------------------------------------------------------------------------

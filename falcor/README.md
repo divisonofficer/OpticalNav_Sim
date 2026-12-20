@@ -12,7 +12,7 @@ Falcor(FalcorComp 기반, BSD-3) 위에 만든 OpticalNavPT 렌더 패스다.
 폴더:
 - `OpticalNavPT/`: 렌더 패스 소스 (Falcor `Source/RenderPasses/OpticalNavPT/`에 넣는다)
 - `tools/`: 장면 변환, 렌더 스크립트
-- `falcor_changed/`: Falcor 원본에서 고친 파일 (FILES.md 참고)
+- `falcor.patch`: Falcor 원본에서 고친 내용 전부 (FILES.md 참고)
 
 ## Falcor 저장소
 
@@ -30,7 +30,7 @@ cmake --build build/linux-gcc --config Release -j 32 --target OpticalNavPT
 - 소스 빌드가 필요한 이유: Python API(wheel)로는 직접 만든 패스에 장면을 붙일 수 없다.
 - 의존성은 packman으로 받았고, USD/미디어 관련은 빼서 줄였다.
 - `OpticalNavPT/`를 `Source/RenderPasses/`에 넣고 `Source/RenderPasses/CMakeLists.txt`에
-  `add_subdirectory(OpticalNavPT)`를 추가한다 (`falcor_changed/Source/RenderPasses/CMakeLists.txt`).
+  `add_subdirectory(OpticalNavPT)`를 추가한다 (`falcor.patch`에 들어 있음).
 
 ## 실행 환경
 
