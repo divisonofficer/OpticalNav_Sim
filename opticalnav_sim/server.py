@@ -6010,8 +6010,9 @@ class Renderer:
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None,
-               only_resident: bool = False, aov: bool = False):
+               only_resident: bool = False, aov: bool = False, jai: tuple | None = None):
         """Main-thread half one: queue the views on the GPU. Returns the second half (see submit_pipelined).
+        ``jai``: (JaiPictures, seed) of a single view's camera (_jai_behind): its picture is queued behind the denoiser (out["jai"]).
         ``hfovs``: each camera's field of view (several cameras in one batch call); default the key's.
         ``only_resident``: render only if the scene is loaded now (checked here, on the thread that loads and evicts, so
         no request queued before this one can have swapped it unseen): a viewer asks so, and never takes the GPU back."""
@@ -6093,7 +6094,7 @@ class Renderer:
             if self.kernel_history:
                 self.dr.kernel_history()  # discard kernels launched before this call
             t0 = time.perf_counter()
-            denoised = False
+            denoised, jai_picture = False, None
             if len(cams) == 1:  # the pipelined path
                 # a two-pass frame (active = passive + flash, a linear Stokes sum) is one "active" render call
                 run = ("active",) if passes == ("passive", "flash") else passes
@@ -6131,6 +6132,13 @@ class Renderer:
                         split_ = {**only[0][1], "guides_s": t_clean - t_guides, "clean_s": time.perf_counter() - t_clean}
                         handles = {b: [(x, split_ if i == 0 else {})] for i, (b, x) in enumerate(clean.items())}
                         denoised = True
+                        if jai is not None and len(clean) == 2:
+                            dr, mi = self.dr, self.mi
+                            tidy = lambda v: dr.clip(dr.select(dr.isnan(v), 0.0, v), 0.0, 6e4)
+                            at = dr.arange(mi.UInt32, int(width) * int(height)) * 3
+                            grey = sum(dr.gather(mi.Float, clean[1].array, at + k) * float(LUMA[k]) for k in range(3))
+                            got, unpack = self._jai_on_gpu().queue(jai[0], tidy(clean[0].array), tidy(grey), int(height), int(width), jai[1])
+                            jai_picture = (got if self.readback is None else self.readback.start(got, (dr.width(got),)), unpack)
                 if self.readback is not None:  # each image copied out behind its own kernels (readback.py)
                     handles = {b: [(h[0] if isinstance(h[0], np.ndarray) else self.readback.start(h[0]), *h[1:])
                                    for h in hs] for b, hs in handles.items()}
@@ -6194,6 +6202,8 @@ class Renderer:
                      "normal": np.array(g[1], dtype=np.float32).reshape(int(height), int(width), 3),
                      "instance": np.array(ids[0], dtype=np.int32).reshape(int(height), int(width)),
                      "material": np.array(ids[1], dtype=np.int32).reshape(int(height), int(width))} for g, ids in aovs]
+                jai_out = None if jai_picture is None else jai_picture[1](
+                    jai_picture[0].result() if hasattr(jai_picture[0], "result") else np.array(jai_picture[0], dtype=np.float32))
                 render_s = launch_s + time.perf_counter() - t1
 
             def assemble():
@@ -6225,6 +6235,8 @@ class Renderer:
                             phasor_raw[..., :-1].reshape(phasor_raw.shape[0], phasor_raw.shape[1], len(phasor), 2)
                             .transpose(2, 3, 0, 1))
                         out["phasor_total"] = np.ascontiguousarray(phasor_raw[..., -1])
+                if jai_out is not None:
+                    outs[0]["jai"] = jai_out
                 for out, z in zip(outs, depth_maps or []):
                     out["depth"] = z
                 for out, a in zip(outs, aov_maps or []):
@@ -6593,11 +6605,23 @@ class Renderer:
         reply's "radiance" and "nir" stay the render's light. Options: "gamma" (0.45), "black_level" (a share of the range, 16/1023 assumed),
         "max_exposure_s" (0.03), "max_gain_db" (24), "exposure_s" (that time, auto gain), "noise", "seed", "unit".
         ``jai``: what develops a JaiPictures' frame (_develop_jai; None: the camera itself, on the host)."""
-        from .hw.jai_picture import JaiPictures
         if out.get("radiance") is None or out.get("nir") is None:
             raise ValueError('"camera": a JAI Fusion needs the view in "mode": "rgb" with "bands": "both"')
         if cam.get("lens"):
             raise ValueError('"camera": {"lens"} is not made for a JAI Fusion yet')
+        camera, seed = Renderer._prism_camera(view, cam)
+        if out.get("jai") is not None:   # made behind the render already (_start)
+            got = out["jai"]
+        else:
+            light = (np.asarray(out["radiance"])[..., :3], np.asarray(out["nir"]), seed)
+            got = jai(camera, *light) if jai is not None else camera(*light)
+        told = {k: np.array([v["exposure_ms"] / 1e3, v["gain_db"]], np.float32) for k, v in got["exposure"].items()}
+        return {"rgb": got["rgb"], "nir_camera": got["nir"], "nir_linear": got["nir_linear"], "exposure": told["rgb"], "nir_exposure": told["nir"]}
+
+    @staticmethod
+    def _prism_camera(view: dict, cam: dict) -> tuple:
+        """(JaiPictures, seed) of a view's JAI "camera" options; ValueError for one out of range."""
+        from .hw.jai_picture import JaiPictures
         gamma, top_s, top_db = float(cam.get("gamma", 0.45)), float(cam.get("max_exposure_s", 0.03)), float(cam.get("max_gain_db", 24.0))
         black = cam.get("black_level")
         if not 0.45 <= gamma <= 1.0 or not 1e-4 <= top_s <= 8.0 or not 0.0 <= top_db <= 24.0 or (black is not None and not 0.0 <= float(black) <= 0.25):
@@ -6606,18 +6630,34 @@ class Renderer:
         limits = {"exposure_limits": (float(fixed), float(fixed)) if fixed else (1.0e-4, top_s), "gain_limits": (0.0, top_db)}
         camera = JaiPictures(cam["model"], exposure=limits, nir_exposure=limits, black_level=None if black is None else float(black), gamma=gamma,
                              noise=bool(cam.get("noise", True)), unit=int(cam.get("unit", 0)))
-        light = (np.asarray(out["radiance"])[..., :3], np.asarray(out["nir"]), int(cam.get("seed", view.get("seed", 0))))
-        got = jai(camera, *light) if jai is not None else camera(*light)
-        told = {k: np.array([v["exposure_ms"] / 1e3, v["gain_db"]], np.float32) for k, v in got["exposure"].items()}
-        return {"rgb": got["rgb"], "nir_camera": got["nir"], "nir_linear": got["nir_linear"], "exposure": told["rgb"], "nir_exposure": told["nir"]}
+        return camera, int(cam.get("seed", view.get("seed", 0)))
 
     def _develop_jai(self, camera, radiance, nir, seed: int) -> dict:
         """A JAI Fusion's picture (hw.jai_picture.JaiPictures), on the render thread's GPU when it can be (JAI_GPU). On a request's thread."""
         from .hw.jai_gpu import JaiGpu
         if not (JAI_GPU and self.freeze and JaiGpu.supports(camera)):
             return camera(radiance, nir, seed)
-        gpu = self.__dict__.setdefault("_jai_gpu", JaiGpu(self.mi, static_cache))
-        return self.executor.submit_pipelined(gpu.start, camera, radiance, nir, seed).result()
+        return self.executor.submit_pipelined(self._jai_on_gpu().start, camera, radiance, nir, seed).result()
+
+    def _jai_on_gpu(self):
+        from .hw.jai_gpu import JaiGpu
+        if "_jai_gpu" not in self.__dict__:
+            self._jai_gpu = JaiGpu(self.mi, static_cache)
+        return self._jai_gpu
+
+    def _jai_behind(self, view: dict):
+        """(JaiPictures, seed) when a view's "camera" is a JAI Fusion whose picture can be made right behind its render, light and picture
+        read back together; None: as _camera_image does it, from the finished reply."""
+        from .hw import config
+        from .hw.jai_gpu import JaiGpu
+        cam = view.get("camera")
+        cam = {"model": cam} if isinstance(cam, str) else cam
+        if not (JAI_GPU and self.freeze and isinstance(cam, dict) and str(cam.get("model", "")).startswith("jai_")) or cam.get("lens") \
+                or cam["model"] not in config.CAMERAS or view.get("bands") != "both" or view.get("temporal") or view.get("upscale") \
+                or float(view.get("render_scale", 1.0)) != 1.0:
+            return None
+        camera, seed = self._prism_camera(view, cam)
+        return (camera, seed) if JaiGpu.supports(camera) else None
 
     # the outputs _finish handles itself (converted, left out on request, or internal); everything else passes through
     FINISHED_KEYS = frozenset({"rgb_src", "s0", "s1", "s2", "s3", "radiance", "nir", "nir_s0", "nir_s1", "nir_s2", "nir_s3",
@@ -6710,7 +6750,8 @@ class Renderer:
                                                   time.perf_counter(),
                                                   any(bool(v.get("depth")) for v in views[i:j]), hfovs,
                                                   any(bool(v.get("resident_only")) for v in views[i:j]),
-                                                  any(bool(v.get("aov")) for v in views[i:j])).result()
+                                                  any(bool(v.get("aov")) for v in views[i:j]),
+                                                  self._jai_behind(views[i]) if j == i + 1 else None).result()
             outs, kernels, render_s, denoise_s = done() if callable(done) else done  # (see _start: assemble)
             self._keep_last(key, checked[i][1], outs[0] if outs else None, views[i])
             t0 = time.perf_counter()

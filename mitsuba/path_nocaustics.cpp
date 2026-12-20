@@ -1156,7 +1156,8 @@ public:
             if (m_assist_mode == AssistMode::Split) {
                 // as 'only' samples it: the assist emitter alone, its own pdf, its shadow ray, and the flash rule
                 // (no light through a near-specular lobe after a rough bounce, whatever 'caustics' says)
-                Mask active_f = active_next && has_flag(bsdf->flags(), BSDFFlags::Smooth);
+                // (far_albedo's vertices have no BSDF: left out here, the flash lost nine tenths of its light on the second surface)
+                Mask active_f = active_next && (approx || has_flag(bsdf->flags(), BSDFFlags::Smooth));
                 auto [ds_f, em_f_m] = assist_emitter->sample_direction(si, ls.sampler->next_2d(), active_f);
                 S em_f = lift<S>(em_f_m);
                 active_f &= (ds_f.pdf != 0.f);
@@ -1176,8 +1177,13 @@ public:
                     active_f &= !occluded;
                     Vector3f wo_f = si.to_local(ds_f.d);
                     auto [val_f_m, pdf_f] = bsdf->eval_pdf(bsdf_ctx, si_b, wo_f, active_f);
-                    active_f &= !(ls.rough_seen && (pdf_f > m_specular_pdf_threshold));
                     S val_f = world_bsdf<S>(si, val_f_m, -wo_f);
+                    if (m_far_albedo) {
+                        Float cos_f = dr::maximum(dr::mulsign(Frame3f::cos_theta(wo_f), Frame3f::cos_theta(si.wi)), 0.f);
+                        dr::masked(pdf_f, approx) = cos_f * dr::InvPi<Float>;
+                        dr::masked(val_f, approx) = unpolarized_as<S>(albedo * (cos_f * dr::InvPi<Float>));
+                    }
+                    active_f &= !(ls.rough_seen && (pdf_f > m_specular_pdf_threshold));
                     Float mis_f = dr::select(ds_f.delta, 1.f, mis_weight(ds_f.pdf, pdf_f));
                     ls.result[active_f] = spec_fma(ls.throughput, val_f * em_f * mis_f, ls.result);
                 }

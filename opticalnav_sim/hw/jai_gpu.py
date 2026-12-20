@@ -151,12 +151,18 @@ class JaiGpu:
 
     def start(self, camera, radiance, nir, seed: int = 0):
         """Queue one picture; ``radiance`` (H x W x 3) and ``nir`` (H x W) of a render. Returns what waits for it."""
-        import drjit as dr
         mi = self.mi
         radiance, nir = (np.ascontiguousarray(np.clip(np.nan_to_num(np.asarray(a, np.float32), nan=0.0, posinf=6e4), 0.0, None)) for a in (radiance, nir))
         if radiance.ndim != 3 or nir.ndim != 2 or radiance.shape[:2] != nir.shape:
             raise ValueError(f"radiance H x W x 3 and nir H x W of one render, got {radiance.shape} and {nir.shape}")
-        h, w = nir.shape
+        out, unpack = self.queue(camera, mi.Float(radiance.ravel()), mi.Float(nir.ravel()), *nir.shape, seed)
+        return lambda: unpack(np.array(out, dtype=np.float32))
+
+    def queue(self, camera, radiance, nir, h: int, w: int, seed: int = 0):
+        """The same of light still on the GPU: ``radiance`` (h w 3) and ``nir`` (h w) flat arrays, finite and not negative. Returns (a GPU
+        array, what makes the picture of it once read back)."""
+        import drjit as dr
+        mi = self.mi
         W = camera.specs[0].sensor.width
         H = 2 * round(W * h / w / 2)
         if (h, w, H, W) not in self.tables:
@@ -174,14 +180,13 @@ class JaiGpu:
             settings.append([dr.opaque(mi.Float, float(v)) for v in (
                 sensor_model.responsivity(spec), s.full_well_e, auto.target, *auto.exposure_limits, *auto.gain_limits, s.dark_current_e_s,
                 s.full_well_e, s.k_dn_per_e or (top - black) / s.full_well_e, s.read_noise_e, black, top)])
-        out = self.frozen[key](mi.Float(radiance.ravel()), mi.Float(nir.ravel()), *tables, dr.opaque(mi.UInt32, (int(seed) * 31 + camera.unit) & 0x7FFFFFFF),
+        out = self.frozen[key](radiance, nir, *tables, dr.opaque(mi.UInt32, (int(seed) * 31 + camera.unit) & 0x7FFFFFFF),
                                dr.opaque(mi.Float, camera.gamma), settings)
         dr.eval(out)
 
-        def finish() -> dict:
-            a = np.array(out, dtype=np.float32)
+        def unpack(a: np.ndarray) -> dict:
             p = a[:5 * h * w].reshape(5, h, w)
             t = a[5 * h * w:].astype(float)
             return {"rgb": np.ascontiguousarray(p[:3].transpose(1, 2, 0)).astype(np.uint8), "nir": p[3].astype(np.uint8), "nir_linear": p[4].copy(),
                     "exposure": {n: {"exposure_ms": round(1e3 * t[2 * k], 3), "gain_db": round(t[2 * k + 1], 2)} for k, n in enumerate(("rgb", "nir"))}}
-        return finish
+        return out, unpack
