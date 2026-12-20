@@ -3597,7 +3597,8 @@ class Resident:
         """Queue the denoiser's guides for the camera ``c2w``: (albedo, normals), each a flat H*W*3 Dr.Jit array: the
         diffuse reflectance of the BSDF the ray through each pixel's centre meets first (its procedural textures too)
         and that surface's shading normal in world space (0 where the ray leaves the scene). A frozen function (the
-        BSDF call is traced once; the camera goes in as opaque values)."""
+        BSDF call is traced once; the camera goes in as opaque values). An RGBN variant adds a third: the near-infrared lane's
+        reflectance (H*W), the near-infrared image's own guide (a leaf is dark in red and bright there)."""
         import drjit as dr
         mi = self.mi
         self._pixel_dirs(width, height, hfov_deg)
@@ -3614,7 +3615,7 @@ class Resident:
                 n = si.sh_frame.n
                 # the default eval_diffuse_reflectance is the BSDF towards the normal times pi: a glossy peak (25 on a
                 # rough conductor) is clipped to white
-                albedo = [dr.select(valid, dr.clip(a[k], 0.0, 1.0), 0.0) for k in range(3)]
+                albedo = [dr.select(valid, dr.clip(a[k], 0.0, 1.0), 0.0) for k in range(4 if len(a) > 3 else 3)]
                 normal = [dr.select(valid, n[k], 0.0) for k in range(3)]
                 return albedo, normal
             frozen[key] = static_cache(dr.freeze(guides, backend=dr.JitBackend.CUDA, auto_opaque=False,
@@ -3633,6 +3634,9 @@ class Resident:
         for k in range(3):
             dr.scatter(a, albedo[k], idx + k)
             dr.scatter(nn, normal[k], idx + k)
+        if len(albedo) > 3:
+            dr.schedule(a, nn, albedo[3])
+            return a, nn, albedo[3]
         dr.schedule(a, nn)
         return a, nn
 
@@ -6103,7 +6107,11 @@ class Renderer:
                 guide_maps = None if guides is None else [
                     (np.array(a, dtype=np.float32).reshape(int(height), int(width), 3),
                      np.array(n, dtype=np.float32).reshape(int(height), int(width), 3), np.asarray(cams[0], np.float64))
-                    for a, n in guides]
+                    for a, n, *_ in guides]
+                # the near-infrared image's: its own reflectance as three equal channels, the same normals
+                nir_guides = None if guides is None else [
+                    (np.repeat(np.array(g[2], dtype=np.float32).reshape(int(height), int(width), 1), 3, axis=2) if len(g) > 2 else m[0],
+                     *m[1:]) for g, m in zip(guides, guide_maps)]
                 depth_maps = None if depths is None else [
                     z.result() if hasattr(z, "result") else np.array(z, dtype=np.float32).reshape(int(height), int(width))
                     for z in depths]
@@ -6130,7 +6138,7 @@ class Renderer:
                     dual = bands_out.pop(2)
                     bands_out[0] = [[v[:, m:m + int(width)] for v in views] for views in dual]
                     bands_out[1] = [[v[:, wm + m:wm + m + int(width)] for v in views] for views in dual]
-                outs, *rest = self._assemble(key, cams, bands_out, parts, render_s, guide_maps)
+                outs, *rest = self._assemble(key, cams, bands_out, parts, render_s, guide_maps, nir_guides)
                 if transient:
                     for out in outs:
                         out["transient"] = np.ascontiguousarray(transient_bins)
@@ -6262,7 +6270,7 @@ class Renderer:
         return (img, breakdown, *handles[0][2:])   # (a crop: every pass of a view renders the same way)
 
     def _assemble(self, key: tuple, cams: list, per_band: dict, parts: dict, render_s: float,
-                  guides: list | None = None) -> tuple:
+                  guides: list | None = None, nir_guides: list | None = None) -> tuple:
         scan, variant, mode, width, height, hfov, spp, seed, denoise = key[:9]
         t1 = time.perf_counter()
         kernels = {"kernels": 0, "codegen_s": 0.0, "compile_s": 0.0, "gpu_s": 0.0}
@@ -6277,17 +6285,17 @@ class Renderer:
         outs = []
         for i in range(len(cams)):
             out = {}
-            guide = guides[i] if guides else None
+            guide, nir_guide = guides[i] if guides else None, nir_guides[i] if nir_guides else None
             if 1 in per_band:  # near-infrared: the luminance of the band's (grey-material) render
                 passes = [views[i] for views in per_band[1]]
                 if mode == "rgb":
                     rad = passes[0][:, :, :3] if len(passes) == 1 else sum(p[:, :, :3] for p in passes)
-                    out["nir"] = (self._denoise(mode, rad) if denoise else rad) @ LUMA
+                    out["nir"] = (self._denoise(mode, rad, nir_guide) if denoise else rad) @ LUMA
                 else:
                     split = [stokes.split_channels(p)[1:] for p in passes]
                     n0, n1, n2, n3 = (sum(s[k] for s in split) for k in range(4))
                     if denoise:
-                        n0, n1, n2 = self._denoise_stokes(mode, n0, n1, n2)
+                        n0, n1, n2 = self._denoise_stokes(mode, n0, n1, n2, nir_guide)
                     out.update({f"nir_s{k}": v @ LUMA for k, v in enumerate((n0, n1, n2, n3))})
             if 0 not in per_band:
                 outs.append(out)
