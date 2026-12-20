@@ -223,6 +223,63 @@ index 83679da..40adf3d 100644
 +void ProgressBar::show(const std::string&) {}
 +void ProgressBar::close() { mpWindow.reset(); }
  } // namespace Falcor
+diff --git a/Source/Falcor/Scene/Animation/AnimationController.cpp b/Source/Falcor/Scene/Animation/AnimationController.cpp
+index 404e480..da9dd07 100644
+--- a/Source/Falcor/Scene/Animation/AnimationController.cpp
++++ b/Source/Falcor/Scene/Animation/AnimationController.cpp
+@@ -59,12 +59,22 @@ namespace Falcor
+         {
+             mpWorldMatricesBuffer = mpDevice->createStructuredBuffer(sizeof(float4x4), (uint32_t)mLocalMatrices.size(), ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, nullptr, false);
+             mpWorldMatricesBuffer->setName("AnimationController::mpWorldMatricesBuffer");
+-            mpPrevWorldMatricesBuffer = mpDevice->createStructuredBuffer(sizeof(float4x4), (uint32_t)mLocalMatrices.size(), ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, nullptr, false);
+-            mpPrevWorldMatricesBuffer->setName("AnimationController::mpPrevWorldMatricesBuffer");
+             mpInvTransposeWorldMatricesBuffer = mpDevice->createStructuredBuffer(sizeof(float4x4), (uint32_t)mLocalMatrices.size(), ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, nullptr, false);
+             mpInvTransposeWorldMatricesBuffer->setName("AnimationController::mpInvTransposeWorldMatricesBuffer");
+-            mpPrevInvTransposeWorldMatricesBuffer = mpDevice->createStructuredBuffer(sizeof(float4x4), (uint32_t)mLocalMatrices.size(), ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, nullptr, false);
+-            mpPrevInvTransposeWorldMatricesBuffer->setName("AnimationController::mpPrevInvTransposeWorldMatricesBuffer");
++            if (animations.empty() && skinningVertexData.empty())
++            {
++                // OpticalNav: no animations, so the previous frame's matrices share the current ones (half the transform
++                // memory; a node moved from Python gets no motion vector, which nothing of ours reads)
++                mpPrevWorldMatricesBuffer = mpWorldMatricesBuffer;
++                mpPrevInvTransposeWorldMatricesBuffer = mpInvTransposeWorldMatricesBuffer;
++            }
++            else
++            {
++                mpPrevWorldMatricesBuffer = mpDevice->createStructuredBuffer(sizeof(float4x4), (uint32_t)mLocalMatrices.size(), ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, nullptr, false);
++                mpPrevWorldMatricesBuffer->setName("AnimationController::mpPrevWorldMatricesBuffer");
++                mpPrevInvTransposeWorldMatricesBuffer = mpDevice->createStructuredBuffer(sizeof(float4x4), (uint32_t)mLocalMatrices.size(), ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, nullptr, false);
++                mpPrevInvTransposeWorldMatricesBuffer->setName("AnimationController::mpPrevInvTransposeWorldMatricesBuffer");
++            }
+         }
+ 
+         // An extra buffer is required to store the previous frame vertex data for skinned and vertex-animated meshes.
+@@ -235,8 +245,11 @@ namespace Falcor
+             {
+                 FALCOR_ASSERT(mpWorldMatricesBuffer && mpPrevWorldMatricesBuffer);
+                 FALCOR_ASSERT(mpInvTransposeWorldMatricesBuffer && mpPrevInvTransposeWorldMatricesBuffer);
+-                pRenderContext->copyResource(mpPrevWorldMatricesBuffer.get(), mpWorldMatricesBuffer.get());
+-                pRenderContext->copyResource(mpPrevInvTransposeWorldMatricesBuffer.get(), mpInvTransposeWorldMatricesBuffer.get());
++                if (mpPrevWorldMatricesBuffer != mpWorldMatricesBuffer)
++                {
++                    pRenderContext->copyResource(mpPrevWorldMatricesBuffer.get(), mpWorldMatricesBuffer.get());
++                    pRenderContext->copyResource(mpPrevInvTransposeWorldMatricesBuffer.get(), mpInvTransposeWorldMatricesBuffer.get());
++                }
+                 bindBuffers();
+                 executeSkinningPass(pRenderContext, true);
+             }
+@@ -384,9 +397,9 @@ namespace Falcor
+     {
+         uint64_t m = 0;
+         m += mpWorldMatricesBuffer ? mpWorldMatricesBuffer->getSize() : 0;
+-        m += mpPrevWorldMatricesBuffer ? mpPrevWorldMatricesBuffer->getSize() : 0;
++        m += mpPrevWorldMatricesBuffer && mpPrevWorldMatricesBuffer != mpWorldMatricesBuffer ? mpPrevWorldMatricesBuffer->getSize() : 0;
+         m += mpInvTransposeWorldMatricesBuffer ? mpInvTransposeWorldMatricesBuffer->getSize() : 0;
+-        m += mpPrevInvTransposeWorldMatricesBuffer ? mpPrevInvTransposeWorldMatricesBuffer->getSize() : 0;
++        m += mpPrevInvTransposeWorldMatricesBuffer && mpPrevInvTransposeWorldMatricesBuffer != mpInvTransposeWorldMatricesBuffer ? mpPrevInvTransposeWorldMatricesBuffer->getSize() : 0;
+         m += mpSkinningMatricesBuffer ? mpSkinningMatricesBuffer->getSize() : 0;
+         m += mpInvTransposeSkinningMatricesBuffer ? mpInvTransposeSkinningMatricesBuffer->getSize() : 0;
+         m += mpMeshBindMatricesBuffer ? mpMeshBindMatricesBuffer->getSize() : 0;
 diff --git a/Source/Falcor/Scene/Material/BasicMaterial.h b/Source/Falcor/Scene/Material/BasicMaterial.h
 index 2d78199..15c6bb3 100644
 --- a/Source/Falcor/Scene/Material/BasicMaterial.h

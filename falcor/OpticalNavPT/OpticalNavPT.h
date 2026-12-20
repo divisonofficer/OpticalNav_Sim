@@ -29,6 +29,8 @@
 #include "Falcor.h"
 #include "RenderGraph/RenderPass.h"
 #include "Utils/Sampling/SampleGenerator.h"
+#include "Rendering/Lights/EnvMapSampler.h"
+#include "Rendering/Lights/EmissivePowerSampler.h"
 
 using namespace Falcor;
 
@@ -93,6 +95,8 @@ private:
     float mEnvNir = 0.75f;
     float mClampIndirect = 0.f;
     uint mDebug = 0;  // 1: lobe 0 reflectance, 2: lobe 1 reflectance, 3: blend weight, 4: shading normal (camera hit)  // Cycles' Clamp Indirect for RGB (0: off); NIR never clamped
+    std::unique_ptr<EnvMapSampler> mpEnvMapSampler;            // opticalnav: sky NEE
+    std::unique_ptr<EmissiveLightSampler> mpEmissiveSampler;   // opticalnav: emissive-triangle NEE
     ref<Buffer> mpOnMat;
     ref<Buffer> mpLightNir;
     ref<Buffer> mpCtProg;   // Cycles node programs (to_falcor.py encode_program)

@@ -7,7 +7,7 @@ Phase 1: Falcor's StandardMaterial (metallic-roughness), so Falcor's own PathTra
 ``band``: "rgb" (R, G, B) or "nir" (the 4th lane of every value, rgb2nir rules for textures, in all three channels).
 ponytail: Beckmann -> GGX and Falcor's diffuse are approximations; the exact BSDFs are phase 2 (a custom material).
 Usage: python to_falcor.py <export dir> <out dir> <rgb|nir>"""
-import sys, json, struct
+import sys, os, json, struct
 from pathlib import Path
 import numpy as np
 from PIL import Image
@@ -20,6 +20,11 @@ LUM = np.array([0.2126, 0.7152, 0.0722], np.float32)
 
 
 def write_ply(path, p, f, n=None, t=None):
+    if n is None and len(f):  # Mitsuba shades a mesh without normals flat; assimp would smooth it: give face normals
+        e = np.cross(p[f[:, 1]] - p[f[:, 0]], p[f[:, 2]] - p[f[:, 0]])
+        n = np.repeat(e / np.maximum(np.linalg.norm(e, axis=1, keepdims=True), 1e-20), 3, 0)
+        p = p[f].reshape(-1, 3); t = t[f].reshape(-1, 2) if t is not None else None
+        f = np.arange(len(p), dtype=np.uint32).reshape(-1, 3)
     cols = [p] + ([n] if n is not None else []) + ([t] if t is not None else [])
     v = np.concatenate(cols, 1).astype("<f4")
     props = ["x", "y", "z"] + (["nx", "ny", "nz"] if n is not None else []) + (["u", "v"] if t is not None else [])
@@ -351,8 +356,14 @@ def onmat(node, emission, key, bsdf_id=""):
         e = lb.get("eta", [1.5]); kk = lb.get("k", [0.0])
         rows[b] = (e * 4)[:4] if len(e) == 1 else e[:4]
         rows[b + 1] = (kk * 4)[:4] if len(kk) == 1 else kk[:4]
+        if t == "dielectric":  # the k row (unused by glass) carries specular_transmittance
+            rows[b + 1] = spec4(lb.get("specular_transmittance"), 1.0)[0]
         a = lb.get("alpha", lb.get("alpha_u", [0.1]))
-        rows[4, k] = a[0] if isinstance(a, list) else 0.1
+        if isinstance(a, dict) and "bitmap" in a:  # ponytail: a roughness texture as its mean; per-texel needs a slot
+            t_a = np.load(SRC / "tex" / f"{a['bitmap']}.npy").astype(np.float32)
+            rows[4, k] = float((t_a / 255.0 if t_a.max() > 1.5 else t_a).reshape(-1, t_a.shape[-1] if t_a.ndim == 3 else 1)[:, 0].mean())
+        else:
+            rows[4, k] = a[0] if isinstance(a, list) else 0.1
         r = lb.get("diffuse_reflectance", lb.get("reflectance", lb.get("specular_reflectance")))
         c, trgb, tnir = spec4(r, 0.5 if t in ("pplastic", "diffuse") else 1.0)
         rows[b + 2] = c
@@ -381,6 +392,9 @@ for i, mm in enumerate(meta["meshes"]):
     if BAND == "rgbn":
         BAND = "rgb"; m = material(i, mm.get("bsdf"), mm.get("emission")); BAND = "rgbn"
         rows, extra = onmat(mm.get("bsdf"), mm.get("emission"), mm["key"], mm.get("bsdf_id", ""))
+        # flags: 1 hidden from the camera (Mitsuba's helper lights: camera rays pass), 2 a shadow-pass pane (shadow rays
+        # pass it, as the Mitsuba server's glass_shadow lets shadow_pass panes through; other glass blocks them)
+        rows[4, 3] = (1.0 if mm.get("hidden") else 0.0) + (2.0 if mm["key"].startswith("shadowpass_") else 0.0)
         for kx in ("base_tex", "metallic_tex"):
             m.pop(kx, None)
         m.update({k: v for k, v in extra.items() if v}); ON.append(rows)

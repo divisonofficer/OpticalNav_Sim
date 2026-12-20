@@ -41,14 +41,14 @@ const char kShaderFile[] = "RenderPasses/OpticalNavPT/OpticalNavPT.rt.slang";
 
 // Ray tracing settings that affect the traversal stack size.
 // These should be set as small as possible.
-const uint32_t kMaxPayloadSizeBytes = 96u; // RGBN radiance and throughput
+const uint32_t kMaxPayloadSizeBytes = 128u; // RGBN radiance and throughput
 const uint32_t kMaxRecursionDepth = 2u;
 
 const char kInputViewDir[] = "viewW";
 
 const ChannelList kInputChannels = {
     // clang-format off
-    { "vbuffer",        "gVBuffer",     "Visibility buffer in packed format" },
+    { "vbuffer",        "gVBuffer",     "Visibility buffer in packed format (optional: without it the pass traces its own primary rays, one TLAS instead of two)", true /* optional */ },
     { kInputViewDir,    "gViewW",       "World-space view direction (xyz float format)", true /* optional */ },
     // clang-format on
 };
@@ -158,6 +158,15 @@ void OpticalNavPT::execute(RenderContext* pRenderContext, const RenderData& rend
     {
         mpScene->getLightCollection(pRenderContext);
     }
+    if (mpScene->useEnvLight() && !mpEnvMapSampler)
+        mpEnvMapSampler = std::make_unique<EnvMapSampler>(mpDevice, mpScene->getEnvMap());
+    if (mpScene->useEmissiveLights())
+    {
+        if (!mpEmissiveSampler)
+            mpEmissiveSampler = std::make_unique<EmissivePowerSampler>(pRenderContext, mpScene->getILightCollection(pRenderContext));
+        mpEmissiveSampler->update(pRenderContext, mpScene->getILightCollection(pRenderContext));
+        mTracer.pProgram->addDefines(mpEmissiveSampler->getDefines());
+    }
 
     // Configure depth-of-field.
     const bool useDOF = mpScene->getCamera()->getApertureRadius() > 0.f;
@@ -196,6 +205,8 @@ void OpticalNavPT::execute(RenderContext* pRenderContext, const RenderData& rend
     var["CB"]["gDebug"] = mDebug;
     var["gOnMat"] = mpOnMat;
     var["gLightNir"] = mpLightNir;
+    if (mpEnvMapSampler) mpEnvMapSampler->bindShaderData(var["gEnvMapSampler"]);
+    if (mpEmissiveSampler) mpEmissiveSampler->bindShaderData(var["gEmissiveSampler"]);
     var["gCtProg"] = mpCtProg;
     var["gCtRamps"] = mpCtRamps;
 

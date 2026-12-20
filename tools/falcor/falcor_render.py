@@ -24,12 +24,16 @@ tb.clock.pause()
 g = tb.create_render_graph("PT")
 g.create_pass("VBuffer", "VBufferRT", {"samplePattern": "Stratified", "sampleCount": 16, "useAlphaTest": True})
 if os.environ.get("OPTICALNAV_FALCOR_PASS") == "OpticalNavPT":  # phase 2: Mitsuba's BSDFs, RGBN in one pass
-    g.create_pass("PT", "OpticalNavPT", {"maxBounces": 9, "sceneDir": os.path.abspath(D), "envNir": 0.75,
+    g.create_pass("PT", "OpticalNavPT", {"maxBounces": int(os.environ.get("OPTICALNAV_MAX_BOUNCES", "9")), "sceneDir": os.path.abspath(D), "envNir": 0.75,
                                          "clampIndirect": float(os.environ.get("OPTICALNAV_CLAMP", "0")), "debug": int(os.environ.get("OPTICALNAV_DEBUG", "0"))})
 else:
     g.create_pass("PT", "PathTracer", {"samplesPerPixel": 1, "maxSurfaceBounces": 9, "useRussianRoulette": True})
 g.create_pass("Acc", "AccumulatePass", {"enabled": True, "precisionMode": "Single"})
-g.add_edge("VBuffer.vbuffer", "PT.vbuffer"); g.add_edge("VBuffer.viewW", "PT.viewW")
+NO_VB = os.environ.get("OPTICALNAV_NO_VBUFFER") and os.environ.get("OPTICALNAV_FALCOR_PASS") == "OpticalNavPT"
+if NO_VB:  # the pass traces its own primary rays: no second TLAS (the VBuffer's ray type count differs)
+    g.remove_pass("VBuffer")
+else:
+    g.add_edge("VBuffer.vbuffer", "PT.vbuffer"); g.add_edge("VBuffer.viewW", "PT.viewW")
 if os.environ.get("OPTICALNAV_FALCOR_PASS") != "OpticalNavPT":
     g.add_edge("VBuffer.mvec", "PT.mvec")
 g.add_edge("PT.color", "Acc.input"); g.mark_output("Acc.output")
@@ -55,3 +59,12 @@ if os.environ.get("DEBUG_OUT"):
 if img is not None:
     np.save(OUTP.replace(".exr", ".npy"), img)
 print(f"[falcor] load {load_s:.1f}s render {SPP} spp {dt:.2f}s ({dt / SPP * 1000:.1f} ms/spp) {W}x{H}", flush=True)
+if os.environ.get("OPTICALNAV_STATS"):  # Falcor's own memory accounting (MiB), nonzero entries
+    st = tb.scene.stats
+    st = {k: v for k, v in (st.items() if isinstance(st, dict) else vars(st).items())}
+    def flat(d, pre=""):
+        for k, v in d.items():
+            if isinstance(v, dict): yield from flat(v, pre + k + ".")
+            elif "Bytes" in k and v: yield pre + k, v / 2**20
+    print("[stats]", " ".join(f"{k}={v:.0f}" for k, v in flat(st)), flush=True)
+    print("[stats] counts", {k: v for k, v in st.items() if isinstance(v, int) and "Bytes" not in k and v}, flush=True)

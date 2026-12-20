@@ -63,6 +63,8 @@ import Utils.Math.MathHelpers;
 import Utils.Geometry.GeometryHelpers;
 import Utils.Sampling.SampleGenerator;
 import Rendering.Lights.LightHelpers;
+import Rendering.Lights.EnvMapSampler;
+import Rendering.Lights.EmissiveLightSampler;
 #include "CyclesNodes.slang"
 
 cbuffer CB
@@ -76,6 +78,8 @@ cbuffer CB
 StructuredBuffer<float4> gOnMat;  // opticalnav: 12 float4 a material (to_falcor.py onmat)
 static const uint kOnRows = 12;
 StructuredBuffer<float> gLightNir; // opticalnav: NIR level of each analytic light
+EnvMapSampler gEnvMapSampler;           // opticalnav: sky NEE (Mitsuba samples the envmap emitter too)
+EmissiveLightSampler gEmissiveSampler;  // opticalnav: emissive-triangle NEE (power-weighted)
 
 // Inputs
 Texture2D<PackedHitInfo> gVBuffer;
@@ -117,6 +121,8 @@ struct ScatterRayData
     float3 direction; ///< Next path segment direction.
 
     SampleGenerator sg; ///< Per-ray state for the sample generator (up to 16B).
+    float lastPdf;    ///< opticalnav: solid-angle pdf of the BSDF sample that made this ray (0: camera or delta), for MIS
+    float3 lastPos;   ///< opticalnav: the vertex it left from
 
     /**
      * Initializes ray payload with default parameters.
@@ -130,6 +136,8 @@ struct ScatterRayData
         this.origin = float3(0, 0, 0);
         this.direction = float3(0, 0, 0);
         this.sg = sg;
+        this.lastPdf = 0.f;
+        this.lastPos = float3(0.f);
     }
 };
 
@@ -396,7 +404,8 @@ bool sampleLobe(OnLobe l, float3 wi, inout SampleGenerator sg, out float3 wo, ou
             wo = float3(-etaTI * wi.x, -etaTI * wi.y, cosT); // refract (mitsuba refract(wi, cos_theta_t, eta_ti))
             transmit = true;
         }
-        weight = l.refl; // ponytail: Mitsuba's 1/eta^2 radiance factor left out (cancels through a pane)
+        // Mitsuba dielectric: specular_reflectance or specular_transmittance (k row), and radiance's eta_ti^2 on refraction
+        weight = transmit ? l.k * (etaTI * etaTI) : l.refl;
         return true;
     }
     if (wi.z <= 0.f) return false;
@@ -488,12 +497,26 @@ float4 evalBsdf(const OnBsdf bsdf, float3 wi, float3 wo)
     return f;
 }
 
-bool sampleBsdf(const OnBsdf bsdf, float3 wi, inout SampleGenerator sg, out float3 wo, out float4 weight, out bool transmit)
+float pdfBsdf(const OnBsdf bsdf, float3 wi, float3 wo)
+{
+    if (bsdf.twosided && wi.z < 0.f) { wi.z = -wi.z; wo.z = -wo.z; }
+    float p = pdfLobe(bsdf.l[0], wi, wo) * (1.f - bsdf.w);
+    if (bsdf.w > 0.f) p += pdfLobe(bsdf.l[1], wi, wo) * bsdf.w;
+    return p;
+}
+
+/// Mitsuba's power heuristic.
+float misPower(float a, float b) { a *= a; b *= b; return a / max(a + b, 1e-30f); }
+
+/// pdf: the whole BSDF's solid-angle pdf of wo (blend: both children), 0 when a delta child made it.
+bool sampleBsdf(const OnBsdf bsdf, float3 wi, inout SampleGenerator sg, out float3 wo, out float4 weight, out bool transmit, out float pdf)
 {
     bool flip = bsdf.twosided && wi.z < 0.f;
     if (flip) wi.z = -wi.z;
     const int i = (bsdf.w > 0.f && sampleNext1D(sg) < bsdf.w) ? 1 : 0; // mitsuba blendbsdf: one child, its own weight
     const bool ok = sampleLobe(bsdf.l[i], wi, sg, wo, weight, transmit);
+    const int ti = bsdf.l[i].type;
+    pdf = (ti == kConductor || ti == kDielectric) ? 0.f : pdfLobe(bsdf.l[0], wi, wo) * (1.f - bsdf.w) + (bsdf.w > 0.f ? pdfLobe(bsdf.l[1], wi, wo) * bsdf.w : 0.f);
     if (flip) wo.z = -wo.z;
     return ok && any(weight > 0.f);
 }
@@ -535,6 +558,34 @@ float4 envRGBN(float3 dirW)
     return float4(c, gEnvNir * lum3(c));
 }
 
+/// Sky NEE, MIS'd with the BSDF sample that may hit it (scatterMiss).
+float4 evalDirectEnv(const ShadingData sd, const OnBsdf bsdf, float3 wi, inout SampleGenerator sg)
+{
+    EnvMapSample s;
+    if (!gEnvMapSampler.sample(sampleNext2D(sg), s) || s.pdf <= 0.f) return float4(0.f);
+    const float3 wo = sd.frame.toLocal(s.dir);
+    const float4 f = evalBsdf(bsdf, wi, wo);
+    if (!any(f > 0.f)) return float4(0.f);
+    const float3 origin = computeRayOrigin(sd.posW, dot(sd.faceN, s.dir) >= 0.f ? sd.faceN : -sd.faceN);
+    if (!traceShadowRay(origin, s.dir, kRayTMax)) return float4(0.f);
+    return f * envRGBN(s.dir) * (misPower(s.pdf, pdfBsdf(bsdf, wi, wo)) / s.pdf);
+}
+
+/// Emissive-triangle NEE (one power-weighted triangle), MIS'd with the BSDF sample that may hit it (shade).
+/// Emission from the material table (RGBN), the lit side the triangle's winding (to_falcor's emitters agree with it).
+float4 evalDirectEmissive(const ShadingData sd, const OnBsdf bsdf, float3 wi, inout SampleGenerator sg)
+{
+    TriangleLightSample ls;
+    if (!gEmissiveSampler.sampleLight(sd.posW, sd.frame.N, false, sg, ls) || ls.pdf <= 0.f) return float4(0.f);
+    if (dot(ls.normalW, ls.dir) >= 0.f) return float4(0.f);
+    const float4 f = evalBsdf(bsdf, wi, sd.frame.toLocal(ls.dir));
+    if (!any(f > 0.f)) return float4(0.f);
+    const float3 origin = computeRayOrigin(sd.posW, dot(sd.faceN, ls.dir) >= 0.f ? sd.faceN : -sd.faceN);
+    if (!traceShadowRay(origin, ls.dir, ls.distance * 0.999f)) return float4(0.f);
+    const float4 Le = gOnMat[gScene.lightCollection.getTriangle(ls.triangleIndex).materialID * kOnRows + 8];
+    return f * Le * (misPower(ls.pdf, pdfBsdf(bsdf, wi, sd.frame.toLocal(ls.dir))) / ls.pdf);
+}
+
 /// Shades a hit: emission, NEE, and the next scatter ray. depth: path vertices before this one (0: camera's hit).
 /// Mitsuba bumpmap with a Cycles height program: the height's slope 1 cm along the tangent and bitangent (cyclestex
 /// eval_1_grad), the normal tilted by it (n' = n - g_t t - g_b b), a Bump node's Strength as the plugin applies it.
@@ -558,18 +609,42 @@ void applyBump(inout ShadingData sd)
     sd.frame = ShadingFrame(n2, float4(T, 1.f));
 }
 
-void shade(ShadingData sd, inout ScatterRayData rd, uint depth)
+void shade(ShadingData sd, inout ScatterRayData rd, uint depth, uint lightTri = 0xffffffffu)
 {
+    if (depth == 0 && (int(gOnMat[sd.materialID * kOnRows + 4].w) & 1) != 0) // hidden from the camera: its ray goes on through
+    {
+        rd.origin = computeRayOrigin(sd.posW, dot(sd.faceN, -sd.V) >= 0.f ? sd.faceN : -sd.faceN);
+        rd.direction = -sd.V;
+        rd.pathLength--;
+        return;
+    }
     applyBump(sd);
     const OnBsdf bsdf = loadBsdf(sd);
     const float3 wi = sd.frame.toLocal(sd.V);
-    if (kUseEmissiveLights || depth == 0)
-        rd.radiance += clampIndirect(rd.thp * gOnMat[sd.materialID * kOnRows + 8], depth > 1);
+    // Mitsuba area emitters light the side their shading normal faces (Falcor flips a double-sided back face's frame)
+    const float3 nEmit = (sd.mtl.isDoubleSided() && !sd.frontFacing) ? -sd.frame.N : sd.frame.N;
+    if ((kUseEmissiveLights || depth == 0) && dot(nEmit, sd.V) > 0.f)
+    {
+        float mis = 1.f; // the camera's hit, after a delta bounce, or a triangle NEE cannot pick: all of it
+        if (kUseEmissiveLights && depth > 0 && rd.lastPdf > 0.f && lightTri != 0xffffffffu)
+        {
+            TriangleLightHit h;
+            h.triangleIndex = lightTri; h.posW = sd.posW; h.normalW = sd.frontFacing ? sd.faceN : -sd.faceN;
+            mis = misPower(rd.lastPdf, gEmissiveSampler.evalPdf(rd.lastPos, float3(0, 0, 1), false, h));
+        }
+        rd.radiance += clampIndirect(rd.thp * gOnMat[sd.materialID * kOnRows + 8] * mis, depth > 1);
+    }
     if (depth >= kMaxBounces) { rd.terminated = true; return; }
     if (kUseAnalyticLights)
         rd.radiance += clampIndirect(rd.thp * evalDirectAnalytic(sd, bsdf, wi, rd.sg), depth > 0);
-    float3 wo; float4 weight; bool transmit;
-    if (!sampleBsdf(bsdf, wi, rd.sg, wo, weight, transmit)) { rd.terminated = true; return; }
+    if (kUseEnvLight)
+        rd.radiance += clampIndirect(rd.thp * evalDirectEnv(sd, bsdf, wi, rd.sg), depth > 0);
+    if (kUseEmissiveLights)
+        rd.radiance += clampIndirect(rd.thp * evalDirectEmissive(sd, bsdf, wi, rd.sg), depth > 0);
+    float3 wo; float4 weight; bool transmit; float pdf;
+    if (!sampleBsdf(bsdf, wi, rd.sg, wo, weight, transmit, pdf)) { rd.terminated = true; return; }
+    // through a shadow-pass pane the path stays the strategy it was (NEE's shadow rays pass it): keep its pdf
+    if (!(transmit && (int(gOnMat[sd.materialID * kOnRows + 4].w) & 2) != 0)) { rd.lastPdf = pdf; rd.lastPos = sd.posW; }
     const float3 dirW = sd.frame.fromLocal(wo);
     rd.origin = computeRayOrigin(sd.posW, dot(sd.faceN, dirW) >= 0.f ? sd.faceN : -sd.faceN);
     rd.direction = dirW;
@@ -581,13 +656,34 @@ void handleHit(const HitInfo hit, inout ScatterRayData rayData)
 {
     ShadingData sd = loadShadingData(hit, rayData.origin, rayData.direction);
     rayData.pathLength++;
-    shade(sd, rayData, rayData.pathLength);
+    uint tri = 0xffffffffu;
+    if (kUseEmissiveLights && hit.getType() == HitType::Triangle)
+    {
+        const TriangleHit th = hit.getTriangleHit();
+        tri = gScene.lightCollection.getTriangleIndex(th.instanceID, th.primitiveIndex);
+    }
+    shade(sd, rayData, rayData.pathLength, tri);
 }
 
 float4 tracePath(const uint2 pixel, const uint2 frameDim)
 {
     const float3 primaryRayOrigin = gScene.camera.getPosition();
     const float3 primaryRayDir = getPrimaryRayDir(pixel, frameDim, gScene.camera);
+    if (!is_valid(gVBuffer)) // own primary ray: the camera's hit is shaded at depth 0 (handleHit's ++ wraps to 0)
+    {
+        SampleGenerator sg0 = SampleGenerator(pixel, gFrameCount);
+        for (uint i = 0; i < gPRNGDimension; i++) sampleNext1D(sg0);
+        ScatterRayData rp = ScatterRayData(sg0);
+        // a uniform point in the pixel each sample (Mitsuba's box filter): antialiasing without the VBuffer's jitter
+        const float2 q = (float2(pixel) + sampleNext2D(rp.sg)) / float2(frameDim);
+        const float2 ndc = float2(2.f * q.x - 1.f, 1.f - 2.f * q.y);
+        rp.origin = primaryRayOrigin;
+        rp.direction = normalize(ndc.x * gScene.camera.data.cameraU + ndc.y * gScene.camera.data.cameraV + gScene.camera.data.cameraW);
+        rp.pathLength = 0xffffffffu;
+        for (uint depth = 0; depth <= kMaxBounces + 1 && !rp.terminated; depth++)
+            traceScatterRay(rp);
+        return rp.radiance;
+    }
     const HitInfo hit = HitInfo(gVBuffer[pixel]);
     if (!hit.isValid())
         return kUseEnvBackground ? envRGBN(primaryRayDir) : float4(kDefaultBackgroundColor, 0.f);
@@ -617,7 +713,10 @@ void scatterMiss(inout ScatterRayData rayData)
 {
     rayData.terminated = true;
     if (kUseEnvLight)
-        rayData.radiance += clampIndirect(rayData.thp * envRGBN(WorldRayDirection()), rayData.pathLength > 0);
+    {
+        const float mis = rayData.lastPdf > 0.f ? misPower(rayData.lastPdf, gEnvMapSampler.evalPdf(WorldRayDirection())) : 1.f;
+        rayData.radiance += clampIndirect(rayData.thp * envRGBN(WorldRayDirection()) * mis, rayData.pathLength > 0 && rayData.pathLength != 0xffffffffu);
+    }
 }
 
 [shader("miss")]
@@ -650,8 +749,9 @@ void shadowTriangleMeshAnyHit(inout ShadowRayData rayData, BuiltInTriangleInters
 {
     GeometryInstanceID instanceID = getGeometryInstanceID();
     const uint materialID = gScene.getMaterialID(instanceID);
-    // Glass lets shadow rays through (the Mitsuba server's pass-through; ponytail: no Fresnel loss, ~8 % a pane).
-    if (hasDielectric(materialID)) { IgnoreHit(); return; }
+    // Shadow-pass panes let shadow rays through (the Mitsuba server's glass_shadow; ponytail: no Fresnel loss, as
+    // there); other glass blocks them (GLASS_NEE off).
+    if ((int(gOnMat[materialID * kOnRows + 4].w) & 2) != 0) { IgnoreHit(); return; }
     VertexData v = getVertexData(instanceID, PrimitiveIndex(), attribs);
     if (gScene.materials.alphaTest(v, materialID, 0.f)) IgnoreHit();
 }

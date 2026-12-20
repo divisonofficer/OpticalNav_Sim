@@ -107,6 +107,7 @@ for typ, eid, body in re.findall(r'<emitter type="(point|spot)" id="([^"]+)">(.*
 
 if (D / "env.exr").exists() and S["band"] in ("rgb", "rgbn"):
     sceneBuilder.envMap = EnvMap.createFromFile(str(D / "env.exr"))
+    sceneBuilder.envMap.rotation = float3(0, float(os.environ.get("OPTICALNAV_ENV_ROT", "0")), 0)  # Mitsuba envmap to_world yaw
 import struct
 open(D / "lights_nir.f32", "wb").write(struct.pack(f"<{len(LIGHT_NIR)}f", *LIGHT_NIR))
 print("[pyscene] camera", flush=True)
