@@ -1,0 +1,115 @@
+# Falcor scene script: builds the scene to_falcor.py converted (falcor_scene.json next to this file's data dir).
+# Falcor runs it with `sceneBuilder` in scope; the data dir comes from OPTICALNAV_FALCOR_SCENE.
+import json, os, math
+from pathlib import Path
+try:
+    from falcor import *  # our source build
+except ImportError:
+    from falcorcomp import *
+
+D = Path(os.environ["OPTICALNAV_FALCOR_SCENE"])
+S = json.load(open(D / "falcor_scene.json"))
+
+
+def v3(x):
+    return [float(v) for v in x][:3] if isinstance(x, list) else [float(x)] * 3
+
+
+def make_material(m):
+    mat = StandardMaterial(m["name"])
+    mat.baseColor = float4(*v3(m["base"]), 1.0)
+    mat.roughness = float(m["roughness"])
+    mat.metallic = float(m["metallic"])
+    mat.indexOfRefraction = float(m["ior"])
+    mat.doubleSided = bool(m["doubleSided"])
+    if m.get("transmission"):
+        mat.specularTransmission = float(m["transmission"])
+    if m.get("emissive") is not None:
+        e = m["emissive"]
+        mat.emissiveColor = float3(*v3(e))
+        mat.emissiveFactor = 1.0
+    if m.get("base_tex"):
+        sceneBuilder.loadMaterialTexture(mat, MaterialTextureSlot.BaseColor, str(D / "tex" / m["base_tex"]))
+    if m.get("normal"):
+        sceneBuilder.loadMaterialTexture(mat, MaterialTextureSlot.Normal, str(D / "tex" / m["normal"]))
+    if m.get("nir_tex"):  # RGBN: the textured lobe's NIR reflectance rides in the (unused) transmission slot
+        sceneBuilder.loadMaterialTexture(mat, MaterialTextureSlot.Transmission, str(D / "tex" / m["nir_tex"]))
+    if m.get("metallic_tex"):  # StandardMaterial's specular texture: (occlusion, roughness, metallic) in (r, g, b)
+        sceneBuilder.loadMaterialTexture(mat, MaterialTextureSlot.Specular, str(D / "tex" / m["metallic_tex"]))
+    return mat
+
+
+groups = {d["group"] for d in S["instancers"] if d["group"]}
+by_group = {}
+LIMIT = int(os.environ.get("OPTICALNAV_FALCOR_LIMIT", "100000"))
+STAGE = os.environ.get("OPTICALNAV_FALCOR_STAGE", "all")
+for k, (mesh, m) in enumerate(zip(S["meshes"], S["materials"])):
+    if k >= LIMIT:
+        break
+    print("[pyscene] mesh", k, mesh["key"], flush=True)
+    if m.get("transmission") and os.environ.get("OPTICALNAV_FALCOR_NO_GLASS"):
+        continue  # Falcor's shadow rays stop at glass; Mitsuba's server lets them through (GLASS_NEE=0): drop panes to match
+    obj = D / "ply" / f'{mesh["i"]}.obj'  # a mesh assimp's PLY reader crashes on (BUNDANG r136 #172) is given as OBJ
+    tri = TriangleMesh.createFromFile(obj if obj.exists() else D / "ply" / f'{mesh["i"]}.ply')
+    mid = sceneBuilder.addTriangleMesh(tri, make_material(m))
+    g = next((x for x in groups if mesh["key"].startswith(x + ".")), None)
+    if g:
+        by_group.setdefault(g, []).append(mid)
+    else:
+        sceneBuilder.addMeshInstance(sceneBuilder.addNode(mesh["key"]), mid)
+
+for d in (S["instancers"] if STAGE in ("all", "inst") else []):
+    print("[pyscene] instancer", d["group"], len(d["trs"]), flush=True)
+    for j, v in enumerate(d["trs"]):
+        t = Transform()
+        t.translation = float3(*v[0:3]); t.rotationEuler = float3(*v[3:6]); t.scaling = float3(*v[6:9])
+        node = sceneBuilder.addNode(f'{d["group"]}_{j}', t)
+        for mid in by_group.get(d["group"], []):
+            sceneBuilder.addMeshInstance(node, mid)
+
+# the sun (Mitsuba directional: irradiance, direction of travel)
+import re
+LIGHT_NIR = []
+NIR_CLASS = {"led": 0.0, "incandescent": 0.45}  # server.NIR_DEFAULTS
+LUMA = (0.2126, 0.7152, 0.0722)
+xml = (D.parent / D.name.rsplit("_falcor", 1)[0] / "scene.xml").read_text()
+for text in re.findall(r'<emitter type="directional".*?</emitter>', xml, re.S) if STAGE == "all" else []:
+    dvec = [float(x) for x in re.findall(r'name="direction" x="([-0-9.e]+)" y="([-0-9.e]+)" z="([-0-9.e]+)"', text)[0]]
+    irr = [float(x) for x in re.search(r'name="irradiance" value="([^"]+)"', text).group(1).split()]
+    if S["band"] == "nir":
+        irr = [sum(irr) / 3.0] * 3
+    LIGHT_NIR.append(0.75 * sum(a * b for a, b in zip(irr, LUMA)))  # daylight: 0.75 of its luminance
+    sun = DirectionalLight("sun")
+    sun.direction = float3(*dvec)
+    sun.intensity = float3(*irr)
+    sceneBuilder.addLight(sun)
+
+# point and spot lamps (Mitsuba point / spot: intensity in W/sr, the bandscale's nested RGB)
+for typ, eid, body in re.findall(r'<emitter type="(point|spot)" id="([^"]+)">(.*?)</emitter>', xml, re.S) if STAGE == "all" else []:
+    rgb = [float(x) for x in re.search(r'<rgb name="nested" value="([^"]+)"', body).group(1).split()]
+    if 'id="light_rgb_lamp"' in body:
+        continue  # a dark lamp's group: the server's uniform is 0 unless a view asks for "lamps" (Look.uniforms)
+    if S["band"] == "nir":
+        continue  # ponytail: lamps' NIR lane (bandscale nir ref) not converted yet
+    cls = re.search(r'<ref name="nir" id="light_nir_[a-z]+_([a-z]+)"', body)
+    LIGHT_NIR.append(NIR_CLASS.get(cls.group(1) if cls else "led", 0.0) * sum(a * b for a, b in zip(rgb, LUMA)))
+    if typ == "point":
+        pos = re.search(r'name="position" x="([^"]+)" y="([^"]+)" z="([^"]+)"', body).groups()
+        L = PointLight(eid); L.position = float3(*map(float, pos))
+    else:
+        la = re.search(r'origin="([^"]+)" target="([^"]+)"', body)
+        o = [float(x) for x in la.group(1).split(",")]; t = [float(x) for x in la.group(2).split(",")]
+        L = PointLight(eid); L.position = float3(*o); L.direction = float3(*[b - a for a, b in zip(o, t)])
+        cut = float(re.search(r'name="cutoff_angle" value="([^"]+)"', body).group(1))
+        L.openingAngle = cut * 3.14159265 / 180.0
+    L.intensity = float3(*rgb)
+    sceneBuilder.addLight(L)
+
+if (D / "env.exr").exists() and S["band"] in ("rgb", "rgbn"):
+    sceneBuilder.envMap = EnvMap.createFromFile(str(D / "env.exr"))
+import struct
+open(D / "lights_nir.f32", "wb").write(struct.pack(f"<{len(LIGHT_NIR)}f", *LIGHT_NIR))
+print("[pyscene] camera", flush=True)
+cam = Camera("cam")
+cam.position = float3(0, 1.5, 0); cam.target = float3(0, 1.5, 1); cam.up = float3(0, 1, 0)
+sceneBuilder.addCamera(cam)
