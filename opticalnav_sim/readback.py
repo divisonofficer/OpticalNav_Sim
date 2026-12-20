@@ -78,13 +78,14 @@ class AsyncReadback:
         self.cuda.cuCtxPopCurrent_v2(ctypes.byref(ctx))
 
     def start(self, array, shape: tuple | None = None) -> "Pending":
-        """Queue the copy of ``array`` (a float32 Dr.Jit array or tensor: its kernels are queued or done) behind
+        """Queue the copy of ``array`` (a float32 or float16 Dr.Jit array or tensor: its kernels are queued or done) behind
         the work on this thread's stream. ``shape``: the numpy shape (a tensor's own by default)."""
         flat = getattr(array, "array", array)
         shape = tuple(array.shape) if shape is None and hasattr(array, "array") else tuple(shape or (len(flat),))
         ptr = ctypes.c_void_p()
         index = self._var_data(flat.index, ctypes.byref(ptr))  # evaluates if needed; a new reference
-        nbytes = 4 * math.prod(shape)
+        dtype = np.dtype(np.float16 if type(flat).__name__ == "Float16" else np.float32)
+        nbytes = dtype.itemsize * math.prod(shape)
         self._push()
         try:
             free = self.pool.get(nbytes)
@@ -99,15 +100,16 @@ class AsyncReadback:
             self._check(self.cuda.cuEventRecord(event, self._stream()), "cuEventRecord")
         finally:
             self._pop()
-        return Pending(self, array, index, host, nbytes, shape, event)
+        return Pending(self, array, index, host, nbytes, shape, event, dtype)
 
 
 class Pending:
     """A queued copy: ``result()`` waits for its event alone and returns a numpy copy."""
 
-    def __init__(self, owner: AsyncReadback, array, index: int, host: int, nbytes: int, shape: tuple, event):
+    def __init__(self, owner: AsyncReadback, array, index: int, host: int, nbytes: int, shape: tuple, event,
+                 dtype=np.dtype(np.float32)):
         self.owner, self.array, self.index, self.host = owner, array, index, host
-        self.nbytes, self.shape, self.event, self.value = nbytes, shape, event, None
+        self.nbytes, self.shape, self.event, self.value, self.dtype = nbytes, shape, event, None, dtype
 
     def result(self) -> np.ndarray:
         if self.value is not None:
@@ -120,7 +122,7 @@ class Pending:
         finally:
             o._pop()
         buf = (ctypes.c_char * self.nbytes).from_address(self.host)
-        self.value = np.frombuffer(buf, dtype=np.float32).reshape(self.shape).copy()
+        self.value = np.frombuffer(buf, dtype=self.dtype).reshape(self.shape).copy()
         o.pool.setdefault(self.nbytes, []).append(self.host)
         o._dec_ref(self.index)  # the device array may go now
         self.array = None

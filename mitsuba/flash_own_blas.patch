@@ -1,0 +1,31 @@
+--- a/src/render/scene_ir.cpp
++++ b/src/render/scene_ir.cpp
+@@ -17,7 +17,10 @@
+ 
+     // Describe every top-level shape, stamping data slots. Route non-instance
+     // shapes to the leading BLASes, Instances to the flattening pass below.
+-    std::vector<ShapeIR> top_noninst, inst_shapes;
++    // A shape that follows the camera (opticalnav's flash, "camera_assist*") gets
++    // BLASes of its own: in the scene's mesh BLAS, every move rebuilt all of it
++    // (28 ms a frame for 26 M triangles).
++    std::vector<ShapeIR> top_noninst, top_moving, inst_shapes;
+     top_noninst.reserve(shapes.size());
+     inst_shapes.reserve(shapes.size());
+ 
+@@ -28,6 +31,8 @@
+         g.data_slot = slot++;
+         if (g.kind == ShapeIR::Kind::Instance)
+             inst_shapes.push_back(std::move(g));
++        else if (shapes[i]->id().rfind("camera_assist", 0) == 0)
++            top_moving.push_back(std::move(g));
+         else
+             top_noninst.push_back(std::move(g));
+     }
+@@ -59,6 +64,7 @@
+     };
+ 
+     bucket_into_blases(std::move(top_noninst), sd.top_blases);
++    bucket_into_blases(std::move(top_moving), sd.top_blases);
+ 
+     // Bucket each ShapeGroup's children, keeping a build-local map from the
+     // group pointer to its position so the instance flattening can resolve it.

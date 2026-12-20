@@ -71,6 +71,36 @@ def test_denoised_on_the_gpu_as_on_the_host(gpu, bands):
         np.testing.assert_allclose(np.array(tensor), old, rtol=1e-4, atol=1e-5)
 
 
+@pytest.mark.parametrize("bands", ["both", "rgb", "nir"])
+@pytest.mark.parametrize("half", [False, True])
+def test_a_polarized_view_denoised_on_the_gpu_as_on_the_host(gpu, bands, half):
+    """_denoise_gpu_stokes against _denoise_stokes: a partly polarized film with fireflies."""
+    import types
+    h, w = 48, 64
+    rng = np.random.default_rng(1)
+    s0 = (rng.gamma(1.0, 0.5, (h, w, 4)) * np.linspace(0.2, 1.0, w)[None, :, None]).astype(np.float32)
+    s0[0, 0], s0[20, 30], s0[40, 10, 3] = 90.0, 500.0, 70.0
+    s = [s0] + [(s0 * a * rng.uniform(0.5, 1.0, (h, w, 1))).astype(np.float32) for a in (0.3, -0.2, 0.01)]
+    film = np.concatenate([s0[..., :3], *s], 2)
+    albedo, nir_albedo = rng.random((h, w, 3)).astype(np.float32), rng.random((h, w)).astype(np.float32)
+    normals = np.zeros((h, w, 3), np.float32)
+    normals[..., 1] = 1.0
+    r = types.SimpleNamespace(mi=gpu, denoisers={})
+    r._denoise = lambda *a, **k: server.Renderer._denoise(r, *a, **k)
+    guide = [gpu.Float(a.ravel()) for a in (albedo, normals, nir_albedo)]
+    for _ in range(2):   # recorded, then replayed
+        out, unpack = server.Renderer._denoise_gpu_stokes(r, gpu.TensorXf(film), guide, np.eye(4), bands, half)
+    got = unpack(np.array(out))
+    assert sorted(got) == {"both": [0, 1], "rgb": [0], "nir": [1]}[bands]
+    for band, image in got.items():
+        assert image.dtype == (np.float16 if half else np.float32)
+        pick = (lambda a: a[..., :3]) if band == 0 else (lambda a: np.repeat(a[..., 3:], 3, 2))
+        old = server.Renderer._denoise_stokes(r, "rgb", *(pick(a) for a in s[:3]),
+                                              (albedo if band == 0 else np.repeat(nir_albedo[..., None], 3, 2), normals, np.eye(4)))
+        want = np.concatenate([*old, pick(s[3])], 2) if band == 0 else np.stack([a @ server.LUMA for a in (*old, pick(s[3]))], 2)
+        np.testing.assert_allclose(image, want, rtol=2e-3 if half else 1e-3, atol=2e-3 if half else 1e-4)
+
+
 def test_the_last_views_jpeg_is_made_when_asked_for():
     r = Fake()
     server.Renderer._keep_last(r, ("s", "base", "rgb", 6, 4, 60.0, 16, 0, True), np.eye(4), {"radiance": np.ones((4, 6, 3), np.float32)}, {})

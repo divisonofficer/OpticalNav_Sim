@@ -177,6 +177,26 @@ def mesh_self_rays(mi, scene, per_mesh: int, seed: int) -> tuple[np.ndarray, np.
 ALBEDO_WEIGHT_CAP = 30.0   # one sample's weight, against a lone outlier (a lobe picked one time in 30 still counts whole)
 
 
+# A view's "polar_paths": how the polarized path tracer carries a path (path_nocaustics). "full": 4 x 4 Mueller matrices. "first": those up to
+# the first rough surface, then the light's intensity (what is lost: the polarization of light that other surfaces send to that one). "linear":
+# the three rows S0, S1 and S2 need, exact, S3 left 0. "linear_first": both.
+POLAR_PATHS = {"full": {}, "first": {"polar_first": True}, "linear": {"stokes_rows": 3}, "linear_first": {"stokes_rows": 3, "polar_first": True}}
+
+
+def polar_options(name: str) -> dict:
+    """path_nocaustics's properties for a view's "polar_paths": one of POLAR_PATHS, or "analyzer:<degrees>" ("analyzer_first:..."): the
+    light behind a linear polarizer at that angle alone, as S0."""
+    if name in POLAR_PATHS:
+        return dict(POLAR_PATHS[name])
+    kind, _, degrees = name.partition(":")
+    try:
+        if kind in ("analyzer", "analyzer_first"):
+            return {"analyzer_deg": float(degrees), **({"polar_first": True} if kind == "analyzer_first" else {})}
+    except ValueError:
+        pass
+    raise ValueError(f'"polar_paths" is one of {", ".join(POLAR_PATHS)} or "analyzer:<degrees>"')
+
+
 def mean_reflectance(ids: np.ndarray, lanes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """((registry ids x 4) float32, rays per id) of single BSDF samples' weights ``lanes`` (rays x channels) by the shape they met: each
     shape's mean, limited to 1 after the mean. A sample's weight is no reflectance: pplastic picks its diffuse lobe about one time in four and
@@ -2473,6 +2493,7 @@ class Look:
     unpolarized: bool = False        # a polarized scene rendered without polarization (path_nocaustics unpolarized)
     ris: int = 0                     # light candidates per light sample (path_nocaustics ris); 0: RIS_CANDIDATES
     clamp_indirect: float = 0.0      # Cycles' Clamp Indirect on RGB (path_nocaustics clamp_indirect); 0: off
+    polar_paths: str = "full"        # how a polarized path is carried (POLAR_PATHS, or "analyzer:<degrees>")
     cap_passes: bool = CAP_PASSES    # fireflies found by comparing the frame's replays (fireflies.PassCap)
     glass_nee: bool = True           # light samples through thin glass (GLASS_NEE): off for this view when False
     secondary_lod: bool = True       # fewer noise octaves after the first vertex (SECONDARY_LOD): exact when False
@@ -3163,7 +3184,8 @@ class Resident:
 
         mi = self.mi
         phasor = tuple(getattr(self, "phasor", ())) if name == "flash" else ()
-        key = ("runtime", name, pdf, bool(self.unpolarized), float(self.max_radiance)) + (("phasor", phasor) if phasor else ())
+        key = ("runtime", name, pdf, bool(self.unpolarized), float(self.max_radiance)) + (("phasor", phasor) if phasor else ()) \
+            + ((self.polar_paths,) if getattr(self, "polar_paths", "full") != "full" else ())
         spec = dict(self.depth["passive" if name == "split" else name])
         if name == "split":
             spec["max_depth"] = max(spec["max_depth"], self.depth["flash"]["max_depth"])
@@ -3194,6 +3216,7 @@ class Resident:
         if it is None:
             inner = {"type": "path_nocaustics", "runtime_settings": True, "max_depth": spec["max_depth"],
                      "sky_nir": float(sky), "caustics": bool(caustics), "unpolarized": bool(self.unpolarized)}
+            inner.update(polar_options(getattr(self, "polar_paths", "full")))
             if self.max_radiance > 0.0:
                 inner["max_radiance"] = float(self.max_radiance)
             if RIS_CANDIDATES:
@@ -3362,6 +3385,8 @@ class Resident:
             tail += ("split",)
         if self.unpolarized:   # a constant of the traced code (both paths in one recording: 19.5 GB on PH56)
             tail += ("unpolarized",)
+        if getattr(self, "polar_paths", "full") != "full":
+            tail += ("polar_paths", self.polar_paths)
         if getattr(self, "phasor", ()) and pass_name == "flash":   # its own integrator, its own film channels
             tail += ("phasor", tuple(self.phasor))
         return (int(spp), int(width), int(height), pass_name) + tail
@@ -4199,6 +4224,7 @@ class Resident:
         self.split = bool(look.split)  # likewise
         self.ris = int(look.ris or RIS_CANDIDATES)  # light candidates (an input of the runtime integrators)
         self.clamp_indirect = float(look.clamp_indirect)  # likewise
+        self.polar_paths = "full" if self.unpolarized else look.polar_paths   # a constant of the traced code: a recording of its own
         self.glass_nee = bool(look.glass_nee)  # light samples through glass (likewise)
         self.secondary_lod = bool(look.secondary_lod)  # fewer noise octaves after the first vertex (likewise)
         self.portal = float(look.portal)  # the share of bounces aimed at the glass panes (likewise)
@@ -4597,7 +4623,7 @@ class Resident:
         """CROP_TO_RECORDED: (W, H) of the smallest single-view recording that can render a ``width`` x ``height`` view
         (same spp per call, pass and settings, at least as large, even margins), or None (this size is recorded, or none
         fits: it records)."""
-        if not (CROP_TO_RECORDED and self.freeze) or (look.band == 2 and not self.rgbn):
+        if not (CROP_TO_RECORDED and self.freeze) or (look.band == 2 and not self.rgbn) or look.polar_paths != "full":
             return None
         fs = self.freeze_spp
         per_call = fs if fs and int(spp) > fs and int(spp) % fs == 0 else int(spp)
@@ -5607,6 +5633,12 @@ class Renderer:
                 return out, grey
             frozen[fkey] = static_cache(dr.freeze(prepare, backend=dr.JitBackend.CUDA, auto_opaque=False))
         flats, grey = frozen[fkey](img.array, guide[2] if len(guide) > 2 else None)
+        clean = Renderer._optix_guided(self, w, h, guide[1], c2w)
+        return {band: clean(flat, grey if band == 1 and len(guide) > 2 else guide[0]) for band, flat in zip(wanted, flats)}
+
+    def _optix_guided(self, w: int, h: int, normals, c2w):
+        """The guided OptiX denoiser of this size as a call (flat H W 3 image, its flat albedo) -> H x W x 3 tensor, all on the GPU."""
+        mi = self.mi
         key = ("rgb", w, h, "guides")
         if key not in self.denoisers:
             self.denoisers[key] = mi.OptixDenoiser(input_size=mi.ScalarVector2u(w, h), albedo=True, normals=True)
@@ -5614,10 +5646,88 @@ class Renderer:
         eye, fwd, up = m[:3, 3], -m[:3, 2], m[:3, 1]
         to_sensor = mi.ScalarTransform4f().look_at(origin=eye.tolist(), target=(eye + fwd).tolist(), up=up.tolist()).inverse()
         shape = (h, w, 3)
-        normals = mi.TensorXf(guide[1], shape)
-        return {band: self.denoisers[key](mi.TensorXf(flat, shape), to_sensor=to_sensor, normals=normals,
-                                          albedo=mi.TensorXf(grey if band == 1 and len(guide) > 2 else guide[0], shape))
-                for band, flat in zip(wanted, flats)}
+        n = mi.TensorXf(normals, shape)
+        return lambda flat, albedo: self.denoisers[key](mi.TensorXf(flat, shape), to_sensor=to_sensor, normals=n, albedo=mi.TensorXf(albedo, shape))
+
+    def _denoise_gpu_stokes(self, img, guide: tuple, c2w, bands: str, half: bool = False):
+        """_denoise_stokes of an RGBN view still on the GPU: ``img`` the Stokes film (H x W x 19 or 20). Returns (a flat GPU array, what
+        makes {0: H x W x 12 (S0..S3 as R, G, B), 1: H x W x 4 (near-infrared S0..S3)} of it once read back, for ``bands``).
+        ``half``: rounded to float16 on the GPU, the reply's type: 15 ms of NumPy at 512 x 384."""
+        import drjit as dr
+        mi = self.mi
+        h, w, channels = (int(v) for v in img.shape)
+        off, n = {19: 3, 20: 4}[channels], w * h
+        wanted = {"rgb": (0,), "nir": (1,)}.get(bands, (0, 1))
+        lanes = {0: (0, 1, 2), 1: (3,)}
+        fkey = (w, h, channels, wanted, len(guide) > 2, bool(half))
+        frozen = self.__dict__.setdefault("_stokes_frozen", {})
+        if fkey not in frozen:
+            signs = ((1, 1.0), (1, -1.0), (2, 1.0), (2, -1.0))     # polarizers at 0, 90, 45, 135 degrees: (S0 +- S1) / 2, (S0 +- S2) / 2
+
+            def prepare(flat, nir_albedo, ratio=4.0):
+                i = dr.arange(mi.UInt32, n)
+                y, x = mi.Int32(i // w), mi.Int32(i % w)
+                film = lambda k, lane: dr.gather(mi.Float, flat, i * channels + (off + 4 * k + lane))
+                seen = []
+                for band in wanted:
+                    s0 = [film(0, c) for c in lanes[band]]
+                    for k, sign in signs:
+                        c = [(a + sign * film(k, lane)) / 2 for a, lane in zip(s0, lanes[band])]
+                        c = [dr.clip(dr.select(dr.isnan(v), 0.0, v), 0.0, float(np.finfo(np.float32).max)) for v in c]
+                        seen.append((sum(c[1:], c[0]) / len(c), c))
+                dr.eval(seen)
+                out = []
+                for lum, c in seen:
+                    near = dr.zeros(mi.Float, n)
+                    for dy in (-1, 0, 1):
+                        for dx in (-1, 0, 1):
+                            if dy or dx:
+                                near = dr.maximum(near, dr.gather(mi.Float, lum, mi.UInt32(dr.clip(y + dy, 0, h - 1) * w + dr.clip(x + dx, 0, w - 1))))
+                    scale = dr.select(lum > ratio * near + 1e-6, near / dr.maximum(lum, 1e-12), 1.0)
+                    flat3 = dr.zeros(mi.Float, 3 * n)
+                    for k in range(3):
+                        dr.scatter(flat3, c[k % len(c)] * scale, i * 3 + k)
+                    out.append(flat3)
+                grey = dr.zeros(mi.Float, 3 * n)
+                if nir_albedo is not None:
+                    for k in range(3):
+                        dr.scatter(grey, nir_albedo, i * 3 + k)
+                return out, grey
+
+            def combine(flat, *images):
+                i = dr.arange(mi.UInt32, n)
+                values = []
+                for b, band in enumerate(wanted):
+                    v = [[dr.gather(mi.Float, im, i * 3 + k) for k in range(3)] for im in images[4 * b:4 * b + 4]]
+                    if band == 1:
+                        v = [[sum(q * float(l) for q, l in zip(c, LUMA))] for c in v]
+                    i0, i90, i45, i135 = v
+                    values += [(a + b_ + c + d) / 2 for a, b_, c, d in zip(*v)] + [a - b_ for a, b_ in zip(i0, i90)] + [a - b_ for a, b_ in zip(i45, i135)]
+                    values += [dr.gather(mi.Float, flat, i * channels + (off + 12 + lane)) for lane in lanes[band]]
+                from drjit.cuda import Float16
+                kind = Float16 if half else mi.Float
+                out = dr.zeros(kind, len(values) * n)
+                for k, q in enumerate(values):     # a plane after the other
+                    dr.scatter(out, kind(q), i + k * n)
+                return out
+            freeze = lambda f: static_cache(dr.freeze(f, backend=dr.JitBackend.CUDA, auto_opaque=False))
+            frozen[fkey] = freeze(prepare), freeze(combine)
+        prepare, combine = frozen[fkey]
+        flats, grey = prepare(img.array, guide[2] if len(guide) > 2 else None)
+        clean = Renderer._optix_guided(self, w, h, guide[1], c2w)
+        images = [clean(flat, grey if wanted[k // 4] == 1 and len(guide) > 2 else guide[0]).array for k, flat in enumerate(flats)]
+        out = combine(img.array, *images)
+        dr.eval(out)
+        sizes = [12 if band == 0 else 4 for band in wanted]
+
+        def unpack(a: np.ndarray) -> dict:
+            planes = a.reshape(-1, h, w)
+            at, got = 0, {}
+            for band, k in zip(wanted, sizes):
+                got[band] = planes[at:at + k].transpose(1, 2, 0)
+                at += k
+            return got
+        return out, unpack
 
     def _denoise_stokes(self, mode: str, s0, s1, s2, guide: tuple | None = None) -> tuple:
         """An intensity denoiser cannot take signed S1/S2: denoise what linear polarizers at 0/90/45/135
@@ -5838,6 +5948,10 @@ class Renderer:
         ris = int(view.get("ris") or 0)   # light candidates per light sample (RIS); 0 or absent: the server's default
         # Cycles' Clamp Indirect (a .blend's light paths, e.g. 10): each RGB contribution after the first bounce at most this;
         # biased and darker, the near-infrared lane untouched. 0 or absent: off
+        polar_paths = str(view.get("polar_paths", "full"))   # how a polarized path is carried (POLAR_PATHS)
+        polar_options(polar_paths)                           # (ValueError for an unknown one)
+        if mode != "polar" or not RUNTIME_SETTINGS:
+            polar_paths = "full"
         clamp_indirect = float(view.get("clamp_indirect") or 0.0)
         if not 0.0 <= clamp_indirect <= 1e9:
             raise ValueError("clamp_indirect out of range")
@@ -6006,13 +6120,14 @@ class Renderer:
                 mirrors, lamps, flash_scale, flash_pdf, flash_offset, max_depth, caustics, split, nir_range, rr_depth,
                 renderer, raster_aa, placed, moved, solid_filter, light_scale, ris, glass_nee, secondary_lod,
                 far_albedo, far_albedo_m, sun, shutter, blurs, portal, phasor, transient, nir_materials_on, max_radiance,
-                clamp_indirect, cap_passes)
+                clamp_indirect, cap_passes, polar_paths)
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None,
-               only_resident: bool = False, aov: bool = False, jai: tuple | None = None):
+               only_resident: bool = False, aov: bool = False, jai: tuple | None = None, half: bool = False):
         """Main-thread half one: queue the views on the GPU. Returns the second half (see submit_pipelined).
         ``jai``: (JaiPictures, seed) of a single view's camera (_jai_behind): its picture is queued behind the denoiser (out["jai"]).
+        ``half``: a polarized view's images may come as float16 (nothing but the reply reads them).
         ``hfovs``: each camera's field of view (several cameras in one batch call); default the key's.
         ``only_resident``: render only if the scene is loaded now (checked here, on the thread that loads and evicts, so
         no request queued before this one can have swapped it unseen): a viewer asks so, and never takes the GPU back."""
@@ -6025,7 +6140,7 @@ class Renderer:
                                                                         solid_filter, light_scale, ris, glass_nee,
                                                                         secondary_lod, far_albedo, far_albedo_m,
                                                                         sun, shutter, blurs, portal, phasor, transient, nir_materials_on, max_radiance,
-                                                                        clamp_indirect, cap_passes) = key
+                                                                        clamp_indirect, cap_passes, polar_paths) = key
         if renderer == "cycles":  # a Blender process, not a Mitsuba scene: nothing of the path tracer is loaded for it
             return self._cycles_start(key, cams, started - submitted)
         if only_resident and not any(k[0] == scan for k in self.cache):
@@ -6075,13 +6190,13 @@ class Renderer:
                 looks = {2: Look(hidden, lights, env, env_scale, env_rot, band=2, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
-                               light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, cap_passes=cap_passes, glass_nee=glass_nee, secondary_lod=secondary_lod,
+                               light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, cap_passes=cap_passes, polar_paths=polar_paths, glass_nee=glass_nee, secondary_lod=secondary_lod,
                                far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)}
             else:  # one band per render
                 looks = {b: Look(hidden, lights, env, env_scale, env_rot, band=b, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
-                               light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, cap_passes=cap_passes, glass_nee=glass_nee, secondary_lod=secondary_lod,
+                               light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, cap_passes=cap_passes, polar_paths=polar_paths, glass_nee=glass_nee, secondary_lod=secondary_lod,
                                far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)
                          for b in {"rgb": (0,), "nir": (1,), "both": (0, 1)}[bands]}
             if renderer in ("raster", "solid"):  # the rasterized preview (raster.py): drawn here, one image a view
@@ -6094,7 +6209,7 @@ class Renderer:
             if self.kernel_history:
                 self.dr.kernel_history()  # discard kernels launched before this call
             t0 = time.perf_counter()
-            denoised, jai_picture = False, None
+            denoised, jai_picture, unpack_stokes = False, None, None
             if len(cams) == 1:  # the pipelined path
                 # a two-pass frame (active = passive + flash, a linear Stokes sum) is one "active" render call
                 run = ("active",) if passes == ("passive", "flash") else passes
@@ -6139,7 +6254,17 @@ class Renderer:
                             grey = sum(dr.gather(mi.Float, clean[1].array, at + k) * float(LUMA[k]) for k in range(3))
                             got, unpack = self._jai_on_gpu().queue(jai[0], tidy(clean[0].array), tidy(grey), int(height), int(width), jai[1])
                             jai_picture = (got if self.readback is None else self.readback.start(got, (dr.width(got),)), unpack)
-                if self.readback is not None:  # each image copied out behind its own kernels (readback.py)
+                elif DENOISE_GPU and DENOISE_GUIDES and denoise and mode == "polar" and resident.rgbn and not phasor and not transient \
+                        and len(only) == 1 and len(only[0]) == 2 and hasattr(only[0][0], "array") and hasattr(resident, "guide_images") \
+                        and len(only[0][0].shape) == 3 and only[0][0].shape[2] in (19, 20):
+                    t_guides = time.perf_counter()
+                    guide = resident.guide_images(cams[0], width, height, hfov)
+                    t_clean = time.perf_counter()
+                    flat, unpack_stokes = self._denoise_gpu_stokes(only[0][0], guide, cams[0], bands, half)
+                    split_ = {**only[0][1], "guides_s": t_clean - t_guides, "clean_s": time.perf_counter() - t_clean}
+                    handles = {0: [(flat if self.readback is None else self.readback.start(flat, (self.dr.width(flat),)), split_)]}
+                    denoised = True
+                if self.readback is not None and unpack_stokes is None:  # each image copied out behind its own kernels (readback.py)
                     handles = {b: [(h[0] if isinstance(h[0], np.ndarray) else self.readback.start(h[0]), *h[1:])
                                    for h in hs] for b, hs in handles.items()}
             else:  # batch sensor: completes here
@@ -6180,6 +6305,8 @@ class Renderer:
                             done = {b: [d[0]] for b, d in done.items()}
                         done = {b: [(img[..., :-nph], bd) for img, bd in d] for b, d in done.items()}
                     per_band = {b: [[img] for img, _ in d] for b, d in done.items()}
+                    if unpack_stokes is not None:
+                        per_band = {b: [[img]] for b, img in unpack_stokes(done[0][0][0]).items()}
                     breakdowns = [bd for d in done.values() for _, bd in d]
                 else:
                     per_band, breakdowns = batch, [getattr(resident, "breakdown", None) or {}]
@@ -6376,6 +6503,14 @@ class Renderer:
         for i in range(len(cams)):
             out = {}
             guide, nir_guide = guides[i] if guides else None, nir_guides[i] if nir_guides else None
+            if denoised and mode != "rgb":   # S0..S3 a band (_denoise_gpu_stokes)
+                if 1 in per_band:
+                    out.update({f"nir_s{k}": per_band[1][0][i][:, :, k] for k in range(4)})
+                if 0 in per_band:
+                    s = per_band[0][0][i]
+                    out.update({f"s{k}": s[:, :, 3 * k:3 * k + 3] for k in range(4)}, rgb_src=s[:, :, :3])
+                outs.append(out)
+                continue
             if 1 in per_band:  # near-infrared: the luminance of the band's (grey-material) render
                 passes = [views[i] for views in per_band[1]]
                 if mode == "rgb":
@@ -6645,6 +6780,12 @@ class Renderer:
             self._jai_gpu = JaiGpu(self.mi, static_cache)
         return self._jai_gpu
 
+    @staticmethod
+    def _half_reply(view: dict, dtype) -> bool:
+        """Whether a view's images go from the render to the reply as they are, in float16: no preview, camera or scaling reads them."""
+        return dtype == np.float16 and not view.get("preview", True) and not view.get("camera") and not view.get("temporal") \
+            and not view.get("upscale") and float(view.get("render_scale", 1.0)) == 1.0
+
     def _jai_behind(self, view: dict):
         """(JaiPictures, seed) when a view's "camera" is a JAI Fusion whose picture can be made right behind its render, light and picture
         read back together; None: as _camera_image does it, from the finished reply."""
@@ -6751,7 +6892,8 @@ class Renderer:
                                                   any(bool(v.get("depth")) for v in views[i:j]), hfovs,
                                                   any(bool(v.get("resident_only")) for v in views[i:j]),
                                                   any(bool(v.get("aov")) for v in views[i:j]),
-                                                  self._jai_behind(views[i]) if j == i + 1 else None).result()
+                                                  self._jai_behind(views[i]) if j == i + 1 else None,
+                                                  j == i + 1 and self._half_reply(views[i], dtype)).result()
             outs, kernels, render_s, denoise_s = done() if callable(done) else done  # (see _start: assemble)
             self._keep_last(key, checked[i][1], outs[0] if outs else None, views[i])
             t0 = time.perf_counter()

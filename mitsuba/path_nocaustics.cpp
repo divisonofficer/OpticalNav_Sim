@@ -105,6 +105,20 @@ public:
         // RGBN variants is left as it is. 0: off. With runtime_settings an input (rt_clamp_indirect)
         m_clamp_indirect = props.get<ScalarFloat>("clamp_indirect", 0.f);
         m_unpolarized = props.get<bool>("unpolarized", false);
+        /* polar_first (polarized variants): a path carries its Mueller matrix through its first rough vertex (and the mirrors and
+           glass before it) only; from there on its light's intensity, by the unpolarized path. What is left out is the polarization
+           of the light that reaches that vertex from other surfaces (lamps are unpolarized, and a diffuse surface keeps none of it). */
+        m_polar_first = props.get<bool>("polar_first", false);
+        /* stokes_rows (polarized variants): the rows of a path's Mueller matrix it carries. The lights are unpolarized, so the picture is the
+           matrix's first column and each of its entries needs its own row alone: 3 gives S0, S1 and S2 exactly (S3 is left 0), 0 or 4 all.
+           analyzer_deg: one row, the response of a linear polarizer at that angle from the image's x axis (reference axis analyzer_up),
+           I = (S0 + S1 cos 2a + S2 sin 2a) / 2, written as S0. */
+        m_stokes_rows = props.get<int>("stokes_rows", 0);
+        if (m_stokes_rows != 0 && m_stokes_rows != 3 && m_stokes_rows != 4)
+            Throw("stokes_rows must be 0, 3 or 4");
+        m_analyzer = props.has_property("analyzer_deg");
+        m_analyzer_deg = props.get<ScalarFloat>("analyzer_deg", 0.f);
+        m_analyzer_up = props.get<ScalarVector3f>("analyzer_up", ScalarVector3f(0.f, 1.f, 0.f));
         // runtime_settings: max_depth, rr_depth, caustics, sky_nir and unpolarized are inputs (opaque, traversed as
         // rt_*), not constants of the traced code: one frozen recording serves every camera's settings
         m_runtime = props.get<bool>("runtime_settings", false);
@@ -395,6 +409,33 @@ public:
                 auto [value, valid] = sample_impl<UnpolarizedSpectrum>(scene, sampler, ray_, medium, aovs, active);
                 return { mueller::depolarizer(value), valid };
             }
+            if (m_phasor_w.empty() && m_max_radiance <= 0.f) {
+                if (m_analyzer) {
+                    // the polarizer's row in the film's basis (as the stokes integrator turns it), taken to the ray's own
+                    Float c, z;
+                    std::tie(z, c) = dr::sincos(Float(2.f * dr::deg_to_rad(m_analyzer_deg)));
+                    Spectrum rot = mueller::rotate_stokes_basis(-ray_.d, mueller::stokes_basis(-ray_.d),
+                                                                dr::cross(ray_.d, Vector3f(m_analyzer_up)));
+                    Rows<1> a0;
+                    for (size_t j = 0; j < 4; ++j)
+                        a0[0][j] = .5f * (rot.entry(0, j) + c * rot.entry(1, j) + z * rot.entry(2, j));
+                    return sample_rows<1>(scene, sampler, ray_, medium, aovs, active, a0);
+                }
+                if (m_stokes_rows == 3)
+                    return sample_rows<3>(scene, sampler, ray_, medium, aovs, active, identity_rows<3>());
+                if (m_stokes_rows == 4)
+                    return sample_rows<4>(scene, sampler, ray_, medium, aovs, active, identity_rows<4>());
+            }
+            if (m_polar_first && m_phasor_w.empty() && m_max_radiance <= 0.f) {
+                Handover h;
+                auto [value, valid] = sample_impl<Spectrum>(scene, sampler, ray_, medium, aovs, active, nullptr, &h);
+                auto [rest, valid_rest] =
+                    sample_impl<UnpolarizedSpectrum>(scene, sampler, ray_, medium, aovs, h.active, &h, nullptr);
+                // (where the path goes on: one that left the scene has throughput 0, which roulette divided by 0: a NaN here lost the sample)
+                for (size_t i = 0; i < 4; ++i)
+                    value.entry(i, 0) += dr::select(h.active, h.stokes[i] * rest, 0.f);
+                return { value, valid || valid_rest };
+            }
         }
         return sample_impl<Spectrum>(scene, sampler, ray_, medium, aovs, active);
     }
@@ -555,23 +596,110 @@ public:
             return unpolarized_spectrum(x);
     }
 
-    template <typename S>
-    std::pair<S, Bool> sample_impl(const Scene *scene,
+    /// stokes_rows: N rows of a Mueller matrix, each entry R, G, B (and near-infrared), and what light gives each of them
+    template <size_t N> using Rows = dr::Array<dr::Array<UnpolarizedSpectrum, 4>, N>;
+    template <size_t N> using Seen = dr::Array<UnpolarizedSpectrum, N>;
+    template <typename T> static constexpr bool is_rows_v = !std::is_same_v<T, Spectrum> && !std::is_same_v<T, UnpolarizedSpectrum>;
+
+    template <size_t N> Rows<N> identity_rows() const {
+        Rows<N> t;
+        for (size_t i = 0; i < N; ++i)
+            for (size_t j = 0; j < 4; ++j)
+                t[i][j] = UnpolarizedSpectrum(i == j ? 1.f : 0.f);
+        return t;
+    }
+
+    template <size_t N>
+    std::pair<Spectrum, Bool> sample_rows(const Scene *scene, Sampler *sampler, const RayDifferential3f &ray, const Medium *medium,
+                                          Float *aovs, Bool active, const Rows<N> &first) const {
+        Spectrum value = 0.f;
+        Bool valid;
+        Seen<N> seen;
+        if (m_polar_first) {
+            Handover h;
+            std::tie(seen, valid) = sample_impl<Spectrum, Rows<N>, Seen<N>>(scene, sampler, ray, medium, aovs, active, nullptr, &h, &first);
+            auto [rest, valid_rest] = sample_impl<UnpolarizedSpectrum>(scene, sampler, ray, medium, aovs, h.active, &h, nullptr);
+            for (size_t i = 0; i < N; ++i)
+                seen[i] += dr::select(h.active, h.stokes[i] * rest, 0.f);
+            valid |= valid_rest;
+        } else {
+            std::tie(seen, valid) = sample_impl<Spectrum, Rows<N>, Seen<N>>(scene, sampler, ray, medium, aovs, active, nullptr, nullptr, &first);
+        }
+        for (size_t i = 0; i < N; ++i)
+            value.entry(i, 0) = seen[i];
+        return { value, valid };
+    }
+
+    /// A path's throughput ``t`` through one more surface
+    template <typename T, typename S> T through(const T &t, const S &m) const {
+        if constexpr (is_rows_v<T>) {
+            T out;
+            for (size_t i = 0; i < dr::size_v<T>; ++i)
+                for (size_t j = 0; j < 4; ++j)
+                    out[i][j] = t[i][0] * m.entry(0, j) + t[i][1] * m.entry(1, j) + t[i][2] * m.entry(2, j) + t[i][3] * m.entry(3, j);
+            return out;
+        } else
+            return t * m;
+    }
+
+    /// ``c`` plus the light ``light`` (unpolarized at its source: the first column) seen through ``t``
+    template <typename R, typename T, typename S> R seen_light(const T &t, const S &light, const R &c) const {
+        if constexpr (is_rows_v<T>) {
+            R out = c;
+            for (size_t i = 0; i < dr::size_v<T>; ++i)
+                out[i] += t[i][0] * light.entry(0, 0) + t[i][1] * light.entry(1, 0) + t[i][2] * light.entry(2, 0) + t[i][3] * light.entry(3, 0);
+            return out;
+        } else
+            return spec_fma(t, light, c);
+    }
+
+    /// The throughput's intensity: what roulette goes by. A polarizer's row is half of it
+    template <typename T> UnpolarizedSpectrum intensity(const T &t) const {
+        if constexpr (is_rows_v<T>)
+            return dr::size_v<T> == 1 ? UnpolarizedSpectrum(2.f * t[0][0]) : t[0][0];
+        else
+            return unpolarized_spectrum(t);
+    }
+
+    /// polar_first: a path after its first rough vertex, its next surface found. ``stokes``: what unpolarized light of intensity 1 at the
+    /// end of the path becomes at the camera (the first column of its Mueller matrix), over ``throughput``, that matrix's (0, 0) entry
+    struct Handover {
+        Ray3f ray;
+        PreliminaryIntersection3f pi;
+        UnpolarizedSpectrum throughput;
+        dr::Array<UnpolarizedSpectrum, 4> stokes;
+        Float eta, prev_bsdf_pdf, primary_dist;
+        UInt32 depth;
+        Interaction3f prev_si;
+        Bool valid_ray, prev_bsdf_delta, prev_nondiffuse, rough_seen, prev_caustic, glass_chain, active;
+    };
+
+    /// ``from``: go on with this path (polar_first); ``to``: stop after the first rough vertex and leave the path there
+    /// ``Carried``: what a path carries, ``Gathered``: what it has seen (stokes_rows: rows, starting as ``first``); otherwise ``S`` both
+    template <typename S, typename Carried = S, typename Gathered = S>
+    std::pair<Gathered, Bool> sample_impl(const Scene *scene,
                                    Sampler *sampler,
                                    const RayDifferential3f &ray_,
                                    const Medium * /* medium */,
                                    Float *aovs,
-                                   Bool active) const {
+                                   Bool active,
+                                   const Handover *from = nullptr,
+                                   Handover *to = nullptr,
+                                   const Carried *first = nullptr) const {
         MI_MASKED_FUNCTION(ProfilerPhase::SamplingIntegratorSample, active);
 
         if (unlikely(!m_runtime && m_max_depth == 0))
-            return { dr::zeros<S>(), false };
+            return { dr::zeros<Gathered>(), false };
 
         // --------------------- Configure loop state ----------------------
 
         Ray3f ray                     = Ray3f(ray_);
-        S throughput                  = 1.f;
-        S result                      = 0.f;
+        Carried throughput                  = dr::zeros<Carried>();
+        if constexpr (is_rows_v<Carried>)
+            throughput = *first;
+        else
+            throughput = Carried(1.f);
+        Gathered result                      = dr::zeros<Gathered>();
         Float eta                     = 1.f;
         PreliminaryIntersection3f pi  = dr::zeros<PreliminaryIntersection3f>();
         UInt32 depth                  = 0;
@@ -618,7 +746,7 @@ public:
            the flash seen in a mirror), as 'only' counts it (its own pdf for MIS; dropped through a near-specular
            bounce after a rough one, whatever 'caustics' says), then the ray goes on through the shape as
            'exclude' has it. Called right after each intersection, before the loop state moves on. */
-        auto assist_hits = [&](Ray3f &ray, PreliminaryIntersection3f &pi, S &result, const S &throughput,
+        auto assist_hits = [&](Ray3f &ray, PreliminaryIntersection3f &pi, Gathered &result, const Carried &throughput,
                                const Interaction3f &prev_si, Float prev_bsdf_pdf, Bool prev_bsdf_delta,
                                Bool prev_caustic, Mask active) {
             for (size_t i = 0; i < assist_shapes.size(); ++i) {
@@ -632,7 +760,7 @@ public:
                 Mask counted = hit && (si.emitter(scene) == EmitterPtr(assist_emitter)) &&
                                (prev_bsdf_pdf > 0.f) && !prev_caustic;
                 S light = lift<S>(assist_emitter->eval(si, counted)) * mis_weight(prev_bsdf_pdf, em_pdf);
-                dr::masked(result, counted) = spec_fma(throughput, light, result);
+                dr::masked(result, counted) = seen_light<Gathered>(throughput, light, result);
                 Ray3f next = si.spawn_ray(ray.d);
                 PreliminaryIntersection3f pi_next =
                     scene->ray_intersect_preliminary(next, false, false, 0, 0, hit);
@@ -808,8 +936,8 @@ public:
         struct LoopState {
             Ray3f ray;
             PreliminaryIntersection3f pi;
-            S throughput;
-            S result;
+            Carried throughput;
+            Gathered result;
             Float eta;
             UInt32 depth;
             Mask valid_ray;
@@ -853,16 +981,33 @@ public:
             sampler
         };
 
+        if constexpr (std::is_same_v<S, UnpolarizedSpectrum>) {
+            if (from) {
+                ls.ray = from->ray;                          ls.pi = from->pi;
+                ls.throughput = from->throughput;            ls.eta = from->eta;
+                ls.depth = from->depth;                      ls.valid_ray = from->valid_ray;
+                ls.prev_si = from->prev_si;                  ls.prev_bsdf_pdf = from->prev_bsdf_pdf;
+                ls.prev_bsdf_delta = from->prev_bsdf_delta;  ls.prev_nondiffuse = from->prev_nondiffuse;
+                ls.rough_seen = from->rough_seen;            ls.prev_caustic = from->prev_caustic;
+                ls.glass_chain = from->glass_chain;          ls.primary_dist = from->primary_dist;
+            }
+        }
+
         // First bounce is usually coherent - don't reorder threads
-        ls.pi = scene->ray_intersect_preliminary(ls.ray,
-                                                 /* coherent = */ true,
-                                                 /* reorder = */ false,
-                                                 /* reorder_hint = */ 0,
-                                                 /* reorder_hint_bits = */ 0,
-                                                 ls.active);
-        if (!hidden_shapes.empty())
+        if (!from)
+            ls.pi = scene->ray_intersect_preliminary(ls.ray,
+                                                     /* coherent = */ true,
+                                                     /* reorder = */ false,
+                                                     /* reorder_hint = */ 0,
+                                                     /* reorder_hint_bits = */ 0,
+                                                     ls.active);
+        if (from)
+            ;   // its surface is found, the shapes before it are dealt with
+        else if (!hidden_shapes.empty())
             skip_hidden(ls.ray, ls.pi, ls.active, false, Mask(true));
-        if (m_assist_mode == AssistMode::Exclude)
+        if (from)
+            ;
+        else if (m_assist_mode == AssistMode::Exclude)
             skip_assist(ls.ray, ls.pi, ls.active);
         else if (m_assist_mode == AssistMode::Split)
             assist_hits(ls.ray, ls.pi, ls.result, ls.throughput, ls.prev_si, ls.prev_bsdf_pdf, ls.prev_bsdf_delta,
@@ -876,7 +1021,7 @@ public:
            dr::any_or<..>() returns the template argument (true) which means
            that the 'if' statement is always conservatively taken. */
 
-        if (m_hide_emitters && dr::any_or<true>(ls.depth == 0u)) {
+        if (!from && m_hide_emitters && dr::any_or<true>(ls.depth == 0u)) {
             // Did we hit an area emitter? If so, skip all area emitters along this ray
             Mask skip_emitters = ls.pi.is_valid() &&
                                  (ls.pi.shape->emitter() != nullptr) &&
@@ -893,7 +1038,7 @@ public:
         }
 
         dr::tie(ls) = dr::while_loop(dr::make_tuple(ls),
-            [](const LoopState& ls) { return ls.active; },
+            [stop = to != nullptr](const LoopState& ls) { return stop ? Bool(ls.active && !ls.rough_seen) : ls.active; },
             [this, scene, bsdf_ctx, assist_emitter, &hidden_shapes, &shadow_blocked, &glass_shadow, &pass_shapes,
              &is_hidden, &is_assist, &is_spec_hidden, &spec_shapes, &assist_shapes](LoopState& ls) {
 
@@ -948,10 +1093,10 @@ public:
                     hit_active &= !(ls.glass_chain && (m_runtime ? Mask(m_rt_glass != 0u) : Mask(true)));
                 // the environment: daylight's near-infrared share in the near-infrared lane (RGBN) or slot
                 Float ph0 = m_phasor_w.empty() ? Float(0.f) : phasor_scalar(ls.result);
-                ls.result += clamp_indirect(spec_fma(
+                ls.result += clamp_indirect(seen_light<Gathered>(
                     ls.throughput,
                     sky_nir(lift<S>(ds.emitter->eval(si, hit_active)) * mis_bsdf, !si.is_valid(), ls.ray.time),
-                    dr::zeros<S>()), ls.depth > 0u);
+                    dr::zeros<Gathered>()), ls.depth > 0u);
                 if (!m_phasor_w.empty())
                     phasor_add(ls.ph, phasor_scalar(ls.result) - ph0, ls.dist, si.is_valid());
             }
@@ -1145,8 +1290,8 @@ public:
 
                 // Accumulate, being careful with polarization (see spec_fma)
                 Float ph1 = m_phasor_w.empty() ? Float(0.f) : phasor_scalar(ls.result);
-                ls.result[active_em] = ls.result + clamp_indirect(spec_fma(
-                    ls.throughput, bsdf_val * em_weight * mis_em, dr::zeros<S>()), ls.depth > 0u);
+                ls.result[active_em] = ls.result + clamp_indirect(seen_light<Gathered>(
+                    through(ls.throughput, bsdf_val), em_weight * mis_em, dr::zeros<Gathered>()), ls.depth > 0u);
                 if (!m_phasor_w.empty())
                     phasor_add(ls.ph, phasor_scalar(ls.result) - ph1, ls.dist + dr::norm(ds.p - si.p), active_em);
             }
@@ -1185,7 +1330,7 @@ public:
                     }
                     active_f &= !(ls.rough_seen && (pdf_f > m_specular_pdf_threshold));
                     Float mis_f = dr::select(ds_f.delta, 1.f, mis_weight(ds_f.pdf, pdf_f));
-                    ls.result[active_f] = spec_fma(ls.throughput, val_f * em_f * mis_f, ls.result);
+                    ls.result[active_f] = seen_light<Gathered>(through(ls.throughput, val_f), em_f * mis_f, ls.result);
                 }
             }
 
@@ -1213,7 +1358,7 @@ public:
 
             // ------ Update loop variables based on current interaction ------
 
-            ls.throughput *= bsdf_weight;
+            ls.throughput = through(ls.throughput, bsdf_weight);
             ls.eta *= bsdf_sample.eta;
             ls.valid_ray |= ls.active && si.is_valid() &&
                          !has_flag(bsdf_sample.sampled_type, BSDFFlags::Null);
@@ -1252,7 +1397,7 @@ public:
 
             dr::masked(ls.depth, si.is_valid()) += 1;
 
-            Float throughput_max = dr::max(unpolarized_spectrum(ls.throughput));
+            Float throughput_max = dr::max(intensity(ls.throughput));
 
             Float rr_prob = dr::minimum(throughput_max * dr::square(ls.eta), .95f);
             Mask rr_active = m_runtime ? Mask(ls.depth >= m_rt_rr_depth) : Mask(ls.depth >= m_rr_depth),
@@ -1261,7 +1406,7 @@ public:
             /* Differentiable variants of the renderer require the russian
                roulette sampling weight to be detached to avoid bias. This is a
                no-op in non-differentiable variants. */
-            ls.throughput[rr_active] *= dr::rcp(dr::detach(rr_prob));
+            dr::masked(ls.throughput, rr_active) = ls.throughput * dr::rcp(dr::detach(rr_prob));
 
             ls.active = active_next && (!rr_active || rr_continue) &&
                         (throughput_max != 0.f);
@@ -1281,16 +1426,16 @@ public:
                    skip_hidden(back_only) / skip_assist / assist_hits, in the order the ray meets the shapes. */
                 Ray3f ray = ls.ray;
                 PreliminaryIntersection3f pi = dr::zeros<PreliminaryIntersection3f>(dr::width(ls.active));
-                S result = ls.result;
+                Gathered result = ls.result;
                 UInt32 nh = dr::zeros<UInt32>(dr::width(ls.active)), na = nh;
                 Mask pending = ls.active;
                 const Mask nondiffuse = ls.prev_nondiffuse;
                 size_t max_h = std::min(hidden_shapes.size(), (size_t) 2), max_a = assist_shapes.size();
                 std::tie(ray, pi, result, nh, na, pending) = dr::while_loop(
                     std::make_tuple(ray, pi, result, nh, na, pending),
-                    [](const Ray3f &, const PreliminaryIntersection3f &, const S &, const UInt32 &, const UInt32 &,
+                    [](const Ray3f &, const PreliminaryIntersection3f &, const Gathered &, const UInt32 &, const UInt32 &,
                        const Mask &pending) { return pending; },
-                    [&](Ray3f &ray, PreliminaryIntersection3f &pi, S &result, UInt32 &nh, UInt32 &na, Mask &pending) {
+                    [&](Ray3f &ray, PreliminaryIntersection3f &pi, Gathered &result, UInt32 &nh, UInt32 &na, Mask &pending) {
                         PreliminaryIntersection3f pn = scene->ray_intersect_preliminary(ray, false, false, 0, 0, pending);
                         dr::masked(pi, pending) = pn;
                         Mask hit_h = false, hit_a = false;
@@ -1311,7 +1456,7 @@ public:
                             Mask counted = hit_a && (si.emitter(scene) == EmitterPtr(assist_emitter)) &&
                                            (ls.prev_bsdf_pdf > 0.f) && !ls.prev_caustic;
                             S light = lift<S>(assist_emitter->eval(si, counted)) * mis_weight(ls.prev_bsdf_pdf, em_pdf);
-                            dr::masked(result, counted) = spec_fma(ls.throughput, light, result);
+                            dr::masked(result, counted) = seen_light<Gathered>(ls.throughput, light, result);
                         }
                         dr::masked(ray, step) = si.spawn_ray(ray.d);
                         nh += dr::select(hit_h, 1u, 0u);
@@ -1327,6 +1472,24 @@ public:
             for (size_t i = 0; i < 2 * m_phasor_w.size() + 1; ++i)
                 *aovs++ = dr::select(ls.valid_ray, ls.ph[i], 0.f);
 
+        if constexpr (is_polarized_v<S>) {
+            if (to) {
+                UnpolarizedSpectrum t = intensity(ls.throughput), inv = dr::select(t > 0.f, dr::rcp(t), 0.f);
+                *to = { ls.ray, ls.pi, t, {}, ls.eta, ls.prev_bsdf_pdf, ls.primary_dist, ls.depth, ls.prev_si, ls.valid_ray,
+                        ls.prev_bsdf_delta, ls.prev_nondiffuse, ls.rough_seen, ls.prev_caustic, ls.glass_chain, ls.active };
+                for (size_t i = 0; i < 4; ++i) {
+                    if constexpr (is_rows_v<Carried>)
+                        to->stokes[i] = i < dr::size_v<Carried> ? UnpolarizedSpectrum(ls.throughput[std::min(i, dr::size_v<Carried> - 1)][0] * inv) : UnpolarizedSpectrum(0.f);
+                    else
+                        to->stokes[i] = ls.throughput.entry(i, 0) * inv;
+                }
+                return { ls.result, ls.valid_ray };
+            }
+        }
+
+        if constexpr (is_rows_v<Carried>)
+            return { dr::select(ls.valid_ray, ls.result, dr::zeros<Gathered>()), ls.valid_ray };
+        else {
         S out = dr::select(ls.valid_ray, ls.result, 0.f);
         if (m_max_radiance > 0.f) {
             // per-sample clamp (fireflies; biased, darker): the whole sample scaled so its brightest channel is at
@@ -1338,6 +1501,7 @@ public:
             /* spec  = */ out,
             /* valid = */ ls.valid_ray
         };
+        }
     }
 
     //! @}
@@ -1388,7 +1552,11 @@ public:
         if (!m_runtime && m_clamp_indirect <= 0.f)
             return c;
         Float limit = m_runtime ? m_rt_clamp : Float(m_clamp_indirect);
-        UnpolarizedSpectrum u = unpolarized_spectrum(c);
+        UnpolarizedSpectrum u;
+        if constexpr (is_rows_v<S>)
+            u = dr::size_v<S> == 1 ? UnpolarizedSpectrum(2.f * c[0]) : c[0];   // (stokes_rows: what each row has seen)
+        else
+            u = unpolarized_spectrum(c);
         Float peak = u[0];
         for (size_t i = 1; i < 3; ++i)
             peak = dr::maximum(peak, u[i]);
@@ -1397,7 +1565,10 @@ public:
         if constexpr (is_rgbn_v<Spectrum>)
             f[3] = 1.f;
         S out = c;
-        if constexpr (is_polarized_v<S>) {
+        if constexpr (is_rows_v<S>) {
+            for (size_t i = 0; i < dr::size_v<S>; ++i)
+                out[i] *= f;
+        } else if constexpr (is_polarized_v<S>) {
             for (size_t i = 0; i < 4; ++i)
                 for (size_t j = 0; j < 4; ++j)
                     out.entry(i, j) *= f;
@@ -1431,6 +1602,11 @@ public:
     ScalarFloat m_sky_nir;
     ScalarFloat m_max_radiance;
     bool m_unpolarized;
+    bool m_polar_first = false;
+    int m_stokes_rows = 0;
+    bool m_analyzer = false;
+    ScalarFloat m_analyzer_deg = 0.f;
+    ScalarVector3f m_analyzer_up;
     bool m_runtime = false;
     bool m_runtime_polarization = false;
     uint32_t m_ris = 0;
@@ -1483,7 +1659,12 @@ public:
 
     /// phasor_freqs: a contribution's scalar (the near-infrared lane in RGBN variants, else the mean of R, G, B)
     template <typename S> Float phasor_scalar(const S &x) const {
-        auto u = unpolarized_spectrum(x);
+        auto u = [&] {
+            if constexpr (is_rows_v<S>)
+                return UnpolarizedSpectrum(x[0]);   // (never with phasors: sample())
+            else
+                return unpolarized_spectrum(x);
+        }();
         if constexpr (is_rgbn_v<Spectrum>) {
             if (m_phasor_lane >= 0)
                 return u[std::min(m_phasor_lane, 3)];
