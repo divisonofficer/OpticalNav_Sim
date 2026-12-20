@@ -174,6 +174,27 @@ def mesh_self_rays(mi, scene, per_mesh: int, seed: int) -> tuple[np.ndarray, np.
     return np.concatenate(os_).astype(np.float32), np.concatenate(ds_).astype(np.float32)
 
 
+ALBEDO_WEIGHT_CAP = 30.0   # one sample's weight, against a lone outlier (a lobe picked one time in 30 still counts whole)
+
+
+def mean_reflectance(ids: np.ndarray, lanes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """((registry ids x 4) float32, rays per id) of single BSDF samples' weights ``lanes`` (rays x channels) by the shape they met: each
+    shape's mean, limited to 1 after the mean. A sample's weight is no reflectance: pplastic picks its diffuse lobe about one time in four and
+    weighs it by four, so a near-infrared 0.6 came as 0 and 2.5. Each sample limited to 1 (until 2026-12-20) gave 0.3 for it and left RGB,
+    dark enough to stay under 1, about right: the far-surface shortcut lost a fifth of the near-infrared."""
+    lanes = np.clip(lanes, 0.0, ALBEDO_WEIGHT_CAP)
+    top = int(ids.max()) + 1 if len(ids) else 1
+    count = np.bincount(ids, minlength=top).astype(np.float64)
+    table = np.full((top, 4), 0.5, np.float32)
+    have = count >= 4
+    for c in range(4):
+        if have.any():
+            col = lanes[:, min(c, lanes.shape[1] - 1)].astype(np.float64)
+            table[have, c] = np.minimum(np.bincount(ids, weights=col, minlength=top)[have] / count[have], 1.0)
+            table[~have, c] = min(float(col.mean()), 1.0)   # a shape too few rays met: the scene's mean reflectance, not a fixed grey
+    return table, count
+
+
 def albedo_table(mi, scene, rays: int = 400_000, seed: int = 11) -> np.ndarray:
     """(registry ids x 4) float32: each shape's reflectance (R, G, B, N) as its BSDF samples it at the surfaces random
     rays from the scene's surfaces meet (instanced shapes included), unpolarized, at most 1; 0.5 where too few rays
@@ -200,18 +221,7 @@ def albedo_table(mi, scene, rays: int = 400_000, seed: int = 11) -> np.ndarray:
     lanes = np.array(w, np.float32).reshape(-1, len(o)).T          # (rays, channels)
     ids = np.array(dr.reinterpret_array(mi.UInt32, si.shape), np.int64)
     ok = np.array(valid, bool) & np.isfinite(lanes).all(1) & (ids > 0)
-    lanes = np.clip(lanes[ok], 0.0, 1.0)
-    ids = ids[ok]
-    top = int(ids.max()) + 1 if len(ids) else 1
-    count = np.bincount(ids, minlength=top).astype(np.float64)
-    table = np.full((top, 4), 0.5, np.float32)
-    have = count >= 4
-    for c in range(4):
-        col = lanes[:, min(c, lanes.shape[1] - 1)]
-        sums = np.bincount(ids, weights=col, minlength=top)
-        table[have, c] = (sums[have] / count[have]).astype(np.float32)
-        if have.any():   # a shape too few rays met: the scene's mean reflectance, not a fixed grey
-            table[~have, c] = float(col.mean())
+    table, count = mean_reflectance(ids[ok], lanes[ok])
     print(f"[resident] albedo table: {int((count >= 4).sum())} shapes met by {int(ok.sum())} of {len(o)} rays in "
           f"{time.monotonic() - t:.1f} s (mean {float(table[count >= 4].mean()) if (count >= 4).any() else 0:.2f})",
           flush=True)
@@ -3267,7 +3277,7 @@ class Resident:
         # the shapes' registry ids by name, sorted: scene.shapes() lists them in another order from run to run (the ids
         # per name stay), and unnamed shapes only by their count
         pairs = sorted((n, i) for n, i in zip(names, ids.tolist()) if n)
-        key = hashlib.sha1(json.dumps(["albedo v2 (mesh self rays)", merge_stamp(Path(getattr(self, "scene_dir", "") or ".")),
+        key = hashlib.sha1(json.dumps(["albedo v3 (limited after the mean)", merge_stamp(Path(getattr(self, "scene_dir", "") or ".")),
                                        str(getattr(self, "name", "")), pairs,
                                        sum(1 for n in names if not n)]).encode()).hexdigest()
         path = ABORT_FILE.parent / "albedo" / f"{key}.npy"
