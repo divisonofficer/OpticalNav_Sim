@@ -2498,6 +2498,7 @@ def make_handler(session: Session, token: str | None = None, robot=None):
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True   # small pieces of a reply go out at once (as the render server's)
         viewer_session = session
 
         def log_message(self, fmt, *args):

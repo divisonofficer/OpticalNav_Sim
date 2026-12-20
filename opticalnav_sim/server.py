@@ -737,6 +737,10 @@ SECONDARY_LOD = os.environ.get("OPTICALNAV_SECONDARY_LOD", "0") != "0"   # off: 
 # Resident.guide_images) for the OptiX denoiser, which then tells texture and edges from noise the same way in every
 # frame (without them a 16 spp frame's texture came out smeared differently from frame to frame).
 DENOISE_GUIDES = os.environ.get("OPTICALNAV_DENOISE_GUIDES", "1") != "0"
+# A single unpolarized RGBN view denoised without leaving the GPU (Renderer._denoise_gpu): the film, its fireflies and the guides went to the
+# host and back for each band, 12.8 of a 4 spp frame's 46 ms at 512 x 384 against 3.9 on the GPU, the same pictures. 0: as before.
+DENOISE_GPU = os.environ.get("OPTICALNAV_DENOISE_GPU", "1") != "0"
+JAI_GPU = os.environ.get("OPTICALNAV_JAI_GPU", "1") != "0"   # a view's JAI Fusion "camera" developed on the GPU (hw.jai_gpu); 0: hw.jai_picture on the host, 300 ms
 # 16 since 2026-12-19: GYEONGGI14_02's lamp-lit frames a tenth to a third fewer dots, 32 gave little more (PH56: 5-10 % less noise).
 # MIS keeps the single draw's pmf: weighing with the candidates' (about 16 x) made BUNDANG11_08's day 9 % brighter (probably
 # its window panes: shadow rays pass them, other rays do not, so the two weights need not add up to one there). 0: compiled out
@@ -3626,29 +3630,25 @@ class Resident:
                 # the default eval_diffuse_reflectance is the BSDF towards the normal times pi: a glossy peak (25 on a
                 # rough conductor) is clipped to white
                 albedo = [dr.select(valid, dr.clip(a[k], 0.0, 1.0), 0.0) for k in range(4 if len(a) > 3 else 3)]
-                normal = [dr.select(valid, n[k], 0.0) for k in range(3)]
-                return albedo, normal
+                # interleaved H*W*3 as the denoiser's tensors want them (in the recording: traced every frame it took a few ms)
+                count = dr.width(d)
+                flat_a, flat_n = dr.zeros(mi.Float, 3 * count), dr.zeros(mi.Float, 3 * count)
+                idx = dr.arange(mi.UInt32, count) * 3
+                for k in range(3):
+                    dr.scatter(flat_a, albedo[k], idx + k)
+                    dr.scatter(flat_n, dr.select(valid, n[k], 0.0), idx + k)
+                return (flat_a, flat_n, *albedo[3:])
             frozen[key] = static_cache(dr.freeze(guides, backend=dr.JitBackend.CUDA, auto_opaque=False,
                                                  warn_after=FREEZE_WARN_AFTER))
         m = np.asarray(c2w, dtype=np.float64)
         r = [[dr.opaque(mi.Float, float(m[i, j])) for j in range(3)] for i in range(3)]
         o = [dr.opaque(mi.Float, float(m[i, 3])) for i in range(3)]
         n_before = getattr(frozen[key], "n_recordings", 0)
-        albedo, normal = frozen[key](self.scene, *self._depth_dirs, r, o)
+        out = frozen[key](self.scene, *self._depth_dirs, r, o)
         if getattr(frozen[key], "n_recordings", 0) > n_before:
             trim_jit_tables("denoiser guides")
-        # interleaved H*W*3 as the denoiser's tensors want them
-        a = dr.zeros(mi.Float, 3 * dr.width(albedo[0]))
-        nn = dr.zeros(mi.Float, 3 * dr.width(normal[0]))
-        idx = dr.arange(mi.UInt32, dr.width(albedo[0])) * 3
-        for k in range(3):
-            dr.scatter(a, albedo[k], idx + k)
-            dr.scatter(nn, normal[k], idx + k)
-        if len(albedo) > 3:
-            dr.schedule(a, nn, albedo[3])
-            return a, nn, albedo[3]
-        dr.schedule(a, nn)
-        return a, nn
+        dr.schedule(*out)
+        return tuple(out)
 
     LIDAR_BOUNCES = 3        # a LiDAR ray follows mirrors and glass this many surfaces deep (lidar_image)
     LIDAR_GLASS_T = 0.92     # what one glass surface lets through (Fresnel at normal incidence, n = 1.5)
@@ -5569,6 +5569,56 @@ class Renderer:
                                   normals=mi.TensorXf(np.ascontiguousarray(normals, np.float32)), to_sensor=to_sensor)
         return np.array(out)[:, :, :3]
 
+    def _denoise_gpu(self, img, guide: tuple, c2w, bands: str):
+        """_denoise of an RGBN view still on the GPU: ``img`` an H x W x 4 tensor (R, G, B, near-infrared), ``guide``
+        Resident.guide_images' arrays. Returns {band: H x W x 3 tensor} (0 visible, 1 near-infrared) for ``bands``; the
+        fireflies are brought down as ``despeckle`` does, each band by its own brightness."""
+        import drjit as dr
+        mi = self.mi
+        h, w = int(img.shape[0]), int(img.shape[1])
+        wanted = {"rgb": (0,), "nir": (1,)}.get(bands, (0, 1))
+        fkey = (w, h, wanted, len(guide) > 2)
+        frozen = self.__dict__.setdefault("_despeckle_frozen", {})
+        if fkey not in frozen:
+            def prepare(flat, nir_albedo, ratio=4.0):
+                i = dr.arange(mi.UInt32, w * h)
+                y, x = mi.Int32(i // w), mi.Int32(i % w)
+                out = []
+                for band in wanted:
+                    c = [dr.gather(mi.Float, flat, i * 4 + k) for k in ((0, 1, 2) if band == 0 else (3,))]
+                    c = [dr.clip(dr.select(dr.isnan(v), 0.0, v), 0.0, float(np.finfo(np.float32).max)) for v in c]   # np.nan_to_num
+                    lum = sum(c[1:], c[0]) / len(c)
+                    dr.eval(lum, *c)
+                    near = dr.zeros(mi.Float, w * h)
+                    for dy in (-1, 0, 1):
+                        for dx in (-1, 0, 1):
+                            if dy or dx:
+                                at = dr.clip(y + dy, 0, h - 1) * w + dr.clip(x + dx, 0, w - 1)
+                                near = dr.maximum(near, dr.gather(mi.Float, lum, mi.UInt32(at)))
+                    scale = dr.select(lum > ratio * near + 1e-6, near / dr.maximum(lum, 1e-12), 1.0)
+                    flat3 = dr.zeros(mi.Float, 3 * w * h)
+                    for k in range(3):
+                        dr.scatter(flat3, c[k % len(c)] * scale, i * 3 + k)
+                    out.append(flat3)
+                grey = dr.zeros(mi.Float, 3 * w * h)
+                if nir_albedo is not None:
+                    for k in range(3):
+                        dr.scatter(grey, nir_albedo, i * 3 + k)
+                return out, grey
+            frozen[fkey] = static_cache(dr.freeze(prepare, backend=dr.JitBackend.CUDA, auto_opaque=False))
+        flats, grey = frozen[fkey](img.array, guide[2] if len(guide) > 2 else None)
+        key = ("rgb", w, h, "guides")
+        if key not in self.denoisers:
+            self.denoisers[key] = mi.OptixDenoiser(input_size=mi.ScalarVector2u(w, h), albedo=True, normals=True)
+        m = np.asarray(c2w, np.float64)
+        eye, fwd, up = m[:3, 3], -m[:3, 2], m[:3, 1]
+        to_sensor = mi.ScalarTransform4f().look_at(origin=eye.tolist(), target=(eye + fwd).tolist(), up=up.tolist()).inverse()
+        shape = (h, w, 3)
+        normals = mi.TensorXf(guide[1], shape)
+        return {band: self.denoisers[key](mi.TensorXf(flat, shape), to_sensor=to_sensor, normals=normals,
+                                          albedo=mi.TensorXf(grey if band == 1 and len(guide) > 2 else guide[0], shape))
+                for band, flat in zip(wanted, flats)}
+
     def _denoise_stokes(self, mode: str, s0, s1, s2, guide: tuple | None = None) -> tuple:
         """An intensity denoiser cannot take signed S1/S2: denoise what linear polarizers at 0/90/45/135
         degrees would see, then recombine (S3 stays as given)."""
@@ -6043,6 +6093,7 @@ class Renderer:
             if self.kernel_history:
                 self.dr.kernel_history()  # discard kernels launched before this call
             t0 = time.perf_counter()
+            denoised = False
             if len(cams) == 1:  # the pipelined path
                 # a two-pass frame (active = passive + flash, a linear Stokes sum) is one "active" render call
                 run = ("active",) if passes == ("passive", "flash") else passes
@@ -6067,6 +6118,19 @@ class Renderer:
                     handles = {b: [self._sum_handles(hs)] for b, hs in handles.items()}
                 if unpolarized and resident.rgbn:  # S0 is all an unpolarized frame reads: 4 of the film's 19 channels
                     handles = {b: [(resident.intensity_lanes(h[0]), *h[1:]) for h in hs] for b, hs in handles.items()}
+                # denoised on the GPU, behind the passes: {band: (H x W x 3 image, time split)} (DENOISE_GPU)
+                only = [h for hs in handles.values() for h in hs]
+                if DENOISE_GPU and DENOISE_GUIDES and denoise and mode == "rgb" and resident.rgbn and not phasor and not transient \
+                        and len(only) == 1 and len(only[0]) == 2 and hasattr(only[0][0], "array") and hasattr(resident, "guide_images"):
+                    film = resident.intensity_lanes(only[0][0])
+                    if len(film.shape) == 3 and film.shape[2] == 4:
+                        t_guides = time.perf_counter()
+                        guide = resident.guide_images(cams[0], width, height, hfov)
+                        t_clean = time.perf_counter()
+                        clean = self._denoise_gpu(film, guide, cams[0], bands)
+                        split_ = {**only[0][1], "guides_s": t_clean - t_guides, "clean_s": time.perf_counter() - t_clean}
+                        handles = {b: [(x, split_ if i == 0 else {})] for i, (b, x) in enumerate(clean.items())}
+                        denoised = True
                 if self.readback is not None:  # each image copied out behind its own kernels (readback.py)
                     handles = {b: [(h[0] if isinstance(h[0], np.ndarray) else self.readback.start(h[0]), *h[1:])
                                    for h in hs] for b, hs in handles.items()}
@@ -6075,7 +6139,7 @@ class Renderer:
                              for p in passes] for b, look in looks.items()}
             # the denoiser's guides (DENOISE_GUIDES, Resident.guide_images) for a single view, queued behind its passes
             guides = [resident.guide_images(cams[0], width, height, hfov)] \
-                if denoise and DENOISE_GUIDES and len(cams) == 1 and hasattr(resident, "guide_images") else None
+                if denoise and not denoised and DENOISE_GUIDES and len(cams) == 1 and hasattr(resident, "guide_images") else None
             if guides is not None:
                 self.dr.eval(*guides[0])
             # each view's depth (Resident.depth_image), queued behind its passes: the scene as they rendered it
@@ -6134,7 +6198,9 @@ class Renderer:
 
             def assemble():
                 bands_out = per_band
-                if resident.rgbn:  # R, G, B and near-infrared lanes: the RGB layout, per band asked for
+                if denoised:   # split into its bands already
+                    pass
+                elif resident.rgbn:  # R, G, B and near-infrared lanes: the RGB layout, per band asked for
                     bands_out = {}
                     for b, views in per_band.items():
                         for want in ((0, 1) if b == 2 else (b,)):
@@ -6148,7 +6214,7 @@ class Renderer:
                     dual = bands_out.pop(2)
                     bands_out[0] = [[v[:, m:m + int(width)] for v in views] for views in dual]
                     bands_out[1] = [[v[:, wm + m:wm + m + int(width)] for v in views] for views in dual]
-                outs, *rest = self._assemble(key, cams, bands_out, parts, render_s, guide_maps, nir_guides)
+                outs, *rest = self._assemble(key, cams, bands_out, parts, render_s, guide_maps, nir_guides, denoised)
                 if transient:
                     for out in outs:
                         out["transient"] = np.ascontiguousarray(transient_bins)
@@ -6169,7 +6235,7 @@ class Renderer:
             # the passes up and converting them (5-6 ms a pass at 512x384) run on the request's thread
             # (render_views), so the render thread starts the next pass meanwhile. The denoiser (OptiX) and the
             # kernel history stay on the render thread.
-            if denoise or self.kernel_history:
+            if denoise and not denoised or self.kernel_history:
                 return assemble()
             return assemble
         return finish
@@ -6280,8 +6346,10 @@ class Renderer:
         return (img, breakdown, *handles[0][2:])   # (a crop: every pass of a view renders the same way)
 
     def _assemble(self, key: tuple, cams: list, per_band: dict, parts: dict, render_s: float,
-                  guides: list | None = None, nir_guides: list | None = None) -> tuple:
+                  guides: list | None = None, nir_guides: list | None = None, denoised: bool = False) -> tuple:
+        """``denoised``: the images come denoised (_denoise_gpu)."""
         scan, variant, mode, width, height, hfov, spp, seed, denoise = key[:9]
+        denoise = denoise and not denoised
         t1 = time.perf_counter()
         kernels = {"kernels": 0, "codegen_s": 0.0, "compile_s": 0.0, "gpu_s": 0.0}
         if self.kernel_history:
@@ -6455,7 +6523,7 @@ class Renderer:
         return factory()
 
     @staticmethod
-    def _camera_image(view: dict, out: dict, intrinsics=None) -> dict[str, np.ndarray]:
+    def _camera_image(view: dict, out: dict, intrinsics=None, jai=None) -> dict[str, np.ndarray]:
         """A view's ``"camera"``: its "rgb" as the robot's camera takes it, in place of the preview's per-frame exposure
         (which makes a dark room as bright as a lit one, without noise). ``true`` or a model name (hw.cameras, default
         "LucidTRI032S"), or {"model", "exposure_s", "gain_db", "noise", "seed", "isp_exposure", "isp_gain"}: exposure_s null
@@ -6472,7 +6540,7 @@ class Renderer:
         cam = {"model": cam} if isinstance(cam, str) else (dict(cam) if isinstance(cam, dict) else {})
         spec = Renderer.camera_spec(cam)
         if hasattr(spec, "nir_sensor"):
-            return Renderer._prism_image(view, cam, out)
+            return Renderer._prism_image(view, cam, out, jai)
         if spec.sensor.band == "nir":   # a near-infrared camera: the view's NIR lane (rendered with "bands": "nir" or "both")
             from .hw.sim import nir_as_stokes
             out = {k: v for k, v in nir_as_stokes(out).items() if k != "radiance"}
@@ -6518,12 +6586,13 @@ class Renderer:
         return {"rgb": img, "exposure": np.array([raw.exposure_s, raw.gain_db], np.float32)}
 
     @staticmethod
-    def _prism_image(view: dict, cam: dict, out: dict) -> dict[str, np.ndarray]:
+    def _prism_image(view: dict, cam: dict, out: dict, jai=None) -> dict[str, np.ndarray]:
         """A view's "camera" that is a JAI Fusion: both channels as the camera puts them out (hw.jai_picture), each at its own auto exposure.
         "rgb" (uint8, gamma and black level in), "nir_camera" (uint8, the same of the near-infrared sensor), "nir_linear" (float32 0..1, before
         gamma, the black level off: for a policy that tone-maps near-infrared itself), "exposure" and "nir_exposure" ([seconds, gain dB]). The
         reply's "radiance" and "nir" stay the render's light. Options: "gamma" (0.45), "black_level" (a share of the range, 16/1023 assumed),
-        "max_exposure_s" (0.03), "max_gain_db" (24), "exposure_s" (that time, auto gain), "noise", "seed", "unit"."""
+        "max_exposure_s" (0.03), "max_gain_db" (24), "exposure_s" (that time, auto gain), "noise", "seed", "unit".
+        ``jai``: what develops a JaiPictures' frame (_develop_jai; None: the camera itself, on the host)."""
         from .hw.jai_picture import JaiPictures
         if out.get("radiance") is None or out.get("nir") is None:
             raise ValueError('"camera": a JAI Fusion needs the view in "mode": "rgb" with "bands": "both"')
@@ -6537,9 +6606,18 @@ class Renderer:
         limits = {"exposure_limits": (float(fixed), float(fixed)) if fixed else (1.0e-4, top_s), "gain_limits": (0.0, top_db)}
         camera = JaiPictures(cam["model"], exposure=limits, nir_exposure=limits, black_level=None if black is None else float(black), gamma=gamma,
                              noise=bool(cam.get("noise", True)), unit=int(cam.get("unit", 0)))
-        got = camera(np.asarray(out["radiance"])[..., :3], np.asarray(out["nir"]), seed=int(cam.get("seed", view.get("seed", 0))))
+        light = (np.asarray(out["radiance"])[..., :3], np.asarray(out["nir"]), int(cam.get("seed", view.get("seed", 0))))
+        got = jai(camera, *light) if jai is not None else camera(*light)
         told = {k: np.array([v["exposure_ms"] / 1e3, v["gain_db"]], np.float32) for k, v in got["exposure"].items()}
         return {"rgb": got["rgb"], "nir_camera": got["nir"], "nir_linear": got["nir_linear"], "exposure": told["rgb"], "nir_exposure": told["nir"]}
+
+    def _develop_jai(self, camera, radiance, nir, seed: int) -> dict:
+        """A JAI Fusion's picture (hw.jai_picture.JaiPictures), on the render thread's GPU when it can be (JAI_GPU). On a request's thread."""
+        from .hw.jai_gpu import JaiGpu
+        if not (JAI_GPU and self.freeze and JaiGpu.supports(camera)):
+            return camera(radiance, nir, seed)
+        gpu = self.__dict__.setdefault("_jai_gpu", JaiGpu(self.mi, static_cache))
+        return self.executor.submit_pipelined(gpu.start, camera, radiance, nir, seed).result()
 
     # the outputs _finish handles itself (converted, left out on request, or internal); everything else passes through
     FINISHED_KEYS = frozenset({"rgb_src", "s0", "s1", "s2", "s3", "radiance", "nir", "nir_s0", "nir_s1", "nir_s2", "nir_s3",
@@ -6667,7 +6745,7 @@ class Renderer:
                         if k_ in result:
                             result[k_] = out[k_].astype(result[k_].dtype)
                 if views[i + n].get("camera"):
-                    result.update(self._camera_image(views[i + n], out, lens[i + n][0] if i + n in lens else None))
+                    result.update(self._camera_image(views[i + n], out, lens[i + n][0] if i + n in lens else None, self._develop_jai))
                 if i + n in blur:   # [exposure seconds the blur spans, poses rendered (1: under a pixel, a still frame)]
                     result["motion_blur"] = np.array(blur[i + n], np.float32)
                 results.append(result)
@@ -6692,19 +6770,26 @@ class Renderer:
             img = out.get("radiance") if out.get("radiance") is not None else out.get("s0")
             if img is None:
                 return
-            a = np.nan_to_num(np.asarray(img, np.float32)[..., :3])
-            a = a / max(float(np.percentile(a, 99)), 1e-6) * 0.9            # its own exposure: what it shows, not how bright
-            a = np.clip(a, 0, 1) ** (1 / 2.2)
-            from PIL import Image
-            import io
-            buf = io.BytesIO()
-            Image.fromarray((a * 255 + 0.5).astype(np.uint8)).save(buf, "JPEG", quality=85)
-            self.last_view = {"jpeg": buf.getvalue(), "meta": {
+            self.last_view = {"image": img, "meta": {
                 "scan": key[0], "mode": key[2], "width": key[3], "height": key[4], "hfov_deg": key[5], "spp": key[6],
                 "denoise": bool(key[8]), "camera_to_world": np.asarray(c2w, float).reshape(4, 4).round(4).tolist(),
                 "time": time.time(), "seq": getattr(self, "last_view", {}).get("meta", {}).get("seq", 0) + 1}}
         except Exception as exc:  # noqa: BLE001 - a watcher's picture never fails a render
             print(f"[last] {type(exc).__name__}: {exc}", flush=True)
+
+    @staticmethod
+    def last_jpeg(last: dict) -> bytes:
+        """A ``last_view`` as a JPEG, made when it is first asked for (made with every frame it took 6 ms of each)."""
+        if "jpeg" not in last:
+            from PIL import Image
+            import io
+            a = np.nan_to_num(np.asarray(last["image"], np.float32)[..., :3])
+            a = a / max(float(np.percentile(a, 99)), 1e-6) * 0.9            # its own exposure: what it shows, not how bright
+            a = np.clip(a, 0, 1) ** (1 / 2.2)
+            buf = io.BytesIO()
+            Image.fromarray((a * 255 + 0.5).astype(np.uint8)).save(buf, "JPEG", quality=85)
+            last["jpeg"] = buf.getvalue()
+        return last["jpeg"]
 
     def render(self, view: dict, dtype) -> tuple[dict[str, np.ndarray], dict[str, float]]:
         results, timing = self.render_views([view], dtype)
@@ -6726,6 +6811,7 @@ def make_handler(renderer: Renderer, token: str | None = None, robot=None):
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True   # a reply goes out in pieces: its last small one waited for the client's delayed ACK, 40 ms a frame
 
         def _authorized(self) -> bool:
             if not token:
@@ -6783,7 +6869,7 @@ def make_handler(renderer: Renderer, token: str | None = None, robot=None):
                     lv = getattr(renderer, "last_view", None)
                     if not lv:
                         return self._json(404, {"error": "nothing rendered yet"})
-                    body = lv["jpeg"]
+                    body = renderer.last_jpeg(lv)
                     self.send_response(200)
                     self.send_header("Content-Type", "image/jpeg")
                     self.send_header("Content-Length", str(len(body)))

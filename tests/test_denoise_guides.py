@@ -32,3 +32,47 @@ def test_the_near_infrared_image_is_denoised_with_its_own_guide(mode, channels):
     r = Fake()      # a server without guides
     server.Renderer._assemble(r, key, [np.eye(4)], {0: [[img]], 1: [[img]]}, {}, 0.0)
     assert r.seen == [None, None]
+
+
+@pytest.fixture(scope="module")
+def gpu():
+    mi = pytest.importorskip("mitsuba")
+    if not hasattr(mi, "variants") or "cuda_rgbn" not in mi.variants():
+        pytest.skip("no cuda_rgbn variant in this Mitsuba")
+    mi.set_variant("cuda_rgbn")
+    try:
+        import drjit as dr
+        dr.eval(dr.zeros(mi.Float, 4) + 1.0)
+    except RuntimeError as exc:
+        pytest.skip(f"no CUDA here: {exc}")
+    return mi
+
+
+@pytest.mark.parametrize("bands", ["both", "rgb", "nir"])
+def test_denoised_on_the_gpu_as_on_the_host(gpu, bands):
+    """_denoise_gpu against _denoise: a noisy picture with fireflies (one in a corner), an infinity and a NaN."""
+    import types
+    h, w = 48, 64
+    rng = np.random.default_rng(0)
+    img = (rng.gamma(1.0, 0.5, (h, w, 4)) * np.linspace(0.2, 1.0, w)[None, :, None]).astype(np.float32)
+    img[0, 0], img[20, 30], img[40, 10, 3], img[5, 5, 1], img[30, 50, 0] = 90.0, 500.0, 70.0, np.nan, -1.0
+    albedo, nir_albedo = rng.random((h, w, 3)).astype(np.float32), rng.random((h, w)).astype(np.float32)
+    normals = np.zeros((h, w, 3), np.float32)
+    normals[..., 1] = 1.0
+    r = types.SimpleNamespace(mi=gpu, denoisers={})
+    guide = [gpu.Float(a.ravel()) for a in (albedo, normals, nir_albedo)]
+    for _ in range(2):   # recorded, then replayed
+        new = server.Renderer._denoise_gpu(r, gpu.TensorXf(img), guide, np.eye(4), bands)
+    assert sorted(new) == {"both": [0, 1], "rgb": [0], "nir": [1]}[bands]
+    want = {0: (img[..., :3], albedo), 1: (np.repeat(img[..., 3:], 3, 2), np.repeat(nir_albedo[..., None], 3, 2))}
+    for band, tensor in new.items():
+        old = server.Renderer._denoise(r, "rgb", want[band][0], (want[band][1], normals, np.eye(4)))
+        assert np.array(tensor).shape == (h, w, 3)
+        np.testing.assert_allclose(np.array(tensor), old, rtol=1e-4, atol=1e-5)
+
+
+def test_the_last_views_jpeg_is_made_when_asked_for():
+    r = Fake()
+    server.Renderer._keep_last(r, ("s", "base", "rgb", 6, 4, 60.0, 16, 0, True), np.eye(4), {"radiance": np.ones((4, 6, 3), np.float32)}, {})
+    assert "jpeg" not in r.last_view and r.last_view["meta"]["seq"] == 1
+    assert server.Renderer.last_jpeg(r.last_view)[:2] == b"\xff\xd8" and "jpeg" in r.last_view
