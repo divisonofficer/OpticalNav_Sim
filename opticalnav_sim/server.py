@@ -514,6 +514,37 @@ def despeckle(img: np.ndarray, ratio: float = 4.0) -> np.ndarray:
     return out * (scale[..., None] if img.ndim == 3 else scale)
 
 
+# What despeckle takes from a denoised picture's dots goes back as one gain over the whole picture, as fireflies.PassCap does with its own: thrown
+# away it left GYEONGGI14_02 at 0.91 of its light at 16 spp and 0.95 at 64 (visible band, 4 views x 3 lightings), now 0.96 and 0.98. A dot gives back
+# at most this share of the picture's light, so that one path that met a lamp does not lift a whole frame (frame-to-frame swing at 16 spp: 1.21 %
+# thrown away, 1.28 % with 0.001, 1.98 % with all of it).
+# 0: thrown away
+DOT_SHARE = float(os.environ.get("OPTICALNAV_DOT_SHARE", "0.001"))
+
+
+def dot_gain(pairs: list, looks: int = 1) -> float:
+    """The one gain that gives (picture, the same after despeckle) ``pairs`` their dots' light back (DOT_SHARE). ``looks``: how many of the
+    pictures show the same pixels (a polarized view's four angles: one gain for all, or it would pass for polarization)."""
+    if not DOT_SHARE:
+        return 1.0
+    grey = lambda x: (x.mean(axis=-1) if x.ndim == 3 else x).astype(np.float64)
+    lums = [(grey(a), grey(b)) for a, b in pairs]
+    kept = sum(float(b.sum()) for _, b in lums)
+    back = sum(float(np.minimum(np.maximum(a - b, 0.0), DOT_SHARE * kept / looks).sum()) for a, b in lums)
+    return min(1.0 + back / kept, 2.0) if kept > 0.0 and math.isfinite(kept) else 1.0
+
+
+def dot_gain_gpu(mi, seen: list, looks: int = 1):
+    """dot_gain on the GPU: ``seen`` the (luminance, despeckle's scale) of each picture."""
+    import drjit as dr
+    if not DOT_SHARE:
+        return mi.Float(1.0)
+    kept = sum((dr.sum(lum * scale) for lum, scale in seen[1:]), dr.sum(seen[0][0] * seen[0][1]))
+    most = kept * (DOT_SHARE / looks)
+    back = [dr.sum(dr.minimum(lum * (1.0 - scale), most)) for lum, scale in seen]
+    return dr.select((kept > 0.0) & dr.isfinite(kept), dr.minimum(1.0 + sum(back[1:], back[0]) / dr.maximum(kept, 1e-20), 2.0), 1.0)
+
+
 def trim_host_memory() -> None:
     """Hand freed host memory back to the system. Compiling a render's kernels leaves gigabytes in the C library's
     arenas (a 75-mesh outdoor scene: 16.4 GB resident after its first frame, 3.3 GB after a trim), and the next scene's
@@ -5592,13 +5623,17 @@ class Renderer:
             self.dr.flush_malloc_cache()
             return Resident(*args, **kwargs)
 
-    def _denoise(self, mode: str, img: np.ndarray, guide: tuple | None = None, upscale: bool = False) -> np.ndarray:
+    def _denoise(self, mode: str, img: np.ndarray, guide: tuple | None = None, upscale: bool = False,
+                 gain: float | None = None) -> np.ndarray:
         """OptiX AI denoiser on one non-negative HxWx3 radiance image (runs on the mode's worker), lone fireflies
         brought down to their neighbours first (despeckle): the denoiser keeps an isolated bright pixel as a feature.
         ``guide``: (albedo HxWx3, world normals HxWx3, camera-to-world 4x4) of the view (Resident.guide_images).
-        ``upscale``: OptiX's 2x upscaling model (2H x 2W out; Mitsuba with mitsuba/mitsuba_optix_upscale_denoiser.patch)."""
+        ``upscale``: OptiX's 2x upscaling model (2H x 2W out; Mitsuba with mitsuba/mitsuba_optix_upscale_denoiser.patch).
+        ``gain``: the dots' light given back (dot_gain); None: this picture's own."""
         mi = self.mi
-        img = despeckle(np.clip(np.nan_to_num(img), 0.0, None))
+        raw = np.clip(np.nan_to_num(img), 0.0, None)
+        img = despeckle(raw)
+        img = img * np.float32(dot_gain([(raw, img)]) if gain is None else gain)
         h, w = img.shape[:2]
         noisy = mi.TensorXf(np.ascontiguousarray(np.clip(np.nan_to_num(img), 0.0, None), dtype=np.float32))
         if upscale:
@@ -5654,6 +5689,7 @@ class Renderer:
                                 at = dr.clip(y + dy, 0, h - 1) * w + dr.clip(x + dx, 0, w - 1)
                                 near = dr.maximum(near, dr.gather(mi.Float, lum, mi.UInt32(at)))
                     scale = dr.select(lum > ratio * near + 1e-6, near / dr.maximum(lum, 1e-12), 1.0)
+                    scale = scale * dot_gain_gpu(mi, [(lum, scale)])
                     flat3 = dr.zeros(mi.Float, 3 * w * h)
                     for k in range(3):
                         dr.scatter(flat3, c[k % len(c)] * scale, i * 3 + k)
@@ -5708,14 +5744,17 @@ class Renderer:
                         c = [dr.clip(dr.select(dr.isnan(v), 0.0, v), 0.0, float(np.finfo(np.float32).max)) for v in c]
                         seen.append((sum(c[1:], c[0]) / len(c), c))
                 dr.eval(seen)
-                out = []
+                out, scales = [], []
                 for lum, c in seen:
                     near = dr.zeros(mi.Float, n)
                     for dy in (-1, 0, 1):
                         for dx in (-1, 0, 1):
                             if dy or dx:
                                 near = dr.maximum(near, dr.gather(mi.Float, lum, mi.UInt32(dr.clip(y + dy, 0, h - 1) * w + dr.clip(x + dx, 0, w - 1))))
-                    scale = dr.select(lum > ratio * near + 1e-6, near / dr.maximum(lum, 1e-12), 1.0)
+                    scales.append(dr.select(lum > ratio * near + 1e-6, near / dr.maximum(lum, 1e-12), 1.0))
+                gains = [dot_gain_gpu(mi, [(seen[j][0], scales[j]) for j in range(4 * b, 4 * b + 4)], looks=4) for b in range(len(wanted))]
+                for j, (_, c) in enumerate(seen):
+                    scale = scales[j] * gains[j // 4]
                     flat3 = dr.zeros(mi.Float, 3 * n)
                     for k in range(3):
                         dr.scatter(flat3, c[k % len(c)] * scale, i * 3 + k)
@@ -5793,15 +5832,18 @@ class Renderer:
                         c = [dr.clip(dr.select(dr.isnan(v), 0.0, v), 0.0, float(np.finfo(np.float32).max)) for v in c]
                         seen.append((sum(c[1:], c[0]) / len(c), c))
                 dr.eval(seen)
-                images = []
-                for lum, c in seen:
+                images, scales = [], []
+                for lum, _ in seen:
                     near = dr.zeros(mi.Float, hw * hh)
                     for dy in (-1, 0, 1):
                         for dx in (-1, 0, 1):
                             if dy or dx:
                                 near = dr.maximum(near, dr.gather(mi.Float, lum, mi.UInt32(dr.clip(y + dy, 0, hh - 1) * hw + dr.clip(x + dx, 0, hw - 1))))
-                    scale = dr.select(lum > ratio * near + 1e-6, near / dr.maximum(lum, 1e-12), 1.0)
-                    images.append(three(i, [v * scale for v in c]))
+                    scales.append(dr.select(lum > ratio * near + 1e-6, near / dr.maximum(lum, 1e-12), 1.0))
+                bands_ = len(wanted)
+                gains = [dot_gain_gpu(mi, [(seen[j][0], scales[j]) for j in range(b, 4 * bands_, bands_)]) for b in range(bands_)]
+                for j, (_, c) in enumerate(seen):
+                    images.append(three(i, [v * scales[j] * gains[j % bands_] for v in c]))
                 pick = lambda a, p: three(i, [dr.gather(mi.Float, a, at[p] * 3 + k) for k in range(3)])
                 greys = [three(i, [dr.gather(mi.Float, nir_albedo, at[p])]) if nir_albedo is not None else pick(albedo, p) for p in range(4)]
                 return images, [pick(albedo, p) for p in range(4)], [pick(normals, p) for p in range(4)], greys
@@ -5840,8 +5882,10 @@ class Renderer:
     def _denoise_stokes(self, mode: str, s0, s1, s2, guide: tuple | None = None) -> tuple:
         """An intensity denoiser cannot take signed S1/S2: denoise what linear polarizers at 0/90/45/135
         degrees would see, then recombine (S3 stays as given)."""
-        i0, i90 = self._denoise(mode, (s0 + s1) / 2, guide), self._denoise(mode, (s0 - s1) / 2, guide)
-        i45, i135 = self._denoise(mode, (s0 + s2) / 2, guide), self._denoise(mode, (s0 - s2) / 2, guide)
+        seen = [(s0 + s1) / 2, (s0 - s1) / 2, (s0 + s2) / 2, (s0 - s2) / 2]
+        raw = [np.clip(np.nan_to_num(x), 0.0, None) for x in seen]
+        gain = dot_gain([(x, despeckle(x)) for x in raw], looks=4)
+        i0, i90, i45, i135 = (self._denoise(mode, x, guide, gain=gain) for x in seen)
         return (i0 + i90 + i45 + i135) / 2, i0 - i90, i45 - i135
 
     @staticmethod
@@ -5916,8 +5960,14 @@ class Renderer:
             dummy = mi.TensorXf(np.zeros((h, w, 3), np.float32))   # sizes are checked even when there are no guides
             fl = mi.TensorXf(np.zeros((h, w, 2), np.float32) if flow is None else flow)
 
+            def dots_out(images, looks=1):   # despeckled, their dots' light given back as one gain (dot_gain)
+                raw = [np.clip(np.nan_to_num(x), 0.0, None) for x in images]
+                kept = [despeckle(x) for x in raw]
+                gain = np.float32(dot_gain(list(zip(raw, kept)), looks))
+                return [x * gain for x in kept]
+
             def one(k, img):
-                noisy = mi.TensorXf(np.ascontiguousarray(despeckle(np.clip(np.nan_to_num(img), 0.0, None)), np.float32))
+                noisy = mi.TensorXf(np.ascontiguousarray(img, np.float32))
                 prev = noisy if st is None else st["prev"][k]
                 y = mi.TensorXf(np.ascontiguousarray(np.array(dn(noisy, albedo=dummy, normals=dummy, flow=fl,
                                                                  previous_denoised=prev))[:, :, :3]))
@@ -5926,11 +5976,11 @@ class Renderer:
 
             prevs = {}
             if "radiance" in out:
-                res = {"radiance": one("radiance", out["radiance"])}
+                res = {"radiance": one("radiance", dots_out([out["radiance"]])[0])}
             else:
                 s0, s1, s2 = (np.asarray(out[k], np.float32) for k in ("s0", "s1", "s2"))
-                i0, i90 = one("i0", (s0 + s1) / 2), one("i90", (s0 - s1) / 2)
-                i45, i135 = one("i45", (s0 + s2) / 2), one("i135", (s0 - s2) / 2)
+                seen_ = dots_out([(s0 + s1) / 2, (s0 - s1) / 2, (s0 + s2) / 2, (s0 - s2) / 2], looks=4)
+                i0, i90, i45, i135 = (one(k, x) for k, x in zip(("i0", "i90", "i45", "i135"), seen_))
                 s0 = (i0 + i90 + i45 + i135) / 2
                 res = {"s0": s0, "s1": i0 - i90, "s2": i45 - i135, "rgb_src": s0}
             return res, prevs
@@ -6075,7 +6125,9 @@ class Renderer:
         # light samples through thin glass (GLASS_NEE): off unless a view asks ("quality": "reference" does), even on a server
         # started with OPTICALNAV_GLASS_NEE=1 (on for every view it added 4-8x noise at 16 spp on PH56)
         glass_nee = bool(view.get("glass_nee", False))
-        cap_passes = bool(view.get("cap_passes", CAP_PASSES))   # fireflies capped by comparing the replays (fireflies.py)
+        # fireflies capped by comparing the replays (fireflies.py); not for the denoiser by default: a capped dot is low enough for despeckle
+        # to miss and bright enough for the denoiser to keep, a worm on the wall (GYEONGGI14_02, 64 spp near-infrared: rms 13.6, 10.9 without)
+        cap_passes = bool(view.get("cap_passes", CAP_PASSES and not denoise))
         if polar_paths.startswith("mosaic"):
             cap_passes = False   # (neighbours see other polarizers: PassCap would take their difference for a firefly)
         secondary_lod = bool(view.get("secondary_lod", True))   # fewer noise octaves after the first vertex
@@ -7074,7 +7126,7 @@ class Renderer:
         for n, v in enumerate(views):
             if v.get("temporal") is not None:
                 temporal[n] = self._temporal_check(v)
-                views[n] = dict(v, denoise=False, depth=True)
+                views[n] = dict(v, denoise=False, depth=True, cap_passes=v.get("cap_passes", False))   # (denoised after: see _check)
         blur = {}   # a moving camera's motion blur (its "camera": {"motion"}), unless the view brings its own shutter_path
         lens = {}   # "camera": {"lens": true}: the pinhole that holds the lens's rays is rendered, then resampled into its picture
         scaled = {}  # "render_scale" s < 1 (and/or "upscale"): rendered at s of the size, then brought to the size asked for
@@ -7090,7 +7142,8 @@ class Renderer:
                 scaled[n] = (w0, h0, up, bool(v.get("denoise")))
                 # the upscaling denoiser takes the raw image: the server's own denoise is off for it
                 views[n] = v = dict(v, width=max(2, 2 * round(s * w0 / 2)), height=max(2, 2 * round(s * h0 / 2)),
-                                    denoise=bool(v.get("denoise")) and not up)
+                                    denoise=bool(v.get("denoise")) and not up,
+                                    **({"cap_passes": False} if up and v.get("denoise") and "cap_passes" not in v else {}))
             if isinstance(v.get("camera"), dict) and v["camera"].get("lens"):
                 k, plan = self.camera_lens_plan(v)
                 lens[n] = (k, plan)

@@ -126,10 +126,13 @@ def test_a_mosaic_is_denoised_angle_by_angle(gpu, bands):
     got = unpack(np.array(out))
     assert {b: a.shape for b, a in got.items()} == {b: (h, w, 3 if b == 0 else 1) for b in {"both": (0, 1), "rgb": (0,), "nir": (1,)}[bands]}
     for band, image in got.items():
+        angles = [film[..., 3:6][dy::2, dx::2] if band == 0 else film[..., 6][dy::2, dx::2] for dy in (0, 1) for dx in (0, 1)]
+        gain = server.dot_gain([(a, server.despeckle(a)) for a in angles])      # one for the four angles, or it would pass for polarization
+        assert gain > 1.0
         for dy in (0, 1):
             for dx in (0, 1):
                 cut = np.s_[dy::2, dx::2]
                 light = film[..., 3:6][cut] if band == 0 else np.repeat(film[..., 6:7][cut], 3, 2)
                 guide = albedo[cut] if band == 0 else np.repeat(nir_albedo[cut][..., None], 3, 2)
-                old = server.Renderer._denoise(r, "rgb", light, (guide, normals[cut], np.eye(4)))
+                old = server.Renderer._denoise(r, "rgb", light, (guide, normals[cut], np.eye(4)), gain=gain)
                 np.testing.assert_allclose(image[cut], old if band == 0 else (old @ server.LUMA)[..., None], rtol=1e-3, atol=1e-4)
