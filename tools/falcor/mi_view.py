@@ -43,6 +43,9 @@ def work():
         np.save(out, img); print(f"[mitsuba] {spp} spp {min(ts):.2f}s ({min(ts) / spp * 1000:.1f} ms/spp) {W}x{H} keys={list(res)}", flush=True)
     except BaseException:
         import traceback; traceback.print_exc()
+    import subprocess  # this process's whole VRAM as the driver counts it
+    q = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout
+    print("[mitsuba] process VRAM MiB", [l.split(",")[1].strip() for l in q.splitlines() if l.split(",")[0].strip() == str(os.getpid())], flush=True)
     os._exit(0)
 threading.Thread(target=work, daemon=True).start()
 r.executor.run_forever()

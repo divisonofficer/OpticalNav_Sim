@@ -5,6 +5,7 @@ target_sources(OpticalNavPT PRIVATE
     OpticalNavPT.h
     OpticalNavPT.rt.slang
     CyclesNodes.slang
+    CtGen.slang
 )
 
 target_copy_shaders(OpticalNavPT RenderPasses/OpticalNavPT)

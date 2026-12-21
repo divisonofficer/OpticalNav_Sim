@@ -442,6 +442,12 @@ OnBsdf loadBsdf(const ShadingData sd)
     OnBsdf o;
     o.twosided = h0.w > 0.5f;
     o.w = h0.z;
+    if (gDebug == 10) // cost study: every material a grey Lambertian (no textures, no node programs)
+    {
+        o.twosided = true; o.w = 0.f; o.l[0] = {}; o.l[1] = {};
+        o.l[0].type = kDiffuse; o.l[0].refl = float4(0.5f); o.l[1].type = kNone;
+        return o;
+    }
     for (int i = 0; i < 2; i++)
     {
         o.l[i].type = int(i == 0 ? h0.x : h0.y);
@@ -455,7 +461,7 @@ OnBsdf loadBsdf(const ShadingData sd)
         o.l[0].type = kDiffuse; o.l[0].refl = float4(0.5f); // no BSDF exported: Mitsuba's default diffuse
     }
     const int tl = int(h4.z);
-    if (tl >= 0 || o.w < 0.f)
+    if ((tl >= 0 || o.w < 0.f) && gDebug != 11) // 11: cost study, BSDFs kept, textures and node programs off
     {
         let lod = ExplicitLodTextureSampler(0.f);
         const BasicMaterialData md = gScene.materials.getBasicMaterialData(sd.materialID);
@@ -473,12 +479,13 @@ OnBsdf loadBsdf(const ShadingData sd)
     for (int i = 0; i < 2; i++)
     {
         const float pg = i == 0 ? h9.x : h9.y;
-        if (pg >= 0.f) // a Cycles node colour: its program here, rgb2nir's rule for the NIR lane
+        if (pg >= 0.f && gDebug != 11 && gDebug != 13) // 13: cost study, colour programs off // a Cycles node colour: its program here, rgb2nir's rule for the NIR lane
         {
-            const float3 c = ctRun(uint(pg), sd.posW, sd.frame.N, sd.uv);
+            const float3 c = ctRunGen(uint(pg), sd.posW, sd.frame.N, sd.uv);
             o.l[i].refl = float4(c, ctNir(c, gOnMat[b + 10 + i].xyz, uint(pg)));
         }
     }
+    if (o.w < 0.f) o.w = 0.5f; // (cost study 11: the blend weight texture not read)
     if (o.l[1].type == kNone) o.w = 0.f;
     return o;
 }
@@ -592,13 +599,13 @@ float4 evalDirectEmissive(const ShadingData sd, const OnBsdf bsdf, float3 wi, in
 void applyBump(inout ShadingData sd)
 {
     const float4 h9 = gOnMat[sd.materialID * kOnRows + 9];
-    if (h9.z < 0.f) return;
+    if (h9.z < 0.f || gDebug == 12) return; // 12: cost study, no bump
     const float strength = gOnMat[sd.materialID * kOnRows + 10].w, dist = gOnMat[sd.materialID * kOnRows + 11].w;
     const float3 N = sd.frame.N, T = sd.frame.T, B = sd.frame.B;
     const float e = 1e-2f;
-    const float h0 = ctRun(uint(h9.z), sd.posW, N, sd.uv).x;
-    float gt = (ctRun(uint(h9.z), sd.posW + e * T, N, sd.uv).x - h0) / e * dist;
-    float gb = (ctRun(uint(h9.z), sd.posW + e * B, N, sd.uv).x - h0) / e * dist;
+    const float h0 = ctRunGen(uint(h9.z), sd.posW, N, sd.uv).x;
+    float gt = (ctRunGen(uint(h9.z), sd.posW + e * T, N, sd.uv).x - h0) / e * dist;
+    float gb = (ctRunGen(uint(h9.z), sd.posW + e * B, N, sd.uv).x - h0) / e * dist;
     if (strength < 1.f)
     {
         const float st = max(strength, 0.f), k = st / ((1.f - st) * sqrt(1.f + gt * gt + gb * gb) + st);
@@ -618,7 +625,9 @@ void shade(ShadingData sd, inout ScatterRayData rd, uint depth, uint lightTri = 
         rd.pathLength--;
         return;
     }
-    applyBump(sd);
+    // bump where it shows: the camera's hit and what mirrors/glass show (lastPdf 0); after a non-delta bounce the
+    // tilt only reshuffles indirect light (3 height-program runs, ~40% of the frame), so it is left out there
+    if (rd.lastPdf == 0.f || gDebug == 14) applyBump(sd); // 14: bump on every vertex (as Mitsuba)
     const OnBsdf bsdf = loadBsdf(sd);
     const float3 wi = sd.frame.toLocal(sd.V);
     // Mitsuba area emitters light the side their shading normal faces (Falcor flips a double-sided back face's frame)
@@ -692,7 +701,7 @@ float4 tracePath(const uint2 pixel, const uint2 frameDim)
     for (uint i = 0; i < gPRNGDimension; i++) sampleNext1D(sg);
     ScatterRayData rd = ScatterRayData(sg);
     ShadingData sd = loadShadingData(hit, primaryRayOrigin, primaryRayDir);
-    if (gDebug != 0)
+    if (gDebug != 0 && gDebug < 10)
     {
         applyBump(sd);
         const OnBsdf bd = loadBsdf(sd);

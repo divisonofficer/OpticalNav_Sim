@@ -248,27 +248,11 @@ float ctSmoothstep(float e0, float e1, float x)
     return x < e0 ? 0.f : (x >= e1 ? 1.f : (3.f - 2.f * t) * t * t);
 }
 
-/// Runs the program at gCtProg[off]: the last register (a colour, or a float broadcast).
-float3 ctRun(uint off, float3 p, float3 nrm, float2 uv)
+/// One instruction: A its arguments (registers resolved), N their first words. ctgen.py calls it with literal op/sub
+/// and constant arguments, so the compiler folds the switch away.
+float3 ctStep(int op, int sub, float3 A[15], float N[15], float3 p, float3 nrm, float2 uv)
 {
-    float3 r[kCtMaxRegs];
-    const int n = int(gCtProg[off].x);
-    uint ptr = off + 1;
-    float3 out = float3(0.f);
-    for (int k = 0; k < n && k < kCtMaxRegs; k++)
-    {
-        const float4 h = gCtProg[ptr];
-        const int op = int(h.x), na = int(h.y), sub = int(h.z);
-        const uint base = ptr + 1;
-        ptr += 1 + na;
-        float3 A[15];
-        float N[15];
-        for (int i = 0; i < 15; i++)
-        {
-            const float4 w = i < na ? gCtProg[base + i] : float4(0.f, 0.f, 0.f, -1.f);
-            A[i] = w.w >= 0.f ? r[int(w.w)] : w.xyz;
-            N[i] = w.x;
-        }
+        float3 out;
         switch (op)
         {
         case 1: out = float3(N[0] * p.x + N[1] * p.y + N[2] * p.z + N[9], N[3] * p.x + N[4] * p.y + N[5] * p.z + N[10],
@@ -340,10 +324,37 @@ float3 ctRun(uint off, float3 p, float3 nrm, float2 uv)
         case 34: out = float3(uv, 0.f); break;                                                 // uv
         default: out = float3(0.5f); break;                                                    // img, imgat, unsupported
         }
+        return out;
+}
+
+/// Runs the program at gCtProg[off]: the last register (a colour, or a float broadcast). Fallback of ctRunGen.
+float3 ctRun(uint off, float3 p, float3 nrm, float2 uv)
+{
+    float3 r[kCtMaxRegs];
+    const int n = int(gCtProg[off].x);
+    uint ptr = off + 1;
+    float3 out = float3(0.f);
+    for (int k = 0; k < n && k < kCtMaxRegs; k++)
+    {
+        const float4 h = gCtProg[ptr];
+        const int op = int(h.x), na = int(h.y), sub = int(h.z);
+        const uint base = ptr + 1;
+        ptr += 1 + na;
+        float3 A[15];
+        float N[15];
+        for (int i = 0; i < 15; i++)
+        {
+            const float4 w = i < na ? gCtProg[base + i] : float4(0.f, 0.f, 0.f, -1.f);
+            A[i] = w.w >= 0.f ? r[int(w.w)] : w.xyz;
+            N[i] = w.x;
+        }
+        out = ctStep(op, sub, A, N, p, nrm, uv);
         r[k] = out;
     }
     return out;
 }
+
+#include "CtGen.slang" // ctRunGen: the scene's programs as straight code (falcor_render.py writes it; default: ctRun)
 
 /// rgb2nir's rule on a colour (override, a, b): the NIR reflectance.
 float ctNir(float3 c, float3 rule, uint prog)
