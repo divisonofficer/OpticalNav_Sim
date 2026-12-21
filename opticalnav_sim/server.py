@@ -815,10 +815,11 @@ DENOISE_GUIDES = os.environ.get("OPTICALNAV_DENOISE_GUIDES", "1") != "0"
 DENOISE_GPU = os.environ.get("OPTICALNAV_DENOISE_GPU", "1") != "0"
 JAI_GPU = os.environ.get("OPTICALNAV_JAI_GPU", "1") != "0"   # a view's JAI Fusion "camera" developed on the GPU (hw.jai_gpu); 0: hw.jai_picture on the host, 300 ms
 FLIR_GPU = os.environ.get("OPTICALNAV_FLIR_GPU", "1") != "0"   # a mosaic view's polarization camera developed on the GPU (hw.flir_gpu); 0: on the host, 40 ms
-# 16 since 2026-12-19: GYEONGGI14_02's lamp-lit frames a tenth to a third fewer dots, 32 gave little more (PH56: 5-10 % less noise).
+# 4 since 2026-12-21 (16 from 12-19): error times render time, GYEONGGI14_02 under four lightings and BUNDANG11_08's day and night. 16 was
+# never the best and takes a quarter to a third longer than 4. By day fewer still is better (BUNDANG11_08: 1, or 0); lamps in the evening want the 4.
 # MIS keeps the single draw's pmf: weighing with the candidates' (about 16 x) made BUNDANG11_08's day 9 % brighter (probably
 # its window panes: shadow rays pass them, other rays do not, so the two weights need not add up to one there). 0: compiled out
-RIS_CANDIDATES = int(os.environ.get("OPTICALNAV_RIS", "16"))
+RIS_CANDIDATES = int(os.environ.get("OPTICALNAV_RIS", "4"))
 # a frame's replays compared before they are averaged, fireflies capped (fireflies.PassCap); a view's "cap_passes": false: plain mean
 CAP_PASSES = os.environ.get("OPTICALNAV_CAP_PASSES", "1") != "0"
 # At the first two surfaces of a camera path, where they are smooth glass, the reflection is taken with this chance in place of Fresnel's 4 %
