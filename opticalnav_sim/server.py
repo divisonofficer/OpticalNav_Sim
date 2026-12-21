@@ -581,6 +581,21 @@ def name_suns(text: str) -> str:
     return re.sub(r'<emitter type="directional"\s*>', lambda m: f'<emitter type="directional" id="{SUN_PREFIX}{next(k)}">', text)
 
 
+# The meshes' acceleration structures copied into buffers of their true size once built (Mitsuba's compact_acceleration_structures):
+# GYEONGGI14_02 held 12.2 GB of GPU memory, 11.0 with it, same speed and picture. 0: off
+COMPACT_ACCEL = os.environ.get("OPTICALNAV_COMPACT_ACCEL", "1") != "0"
+# A request that loaded a scene or made a recording gives back what Dr.Jit's allocation cache kept of it: a load leaves its
+# scratch buffers there (GYEONGGI14_02: 20.2 GB in use after its first picture, 16.1 after this, and frames did not grow it). 0: off
+GIVE_BACK = os.environ.get("OPTICALNAV_GIVE_BACK", "1") != "0"
+
+
+def compact_accel(text: str) -> str:
+    """The scene text with COMPACT_ACCEL as its scene's own property."""
+    if not COMPACT_ACCEL or "compact_acceleration_structures" in text:
+        return text
+    return re.sub(r"(<scene\b[^>]*>)", r'\1<boolean name="compact_acceleration_structures" value="true"/>', text, count=1)
+
+
 def film_filter(text: str) -> str:
     """The scene text with RFILTER as every hdrfilm's reconstruction filter (a film naming its own keeps it)."""
     if SAMPLER != "independent":   # (the sensor's sampler goes with its film: one place rewrites both)
@@ -2941,7 +2956,7 @@ class Resident:
         mi.Thread.thread().file_resolver().prepend(str(xml.parent))  # assets are relative to the XML
         self.name = f"{xml.parent.name}/{xml.name}" + (f"+{flash_xml.name}" if flash_xml is not None else "")
         self.score = progress.scene_score(text)  # sizes the recording-time estimate before any history
-        text = name_suns(film_filter(text))
+        text = compact_accel(name_suns(film_filter(text)))
         self.instance_groups = instance_refs(text)   # instance id -> its shapegroup's id: the raster preview draws their meshes
         self.geometry_epoch = 0   # counts moves of bodies and pushed objects (set_bodies, set_objects): the raster preview follows
         with progress.watch_load(mi, text, self.name):
@@ -7027,9 +7042,34 @@ class Renderer:
                 result["rgb"] = stokes.rgb_preview(out["rgb_src"], out["s0"], out["s1"], out["s2"])
         return result
 
+    def _recordings(self) -> tuple:
+        """Each resident scene with its frozen functions' recordings counted: a change means a load or a new recording."""
+        try:
+            return tuple((id(r), sum(getattr(f, "n_recordings", 0) for d in list(vars(r).values()) if isinstance(d, dict)
+                                     for f in list(d.values()))) for r in list(self.cache.values()))
+        except RuntimeError:   # changed while counted (the GPU thread): count it as a change
+            return (None,)
+
+    def _give_back(self) -> None:
+        """Dr.Jit's cached GPU buffers handed back (GIVE_BACK), on the GPU thread once its work is done."""
+        # (nvidia-smi shows it by the next request: the buffers of the frame just made are let go after this)
+        self.dr.sync_thread()
+        self.dr.flush_malloc_cache()
+        print("[memory] cached GPU buffers given back after a load or a new recording", flush=True)
+
     def render_views(self, views: list[dict], dtype) -> tuple[list[dict[str, np.ndarray]], dict[str, float]]:
         """Consecutive views with the same scan, variant, mode, size, spp, seed and denoiser share one
         render call (see Resident.render_many). Timing sums over calls."""
+        if GIVE_BACK:
+            grew = self._recordings()
+            try:
+                return self._render_views(views, dtype)
+            finally:
+                if self._recordings() != grew:
+                    self.executor.submit(self._give_back).result()
+        return self._render_views(views, dtype)
+
+    def _render_views(self, views: list[dict], dtype) -> tuple[list[dict[str, np.ndarray]], dict[str, float]]:
         temporal = {}   # a view's "temporal": {"stream"}: rendered raw with its depth, denoised against its stream (_temporal)
         for n, v in enumerate(views):
             if v.get("temporal") is not None:
