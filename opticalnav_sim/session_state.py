@@ -5,7 +5,9 @@ loads for any client (``note_loaded``), so a viewer follows the server and not t
 
 The viewer (gui.py) is a ViewModel and the page a View: neither keeps the scene on its own. A scene is chosen by an
 explicit command (POST /v1/session ``open``), and every viewer reads the record (GET /v1/session, long-polled on
-``version``). The record is only a record: it never loads or renders a scene. ``/v1/render`` stays stateless for every
+``version``). ``open`` with a ``load`` (the view to load the scene with) is the one way a viewer has a scene loaded: the server does it
+(server.make_handler), its renders are all "resident_only". The variant, pose and settings are the record's too: a viewer puts to use what
+another set. ``/v1/render`` stays stateless for every
 other client (MatterSim, batch scripts, a VLN agent), and none of them can edit the record (only the scene they load shows in it). Nothing is saved to disk: a
 restarted server has no session, so no restart reloads a scene by itself.
 
@@ -40,7 +42,7 @@ class SessionRecord:
     def __init__(self) -> None:
         self._cv = threading.Condition()
         self._state: dict = {"version": 0, "scene": None, "variant": None, "pose": {}, "settings": {}, "client": None,
-                             "changed_at": None}
+                             "changed_at": None, "load_error": None}
 
     def get(self, since: int | None = None, wait: float = 0.0) -> dict:
         """The record; with ``since``, once its version is newer (at most ``wait`` seconds), else as it is."""
@@ -64,6 +66,13 @@ class SessionRecord:
                                client="server", version=self._state["version"] + 1, changed_at=time.time())
             self._cv.notify_all()
 
+    def note_load_error(self, scene: str, text: str) -> None:
+        """The load ``open`` asked for failed: said to every viewer, while the record still names that scene."""
+        with self._cv:
+            if self._state["scene"] == scene:
+                self._state = dict(self._state, load_error=str(text)[:400], version=self._state["version"] + 1)
+                self._cv.notify_all()
+
     def apply(self, command: dict) -> dict:
         """One explicit command: ``open`` (scene, optional variant, pose, settings: a scene chosen by a user), ``set``
         (pose and settings merged, variant replaced: the camera moved, a setting changed) or ``close``. Answers the
@@ -81,7 +90,7 @@ class SessionRecord:
                 scene = command.get("scene")
                 if not isinstance(scene, str) or not scene.strip():
                     raise SessionError("open needs a scene id")
-                new.update(scene=scene, variant=command.get("variant"), pose=_object("pose", command.get("pose", {})))
+                new.update(load_error=None, scene=scene, variant=command.get("variant"), pose=_object("pose", command.get("pose", {})))
                 if "settings" in command:
                     new["settings"] = _object("settings", command["settings"])
             elif cmd == "set":
@@ -99,7 +108,7 @@ class SessionRecord:
                 new.update(scene=None, variant=None, pose={}, settings={})
             if client is not None:
                 new["client"] = client
-            same = all(new[k] == self._state[k] for k in ("scene", "variant", "pose", "settings"))
+            same = all(new[k] == self._state[k] for k in ("scene", "variant", "pose", "settings", "load_error"))
             if not same:
                 new["version"] = self._state["version"] + 1
                 new["changed_at"] = time.time()

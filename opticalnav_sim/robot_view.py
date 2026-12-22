@@ -56,10 +56,13 @@ PUSH_LAG_M = 0.05            # the robot's body in the physics this far behind i
 # (gui.DENOISE_MIN_SPP: under that the denoiser leaves blotches), but a camera's Monte Carlo noise is no sensor's: its
 # sensor model adds the real noise afterwards, and a moving robot's 16 spp frames were shown as raw path-tracing noise.
 SENSOR_DENOISE_MIN_SPP = int(os.environ.get("OPTICALNAV_SENSOR_DENOISE_MIN_SPP", "16"))
+# A moving camera's frame on the page: every surface after the first one seen reflects by its albedo alone. GYEONGGI14_03, 64 spp denoised: 332 ->
+# 165 ms, error against 2048 spp the same (RGB 16.3 against 15.9 of 255, NIR 11.0 both; four views), NIR 3 % darker (12 % in one of the four). At
+# rest, in recordings and through the render API the materials stay exact. OPTICALNAV_ROBOT_MOVING_EXACT=1: exact here too.
+MOVING_LOOK = {} if os.environ.get("OPTICALNAV_ROBOT_MOVING_EXACT", "0") != "0" else {"far_albedo": True, "far_albedo_m": [0.0, 0.001]}
 MEASURE_WORKERS = max(1, int(os.environ.get("OPTICALNAV_ROBOT_MEASURE_WORKERS", "6")))
-# renders of one sensor under way at once while the robot moves (the reading of the frame before runs beside them, see
-# _measure). At 2 the render requests of a camera
-# stopped being answered within a minute (2026-11-30, PH71; cause not found yet): 1 until it is
+# renders of one sensor under way at once while the robot moves (the reading of the frame before runs beside them, see _measure). More than
+# one brings little: turning on GYEONGGI14_03, 16 spp, 1 / 2 / 3: 12.7 / 13.0 / 14.9 frames a second, but 83 / 157 / 207 ms old (2026-12-22)
 SENSOR_PIPELINE = max(1, int(os.environ.get("OPTICALNAV_SENSOR_PIPELINE", "1")))
 DEFAULT_CONFIG = "ranger_mini"
 # what a sensor's view takes from the editor's: the scene as it is lit and dressed there (and so the same resident
@@ -170,6 +173,7 @@ class RobotSession:
         self.frames: dict = {}           # name -> {"jpeg", "seq", "spp", "exposure_ms", "gain_db", "size", "seconds"}
         self._tones: dict = {}           # camera name -> its display tone with the ISP off (exposure, white), followed slowly
         self.message, self.error = "", ""
+        self.build_step, self.build_since = None, 0.0   # placing a robot: _build_progress
         self.scene = ""
         self.run_id = 0                  # a spawn's threads stop when it moves on
         self.running = False
@@ -276,9 +280,10 @@ class RobotSession:
                 # every spawn collided, and the ground map was made for the wrong floor)
                 from . import groundmap
                 z = float(floor_z)
+                self._say("바닥 높이 확인하는 중 (씬 파일에서)", 1)
                 folder = Path(str(self._world(sc).meta.get("scene_dir") or ""))
                 if (folder / "base.xml").is_file():
-                    gm = groundmap.floor_probe(folder, (float(x), float(y), z + 0.1), (0.0, 0.0))
+                    gm = groundmap.floor_probe(folder, (float(x), float(y), z + 0.1), (0.0, 0.0), progress=self._share)
                     found = None if gm is None else groundmap.floor_under(gm, float(x), float(y))
                     if found is not None and found < z - self.FLOOR_TRUST_M:
                         print(f"[robot] spawn z {z:.2f} is {z - found:.2f} m above the floor under ({x:.2f}, {y:.2f}): "
@@ -295,14 +300,14 @@ class RobotSession:
 
         def build(run: int, sc: str) -> None:
             from . import groundmap
-            self._say("바닥 높이 찾는 중")
+            self._say("바닥 높이 찾는 중 (씬 파일에서)", 1)
             world = self._world(sc)
             folder = Path(str(world.meta.get("scene_dir") or ""))
             spawn = (world.meta.get("spawn") or [{"position": [0.0, 0.0, 1.5]}])[0]["position"][2]
             z = None
             if (folder / "base.xml").is_file():
                 for h in ([float(eye_z)] if eye_z is not None else [float(spawn) + 0.5 * k for k in range(9)]):
-                    gm = groundmap.floor_probe(folder, (float(x), float(y), h), (0.0, 0.0))
+                    gm = groundmap.floor_probe(folder, (float(x), float(y), h), (0.0, 0.0), progress=self._share)
                     z = None if gm is None else groundmap.floor_under(gm, float(x), float(y))
                     if z is not None:
                         break
@@ -327,6 +332,7 @@ class RobotSession:
         with self.lock:
             self.run_id += 1
             self.scene, self.message, self.error = scene, "로봇을 준비하는 중", ""
+            self.build_step, self.build_since = None, time.monotonic()
             self.frames, self.trail, self.odo_trail, self.map_png, self.map_info = {}, [], [], None, None
             self.running = True
             run = self.run_id
@@ -392,9 +398,27 @@ class RobotSession:
     def _alive(self, run: int) -> bool:
         return self.running and self.run_id == run
 
-    def _say(self, text: str) -> None:
+    BUILD_STEPS = 4   # of placing a robot, as the page counts them: the floor, the ground map, the models, the first picture
+
+    def _say(self, text: str, step: int | None = None) -> None:
         with self.lock:
             self.message = text
+            if step is not None and (self.build_step or {}).get("step") != step:
+                self.build_step = {"step": step, "since": time.monotonic(), "share": None}
+
+    def _share(self, share: float) -> None:
+        """How far the step under way is (0..1)."""
+        step = self.build_step
+        if step is not None:
+            step["share"] = float(share)
+
+    def _build_progress(self) -> dict | None:
+        """What a page shows while a robot is put down: which of BUILD_STEPS, its percent when it has one, seconds of it and of all."""
+        now, step = time.monotonic(), self.build_step
+        if not self.running or step is None:
+            return None
+        return {"step": step["step"], "steps": self.BUILD_STEPS, "percent": None if step["share"] is None else int(100 * step["share"]),
+                "step_s": round(now - step["since"], 1), "total_s": round(now - self.build_since, 1)}
 
     def _headroom(self) -> float:
         from .hw import config as robot_config
@@ -402,7 +426,6 @@ class RobotSession:
 
     def _world(self, scene: str):
         from . import hw
-        self._say("렌더 서버에 연결하는 중")
         if self.client is not None:
             return hw.SimWorld(scene=scene, spp=16, client=self.client)
         from .client import RenderClient
@@ -412,8 +435,8 @@ class RobotSession:
         """The robot at a pose another stood at (or a click put it)."""
         world = self._world(scene)
         self._still(run)
-        self._say("지면 지도 읽는 중")
-        gm = world.load_ground(floor_z=pose.xyz[2], center=pose.xyz[:2], top=self._headroom())
+        self._say("바닥 지도 준비하는 중 (높이·장애물·마찰, 저장된 지도가 없으면 씬 파일에서 만듦)", 2)
+        gm = world.load_ground(floor_z=pose.xyz[2], center=pose.xyz[:2], top=self._headroom(), progress=self._share)
         self._map(gm)
         self._put(run, world, pose.xyz[0], pose.xyz[1], pose.rpy_deg[2], shift)
 
@@ -421,12 +444,12 @@ class RobotSession:
         from . import groundmap, hw
         world = self._world(scene)
         # the floor under the camera: the scene's own surfaces below it, around where it stands
-        self._say("바닥 찾는 중 (씬 파일에서)")
+        self._say("카메라 앞 바닥 찾는 중 (씬 파일에서)", 1)
         folder = Path(str(world.meta.get("scene_dir") or ""))
         if not (folder / "base.xml").is_file():
             raise FileNotFoundError(f"이 씬의 파일이 뷰어가 도는 기계에 없습니다 ({folder}): 지면 지도를 만들 수 없습니다")
         ahead_x, ahead_y = math.sin(heading), math.cos(heading)
-        probe = groundmap.floor_probe(folder, eye, (8.0 * ahead_x, 8.0 * ahead_y))
+        probe = groundmap.floor_probe(folder, eye, (8.0 * ahead_x, 8.0 * ahead_y), progress=self._share)
         floor_z = groundmap.floor_under(probe, eye[0], eye[1]) if probe is not None else None
         if floor_z is None:
             raise ValueError("카메라 아래에 바닥이 없습니다: 바닥 위로 옮긴 뒤 다시 스폰하세요")
@@ -438,8 +461,8 @@ class RobotSession:
         floor_z = floor_z if there is None else there
         yaw_deg = math.degrees(hw.transform.yaw_from_heading(heading))
         self._still(run)
-        self._say("지면 지도 만드는 중: 높이·장애물·마찰 (씬 파일의 재질에서, 처음 한 번)")
-        gm = world.load_ground(floor_z=floor_z, center=(x, y), top=self._headroom())
+        self._say("바닥 지도 준비하는 중 (높이·장애물·마찰, 저장된 지도가 없으면 씬 파일에서 만듦)", 2)
+        gm = world.load_ground(floor_z=floor_z, center=(x, y), top=self._headroom(), progress=self._share)
         self._still(run)
         self._map(gm)
         self._put(run, world, x, y, yaw_deg)
@@ -455,7 +478,7 @@ class RobotSession:
         built = robot_config.spawn(world, cfg, at=start, name="robot",
                                    calibration=self.calibration if self.calibration and Path(self.calibration).is_file() else None)
         robot = built.base
-        self._say("로봇 모델을 렌더 서버에 올리는 중")
+        self._say("로봇 모델을 렌더 서버에 올리는 중", 3)
         bodies = world.bodies()   # registers the models
         with self.lock:
             if self.run_id != run:
@@ -468,7 +491,8 @@ class RobotSession:
             self.calibrated = built.calibrated
             self._bodies = bodies
             self.pose_seq += 1
-            self.message = "로봇이 든 씬을 올리는 중 (처음 한 번, 씬에 따라 30초쯤)"
+            self.message = "로봇이 든 씬에서 첫 그림을 만드는 중"
+            self.build_step = {"step": 4, "since": time.monotonic(), "share": None}
 
     @staticmethod
     def _free_spot(world, spec, x: float, y: float, yaw_deg: float, shift: float = 6.0) -> tuple[float, float]:
@@ -675,6 +699,9 @@ class RobotSession:
     SETTING_KEYS = ("pass_spp", "target_spp", "accumulate", "scale", "isp", "denoise", "view", "auto_exposure", "ev",
                     "exposure_ms", "gain_db", "lidar_mode", "illuminator")
     AE_TARGET = 0.27   # hw.sensor.ExposureControl's target at 0 EV (LUCID's default brightness)
+    # a two-sensor JAI's: the meter reads light before the camera's gamma, where 0.27 is a picture at half grey; indoors 12 % of the RGB and
+    # 15 % of the NIR picture were clipped white (GYEONGGI14_03, a lamp-lit floor, a chair in the flash), at 0.135 it is 1 % and 6 %
+    AE_TARGET_PRISM = 0.135
 
     def sensor_settings(self, name: str, mode: str | None = None) -> dict:
         """A sensor's render settings: ``pass_spp`` (a frame while moving: one pass, denoised from 64 spp), ``target_spp`` (at rest:
@@ -750,12 +777,15 @@ class RobotSession:
     def _apply_exposure(self, name: str, actor) -> None:
         """A camera's own exposure settings onto its ExposureControl (each frame: a robot built again keeps them)."""
         ctl = getattr(getattr(actor, "state", None), "exposure", None)
-        own = self.settings.get(name, {})
+        own, nir = self.settings.get(name, {}), getattr(getattr(actor, "state", None), "exposure_nir", None)
+        if nir is not None:   # both channels of a JAI Fusion follow the EV; a time or gain set by hand is the colour channel's
+            ctl.target = nir.target = self.AE_TARGET_PRISM * 2.0 ** float(own.get("ev", 0.0))
         if ctl is None or not own:
             return
         if "auto_exposure" in own:
             ctl.auto = bool(own["auto_exposure"])
-        ctl.target = self.AE_TARGET * 2.0 ** float(own.get("ev", 0.0))
+        if nir is None:
+            ctl.target = self.AE_TARGET * 2.0 ** float(own.get("ev", 0.0))
         if not ctl.auto and own.get("exposure_ms") is not None:
             ctl.exposure_s = float(np.clip(own["exposure_ms"] / 1000.0, *ctl.exposure_limits))
         if not ctl.auto and own.get("gain_db") is not None:
@@ -852,10 +882,11 @@ class RobotSession:
         return self._read(name, actor, request, outs, isp), shown, look
 
     def _render(self, name: str, settled: bool, spp: int, template: dict | None, before=None, client=None, passes: int = 8,
-                abort=None, denoise: bool = True, progress=None, behind: bool = False):
+                abort=None, denoise: bool = True, progress=None, behind: bool = False,
+                quick: bool = False):
         """sense's first half: the render server's answer, ``(actor, request, outs, spp shown, look)`` or None (also when
         ``abort()`` stopped a clean render). ``denoise`` False: never denoised (the camera's own switch). ``behind``: a moving JAI
-        Fusion's picture comes with its render (_gpu_camera), for _read_gpu."""
+        Fusion's picture comes with its render (_gpu_camera), for _read_gpu. ``quick``: a moving lit camera's frame with MOVING_LOOK."""
         with self.lock:   # the poses of this moment
             world, actor = self.world, self.sensors[name]
             spec = actor.spec
@@ -876,6 +907,8 @@ class RobotSession:
         if before is not None and not before(look):
             return None
         client = client or world.client
+        if quick and not settled and spec.denoisable:
+            views = [dict(v, **MOVING_LOOK) if v["mode"] == "rgb" else v for v in views]
         camera = self._gpu_camera(name, actor, request) if behind and not (spec.accumulates and settled) and views[0]["mode"] == "rgb" else None
         if camera is not None:   # its picture made on the GPU, behind the render
             views = [dict(v, camera=camera) for v in views]
@@ -1150,12 +1183,12 @@ class RobotSession:
                                          "size": tuple(int(v) for v in np.asarray(reading.picture).shape[1::-1])}
                     self.error = ""
                     if self.message.startswith("로봇이 든 씬"):
-                        self.message = ""
+                        self.message, self.build_step = "", None
 
             got = self._render(name, settled, spp, template, lambda look: not (
                 settled and have.get("still") and have.get("look") == look and have.get("pose_seq") == seq_at), client, passes,
                 abort=lambda: self.pose_seq != seq_at,   # moved on: a moving frame now, not the rest of this clean one
-                denoise=own.get("denoise") is not False, progress=show, behind=own.get("isp") is not False)
+                denoise=own.get("denoise") is not False, progress=show, behind=own.get("isp") is not False, quick=True)
             if rendered is not None:
                 rendered()   # the next frame's render may start: this one's reading is this thread's alone
             if got is None:
@@ -1230,7 +1263,7 @@ class RobotSession:
         """The viewer's own camera has drawn the scene with the robot in it."""
         with self.lock:
             if self.robot is not None and self.message.startswith("로봇이 든 씬"):
-                self.message = ""
+                self.message, self.build_step = "", None
 
     def reregister(self) -> None:
         """A restarted render server knows no body models: send them again with the next view."""
@@ -1280,7 +1313,7 @@ class RobotSession:
         rendering = self.rendering()
         with self.lock:
             out = {"scene": self.scene, "running": self.running, "spawned": self.robot is not None, "message": self.message,
-                   "error": self.error, "map": self.map_info, "sim_rate": round(self.sim_rate, 1),
+                   "error": self.error, "progress": self._build_progress(), "map": self.map_info, "sim_rate": round(self.sim_rate, 1),
                    "calibrated": self.calibrated, "config": self.config.summary(),
                    "recording": {k: v for k, v in self.recording.items() if k != "cancel"},
                    # a robot's sensors exist once it stands in the scene (the viewer's camera list shows them then)

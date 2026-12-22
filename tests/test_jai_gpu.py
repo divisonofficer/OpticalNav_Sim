@@ -140,7 +140,7 @@ def test_a_robots_jai_camera_asks_for_its_picture_and_reads_it():
     robot = object.__new__(RobotSession)
     robot.lock, robot.settings = threading.RLock(), {"fusion": {"ev": 1.0}}
     cam = robot._gpu_camera("fusion", actor, request)
-    assert cam["model"] == "jai_fs1600d" and "exposure" not in cam and cam["target"][0] == pytest.approx(0.54)
+    assert cam["model"] == "jai_fs1600d" and "exposure" not in cam and cam["target"] == pytest.approx([0.27, 0.27])   # EV +1 on both channels
     radiance, nir = scene(0.02, 0.014, plan.height, plan.width)
     out = Renderer._prism_image(view, cam, {"radiance": radiance, "nir": nir})
     reading = robot._read_gpu(actor, request, out)

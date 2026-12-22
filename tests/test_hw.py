@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import time
 import sys
 from pathlib import Path
 
@@ -1786,3 +1787,50 @@ def test_ouster_torch_matches_numpy():
         assert abs(float(np.mean(a[k] != 0)) - float(np.mean(b[k] != 0))) < 0.01, k
     both = (a["range"] > 0) & (b["range"] > 0)
     assert abs(float(np.mean(a["range"][both] - b["range"][both]))) < 0.01
+
+
+def test_placing_a_robot_says_how_far_it_is():
+    """The state while a robot is put down: which step of BUILD_STEPS, its percent when it has one; nothing once the first picture is there."""
+    from opticalnav_sim import robot_view
+    session = robot_view.RobotSession("http://127.0.0.1:1", calibration="")
+    assert session.state()["progress"] is None
+    session.running, session.build_since = True, time.monotonic() - 5.0
+    session._say("바닥 찾는 중", 1)
+    p = session.state()["progress"]
+    assert (p["step"], p["steps"], p["percent"]) == (1, session.BUILD_STEPS, None) and p["total_s"] >= 5.0
+    session._share(0.42)
+    session._say("바닥 찾는 중: 한 층 위", 1)   # the same step goes on
+    assert session.state()["progress"]["percent"] == 42
+    session._say("바닥 지도", 2)
+    assert session.state()["progress"]["percent"] is None and session.state()["progress"]["step"] == 2
+    session.despawn()
+    assert session.state()["progress"] is None
+
+
+def test_a_scenes_mesh_boxes_are_kept_for_the_next_process(tmp_path, monkeypatch):
+    """The first ground map writes down where each mesh lies; a new process then reads the meshes near the robot alone."""
+    from opticalnav_sim import groundmap
+    (tmp_path / "assets").mkdir()
+
+    def quad(name, x):
+        v = np.array([[x - 2, 0, -2], [x + 2, 0, -2], [x + 2, 0, 2], [x - 2, 0, 2]], "<f4")
+        f = np.empty(2, [("n", "u1"), ("i", "<u4", 3)])
+        f["n"], f["i"] = 3, [[0, 2, 1], [0, 3, 2]]
+        head = ("ply\nformat binary_little_endian 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\n"
+                "element face 2\nproperty list uchar uint vertex_indices\nend_header\n")
+        (tmp_path / "assets" / name).write_bytes(head.encode() + v.tobytes() + f.tobytes())
+    names = [f"mesh_{i:020x}.ply" for i in (1, 2)]
+    quad(names[0], 0.0)
+    quad(names[1], 50.0)
+    (tmp_path / "base.xml").write_text('<scene version="3.0.0">' + "".join(
+        f'<shape type="ply" id="s{i}"><string name="filename" value="assets/{n}" /><bsdf type="diffuse"/></shape>' for i, n in enumerate(names)) + "</scene>")
+    read, real = [], groundmap.read_ply
+    monkeypatch.setattr(groundmap, "read_ply", lambda p: read.append(Path(p).name) or real(p))
+    monkeypatch.setattr(groundmap, "_EXTENTS", {})
+    first = groundmap.floor_probe(tmp_path, (0.0, 0.0, 1.5))
+    assert sorted(read) == names and (tmp_path / "map" / "mesh_extents.json").is_file()
+    read.clear()
+    monkeypatch.setattr(groundmap, "_EXTENTS", {})   # another process
+    again = groundmap.floor_probe(tmp_path, (0.0, 0.0, 1.5))
+    assert read == names[:1]
+    np.testing.assert_array_equal(first.heights, again.heights)

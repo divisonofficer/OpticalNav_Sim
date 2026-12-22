@@ -103,7 +103,9 @@ class JaiGpu:
                 light = dr.maximum(dr.lerp(dr.lerp(at(0, 0), at(0, 1), ax), dr.lerp(at(1, 0), at(1, 1), ax), ay), 0.0)
                 dr.eval(light)
                 t, g = self._meter(light, resp, well, target, t_lo, t_hi, g_lo, g_hi)
-                told += [t, g, dr.mean(dr.minimum(light * (resp * t * dr.power(10.0, g / 20.0) / well), 1.0))]   # (ExposureControl.level)
+                level = dr.zeros(mi.Float, 1)   # ExposureControl.level. Added up by hand: a dr.mean in a frozen function waits for the GPU at
+                dr.scatter_add(level, dr.minimum(light * (resp * t * dr.power(10.0, g / 20.0) / well), 1.0), mi.UInt32(0))   # every replay (the whole render before it)
+                told += [t, g, level * (1.0 / (H * W))]
                 electrons = light * (resp * t) + dark * t
                 if noise:
                     rng = mi.PCG32(size=H * W, initstate=mi.UInt64(seed) * 2 + band)

@@ -145,13 +145,14 @@ class SimWorld(World):
         return float(from_z) - hit
 
     def load_ground(self, floor_z: float | None = None, top: float = 1.4, cell: float = 0.05, rebuild: bool = False,
-                    around: float = 20.0, center=None):
+                    around: float = 20.0, center=None, progress=None):
         """The scene's ground map as this world's ground (heights, obstacles, each surface's friction from the scene's
         own materials: opticalnav_sim.groundmap). Read from ``<scene>/map/ground.npz`` when it fits, else built from the
         scene's files (seconds; needs them on this machine) and saved there. ``floor_z``: the floor to stand on
         (default: the one under the first start pose); ``top``: how high an obstacle matters, the robot's height (a low
         robot passes under a table); ``around``: metres mapped around the scene's start poses, or
         around ``center`` (x, y) when one is given (a robot put down elsewhere: a scene's own map can span a campus).
+        ``progress``: called with the share done while a map is built.
         Robots then follow the floor, stop at obstacles, and, with ``dynamics``, grip as the surface under each wheel
         allows."""
         from pathlib import Path
@@ -196,7 +197,7 @@ class SimWorld(World):
             if not fits:
                 gm = None
         if gm is None:
-            gm = groundmap.build(folder, floor_z, top, cell, bounds)
+            gm = groundmap.build(folder, floor_z, top, cell, bounds, progress=progress)
             gm.meta["around"] = around
             if center is not None:
                 gm.meta["center"] = [float(center[0]), float(center[1])]

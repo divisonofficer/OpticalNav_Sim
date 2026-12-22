@@ -82,6 +82,7 @@ from http.server import ThreadingHTTPServer  # noqa: E402
 class _Renderer:
     def __init__(self):
         self.resident = ["blend_B"]
+        self.meta = {"blend_A": {}, "blend_B": {}}
 
     def served(self):
         return [((s, "base", "polar"), None, ()) for s in self.resident]
@@ -136,41 +137,62 @@ def _viewer(resident):
     return session, sim
 
 
-def test_viewer_holds_back_when_server_has_another_scene():
-    session, sim = _viewer([["other", "base", "polar"]])
-    session.run("start", session.start, "scene", "v0", 0.0)   # the user chose it: the server may load it
-    session.wait_idle(10)
-    assert session.status()["diverged"] is False and session.allow_load
-    assert sim._client.views and "resident_only" not in sim._client.views[-1]
-    n = len(sim._client.views)
-    session.allow_load = False                                # the server has it from now on (the watcher clears the permit)
-    session.renderer = {"reachable": True, "resident": [["other", "base", "polar"]]}   # a script's request replaced it
-    st = session.status()
-    assert st["diverged"] is True
-    session.run("goto", session.goto, 0.0, 2.0)               # moving does not take the GPU back
-    time.sleep(0.4)
-    assert len(sim._client.views) == n and session.status()["diverged"] is True
-    # the one way back: the explicit command
-    session.run("resume", session.resume)
-    session.wait_idle(10)
-    assert len(sim._client.views) > n and session.allow_load and session.status()["diverged"] is False
-
-
-def test_viewer_never_loads_by_itself_and_sends_resident_only():
+def test_no_render_of_a_viewer_ever_loads_a_scene():
     session, sim = _viewer([["scene", "base", "polar"]])
     session.run("start", session.start, "scene", "v0", 0.0)
     session.wait_idle(10)
-    session.allow_load = False    # as the watcher clears it once the server holds the scene
     session.run("goto", session.goto, 0.0, 2.0)
     session.wait_idle(10)
-    assert sim._client.views[-1].get("resident_only") is True
+    assert sim._client.views and all(v.get("resident_only") is True for v in sim._client.views)
+    n = len(sim._client.views)
+    session.renderer = {"reachable": True, "resident": [["other", "base", "polar"]]}   # a script's request replaced it
+    assert session.status()["diverged"] is True
+    session.run("goto", session.goto, 0.0, 0.0)               # moving does not take the GPU back
+    time.sleep(0.4)
+    assert len(sim._client.views) == n
+
+
+def test_a_scene_is_opened_by_a_command_and_rendered_once_it_is_there():
+    session, sim = _viewer([["other", "base", "polar"]])
+    session._loads = lambda scene: scene not in session._held()
+    session.run("start", session.start, "scene", "v0", 0.0)
+    time.sleep(0.4)
+    assert session.asked and not sim._client.views and session.status()["diverged"] is False
+    session._outbox = None
+    session._post_session("open")
+    body = session._outbox
+    assert body["cmd"] == "open" and body["load"]["scan"] == "scene" and json.dumps(body)       # the server loads it with this view
+    session._post_session("set")                              # moved while it loads: still the command to open
+    assert session._outbox["cmd"] == "open" and session._outbox["load"]["scan"] == "scene"
+    with session.cv:                                          # as _watch_renderer when the server holds it
+        session.renderer, session.asked = {"reachable": True, "resident": [["scene", "base", "polar"]]}, False
+        session.cv.notify_all()
+    session.wait_idle(10)
+    assert sim._client.views and sim._client.views[-1].get("resident_only") is True
+
+
+def test_a_viewer_shows_the_camera_and_settings_another_set():
+    session, sim = _viewer([["scene", "base", "polar"]])
+    session.run("start", session.start, "scene", "v0", 0.0)
+    session.wait_idle(10)
+    mine = session._session_state()
+    theirs = {"scene": "scene", "client": "viewer-of-someone", "variant": "base", "pose": dict(mine["pose"], heading_deg=90.0),
+              "settings": dict(mine["settings"], lights=0.5, rr_depth=3)}
+    session._apply_record(theirs)
+    session.wait_idle(10)
+    assert sim.lights == 0.5 and sim.rr_depth == 3 and session.pose["heading_deg"] == 90.0
+    now = session._session_state()
+    assert now["settings"] == theirs["settings"]              # told back, the record sees nothing new: no echo
+    gen = session.gen
+    session._apply_record(dict(theirs, settings=now["settings"], pose=now["pose"]))
+    session._apply_record({"scene": "scene", "client": session.SESSION_CLIENT, "pose": {}, "settings": {"lights": 1.0}})   # its own words
+    assert session.gen == gen and sim.lights == 0.5
 
 
 def test_viewer_server_refusal_stops_passes_without_an_error():
     session, sim = _viewer([["scene", "base", "polar"]])
     session.run("start", session.start, "scene", "v0", 0.0)
     session.wait_idle(10)
-    session.allow_load = False
     calls = []
 
     def refuse(views, dtype):
@@ -214,13 +236,11 @@ def test_http_record_follows_a_scene_load(http_server):
 def test_viewer_follows_the_servers_scene_without_asking_it_to_load():
     session, sim = _viewer([["other", "base", "polar"]])
     session.run("start", session.start, "scene", "v0", 0.0)
-    session.wait_idle(10)
-    session.allow_load = False
     session.server_session = {"scene": "other", "client": "server", "pose": {}}
     session._follow_loop()
     session.wait_idle(10)
     st = session.status()
-    assert st["scene"] == "other" and not session.allow_load and st["diverged"] is False
+    assert st["scene"] == "other" and st["diverged"] is False
     assert sim._client.views[-1]["scan"] == "other" and sim._client.views[-1].get("resident_only") is True
 
 
@@ -229,12 +249,11 @@ def test_viewer_follows_a_resident_scene_even_when_the_record_is_its_own():
     session, sim = _viewer([["scene", "base", "polar"]])
     session.run("start", session.start, "scene", "v0", 0.0)
     session.wait_idle(10)
-    session.allow_load = False
     session.server_session = {"scene": "scene", "client": "viewer", "pose": {}}
     session.renderer = {"reachable": True, "resident": [["other", "base", "polar"]]}
     session._follow_loop()
     session.wait_idle(10)
-    assert session.status()["scene"] == "other" and not session.allow_load
+    assert session.status()["scene"] == "other"
     assert sim._client.views[-1]["scan"] == "other" and sim._client.views[-1].get("resident_only") is True
 
 
@@ -242,7 +261,7 @@ def test_viewer_does_not_follow_its_own_record():
     session, sim = _viewer([["scene", "base", "polar"]])
     session.run("start", session.start, "scene", "v0", 0.0)
     session.wait_idle(10)
-    session.server_session = {"scene": "other", "client": "viewer", "pose": {}}   # what this viewer last posted
+    session.server_session = {"scene": "other", "client": session.SESSION_CLIENT, "pose": {}}   # what this viewer last posted
     session._follow_loop()
     assert session.status()["scene"] == "scene"
 
@@ -260,3 +279,57 @@ def test_a_scene_loaded_with_a_robots_bodies_is_resident():
     assert [res for _, res, _ in r.served()] == ["plain"]
     r.cache = OrderedDict()
     assert r.served() == []
+
+
+def test_viewer_follows_a_scene_added_since_it_started():
+    session, sim = _viewer([["scene", "base", "polar"]])
+    session.run("start", session.start, "scene", "v0", 0.0)
+    session.wait_idle(10)
+    other = session.scans.pop("other")                  # not in the list this viewer was started with
+    session._session_client = lambda timeout: type("C", (), {"info": staticmethod(lambda: {"scans": {"other": other}})})()
+    session.renderer = {"reachable": True, "resident": [["other", "base", "polar"]]}
+    session._follow_loop()
+    session.wait_idle(10)
+    assert session.status()["scene"] == "other"
+
+
+def test_a_scene_asked_for_is_given_up_when_the_server_moves_on():
+    session, _ = _viewer([["scene", "base", "polar"]])
+    up = lambda *held: {"reachable": True, "resident": [[h, "base", "polar"] for h in held]}   # noqa: E731
+    session.renderer = up("old")
+    session.start("scene", "v0", 0.0)
+    assert session._keep_say(up("old"), up("old")) and session._keep_say(up(), up("old"))   # its own swap under way
+    assert not session._keep_say(up("theirs"), up("old"))                                   # another client's scene
+    assert not session._keep_say({"reachable": False}, up("old")) and not session._keep_say(up(), {"reachable": False})   # restarted
+
+
+def test_http_open_with_a_load_has_the_server_load_the_scene(http_server):
+    base, renderer = http_server
+    got = []
+    renderer.render_views = lambda views, dtype: got.append(views)
+    load = {"scan": "blend_A", "variant": "base", "resident_only": True}
+    assert _call(base, "/v1/session", {"cmd": "set", "scene": "blend_A", "load": load})[0] == 400
+    assert _call(base, "/v1/session", {"cmd": "open", "scene": "blend_B", "load": load})[0] == 400      # another scene's view
+    assert _call(base, "/v1/session", {"cmd": "open", "scene": "blend_A", "load": load, "client": "v"})[0] == 200
+    for _ in range(50):
+        if got:
+            break
+        time.sleep(0.02)
+    assert got == [[{"scan": "blend_A", "variant": "base"}]]
+
+    def fail(views, dtype):
+        raise ValueError("no such file")
+    renderer.render_views = fail
+    _call(base, "/v1/session", {"cmd": "open", "scene": "blend_A", "load": load, "client": "v"})
+    v = _call(base, "/v1/session?since=1&wait=3")[1]
+    assert "no such file" in v["load_error"]
+
+
+def test_a_followed_scene_is_not_loaded_again_for_a_robot_not_there():
+    session, sim = _viewer([["other", "base", "polar"]])
+    session.robot = type("R", (), {"scene": None, "running": False, "bodies": lambda s, scene: [], "loaded": lambda s: None,
+                                   "parked_bodies": lambda s, scene: [{"id": "robot", "model": "m", "links": {}}], "polar_policy": "off"})()
+    session.start("other", "v0", 0.0, follow=True)
+    assert "bodies" not in session.view
+    session.start("other", "v0", 0.0)          # opened here: ready for a robot
+    assert session.view["bodies"]

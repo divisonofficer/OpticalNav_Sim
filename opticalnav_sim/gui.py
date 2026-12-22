@@ -424,12 +424,15 @@ class Session:
         self.auto = True                  # accumulate while the camera stays put
         self.error = ""
         self.started = False
-        # The render server holds the scene (Model, /v1/session); this session only reads it. A scene is loaded for this view
-        # only on the user's say (start, resume): ``allow_load`` is that say, until the server has the scene. Without it a
-        # view renders only a scene the server holds ("resident_only"), and when it holds another (a script, the agent
-        # asked) the passes stop, ``denied`` remembers the scene the server refused, and the page offers to take it back.
-        self.allow_load = False
+        # The render server is the Model: it holds the scene, and its session record (/v1/session) the variant, the camera's pose and the
+        # settings. This session reads them, and changes them by commands alone. A scene is loaded by one command ("open", _post_session);
+        # no render of this viewer ever loads one (every pass is "resident_only"). ``asked``: this view's scene was asked for and the server
+        # does not hold it yet: the passes wait. ``denied``: the scene the server refused to render, it holds another.
+        self.asked = False
+        self.opened_here = True        # this view's scene was opened by this viewer (not followed)
+        self._held_then: set = set()   # what the server held when that was said (_keep_say)
         self.denied: str | None = None
+        self.SESSION_CLIENT = f"viewer-{os.getpid()}-{id(self) & 0xffff:x}"   # who changed the record: this viewer or anyone else
         self.server_session: dict = {}   # the server's session record, mirrored (_watch_session)
         self._following = False          # a thread is opening the server's scene here (_follow_loop)
         self._posted: dict | None = None  # what this session last told the server
@@ -568,23 +571,39 @@ class Session:
                       "base": ["perturbed", "active_polar"]}.get(self.sim.variant, [])
             self.sim.setVariant(next((v for v in nearer if v in have), have[0]))
         self.trail = []
-        self.allow_load, self.denied = not follow, None   # the user asked for this scene: the server may load it
+        self._held_then, self.opened_here = self._held(), not follow
+        self.asked, self.denied = not follow and self._loads(scene), None   # the user's choice: told to the server, which loads it
         self.sim.newEpisode([scene], [viewpoint], [h], [0.0])
         self._moved()
         if not follow:
             self._post_session("open")
 
     def resume(self) -> None:
-        """The user took the GPU back for this view's scene (the server held another): render it again, loading it."""
+        """The user asked for this view's scene again (the server holds another): the command that opens it."""
         if self.view is None:
             return
-        self.allow_load, self.denied = True, None
+        self._held_then, self.opened_here = self._held(), True
+        self.asked, self.denied = self._loads(self.view["scan"]), None
         self._moved()
+        self._post_session("open")
+
+    def _loads(self, scene: str) -> bool:
+        """Does the server have to load something before this view can render ``scene``? (Cycles renders from the .blend.)"""
+        return isinstance(self.sim._client, RenderClient) and scene not in self._held() and self.sim.renderer != "cycles"
+
+    def _held(self, info: dict | None = None) -> set:
+        """The scenes the render server holds."""
+        return {k[0] for k in ((self.renderer if info is None else info) or {}).get("resident", [])}
+
+    def _keep_say(self, info: dict, before: dict) -> bool:
+        """Is this view's scene, asked for, still on its way? Not once the server went away since (it came back for someone else's
+        reason), nor when it took up a scene it did not hold then: another client's. The view follows the server from there on."""
+        return info.get("reachable", False) and before.get("reachable", True) and self._held(info) <= self._held_then
 
     def _diverged_locked(self) -> bool:
-        """The render server does not hold this view's scene and nobody here asked it to load it (under ``cv``)."""
+        """The render server does not hold this view's scene, nor was it asked for here (under ``cv``)."""
         view, info = self.view, self.renderer or {}
-        if view is None or self.allow_load or view.get("renderer", "path") == "cycles" or not info.get("reachable"):
+        if view is None or self.asked or view.get("renderer", "path") == "cycles" or not info.get("reachable"):
             return False
         if self.denied == view["scan"]:
             return True
@@ -1023,7 +1042,8 @@ class Session:
                     self.follow = None
             drawn = sim.renderer in ("path", "raster", "solid")   # Cycles draws no robot
             bodies = self.robot.bodies(scene) if drawn else []
-            if drawn and not bodies and hasattr(self.robot, "parked_bodies"):   # not placed here (yet): its bodies parked
+            # (a scene someone else had loaded is shown as they have it: with the bodies it would be loaded once more)
+            if drawn and not bodies and self.opened_here and hasattr(self.robot, "parked_bodies"):   # not placed here (yet): its bodies parked
                 bodies = self.robot.parked_bodies(scene)   # under the scene, so placing it later finds that scene loaded
             if bodies:
                 view["bodies"] = bodies
@@ -1100,7 +1120,7 @@ class Session:
     def _wants_pass(self) -> bool:
         if self.view is None or self.error or self.inflight >= self.depth or not self.render_on or self.editor_view == "solid":
             return False
-        if self._diverged_locked():   # the server holds another scene: this view loads nothing by itself
+        if self._diverged_locked() or self.asked:   # the server holds another scene, or loads this one: nothing to render yet
             return False
         if self.issued == 0:
             return True
@@ -1153,7 +1173,7 @@ class Session:
             client = self._client()
             # float32: numpy's float32 -> float16 conversion on the server took 20-29 ms a pass (on the HTTP thread,
             # holding the GIL against the render thread); the bytes it saved cost ~3 ms to send on one machine
-            out = client.render([dict(view, seed=int(seed), **({} if self.allow_load else {"resident_only": True}))], "float32")[0]
+            out = client.render([dict(view, seed=int(seed), resident_only=True)], "float32")[0]
             timing = dict(getattr(client, "last_timing", {}) or {})
             server_s = float(getattr(client, "last_render_seconds", 0.0) or 0.0)  # the request, on the server
         except Exception as exc:  # noqa: BLE001 - shown on the page; the next input retries
@@ -1597,7 +1617,11 @@ class Session:
                 view = self.view
                 if view is not None and any(k[0] == view["scan"] for k in info.get("resident", [])):
                     self.denied = None
-                    self.allow_load = False   # the server has the scene: from here on this view only reads
+                    if self.asked:   # it is there: the passes start
+                        self.asked = False
+                        self.cv.notify_all()
+                elif self.asked and not self._keep_say(info, self.renderer or {}):
+                    self.asked = False
                 changed = info != self.renderer
                 self.renderer = info
                 self.renderer_elapsed = elapsed
@@ -1609,7 +1633,6 @@ class Session:
             time.sleep(period)
 
     # --- the render server's session record (Model): read here, written only for what the user did here ---
-    SESSION_CLIENT = "viewer"
 
     def _session_client(self, timeout: float):
         main = self.sim._client
@@ -1618,13 +1641,50 @@ class Session:
         return RenderClient(main.url, timeout=timeout, token=main.token)
 
     def _session_state(self) -> dict:
-        """What this view tells the record: its pose and the settings that change what a frame shows."""
+        """This view's camera and settings as the record holds them; the settings in ``configure``'s words, so that another viewer's
+        are put to use by it (_apply_record)."""
         pose = {k: self.pose.get(k) for k in ("viewpoint", "heading_deg", "elevation_deg", "position", "height_m", "free")
                 if k in self.pose}
-        sim = self.sim
-        settings = {"render_mode": sim.renderer, "denoise": sim.denoise, "lights": sim.lights, "lighting": sim.lighting,
-                    "polarization": self.polarization, "pass_spp": self.pass_spp, "target_spp": self.target_spp}
-        return {"pose": pose, "settings": settings}
+        if self.started:
+            pose["eye"] = [round(float(v), 4) for v in self.free_pose()]
+        sim, env = self.sim, dict(self.sim.env)
+        settings = {"renderer": sim.renderer, "editor_view": self.editor_view, "denoise": sim.denoise, "lights": sim.lights,
+                    "lighting": sim.lighting, "lamps": sim.lamps, "mirrors": dict(sim.mirrors) if sim.mirrors is not None else None,
+                    "env": env.get("map", "original"), "env_scale": env.get("scale", 1.0), "env_rotate_deg": env.get("rotate_deg", 0.0),
+                    "polarization": self.polarization, "bands": sim.bands, "flash_band": sim.flash_band, "flash_scale": sim.flash_scale,
+                    "flash_offset": list(sim.flash_offset), "max_depth": sim.max_depth, "rr_depth": sim.rr_depth, "caustics": sim.caustics,
+                    "active_split": sim.active_split, "nir_range": list(sim.nir_range), "nir_materials": bool(sim.nir_materials),
+                    "resolution": [sim.width, sim.height], "pass_spp": self.pass_spp, "target_spp": self.target_spp, "auto": self.auto}
+        return json.loads(json.dumps({"pose": pose, "settings": settings}))
+
+    def _apply_record(self, rec: dict) -> None:
+        """The record's variant, camera and settings, set by someone else, shown here: this view is a reader of them. Only what differs is
+        touched, and telling the record the same again changes nothing there, so two viewers do not answer each other."""
+        with self.cv:
+            here = self.view["scan"] if self.started and self.view is not None else None
+            variant = self.view["variant"] if here else None
+        if rec.get("client") == self.SESSION_CLIENT or here is None or rec.get("scene") != here:
+            return
+        mine = self._session_state()
+        change = {k: v for k, v in (rec.get("settings") or {}).items() if k in mine["settings"] and v != mine["settings"][k]}
+        if rec.get("variant") and rec["variant"] != variant and rec["variant"] in self.scans.get(here, []):
+            change["variant"] = rec["variant"]
+        for k in {"env", "env_scale", "env_rotate_deg"} & set(change):   # they go together
+            change.update({q: rec["settings"][q] for q in ("env", "env_scale", "env_rotate_deg") if q in rec["settings"]})
+            break
+        pose = rec.get("pose") or {}
+        moved = pose.get("eye") and pose.get("heading_deg") is not None and any(
+            pose.get(k) != mine["pose"].get(k) for k in ("eye", "heading_deg", "elevation_deg", "viewpoint", "free"))
+        if moved:
+            h, e = math.radians(pose["heading_deg"]), math.radians(pose.get("elevation_deg") or 0.0)
+            if pose.get("viewpoint") and not pose.get("free"):
+                self.sim.newEpisode([here], [pose["viewpoint"]], [h], [e])
+            else:
+                self.sim.teleport([here], [[float(v) for v in pose["eye"]]], [h], [e])
+        if change:
+            self.configure(change)   # (renders the new view)
+        elif moved:
+            self._moved()
 
     def _post_session(self, cmd: str) -> None:
         """Queue a record update: "open" (the user chose this scene) or "set" (the camera or a setting changed). The newest
@@ -1633,9 +1693,13 @@ class Session:
             return
         body = {"cmd": cmd, "client": self.SESSION_CLIENT, "scene": self.view["scan"], "variant": self.view["variant"],
                 **self._session_state()}
+        if cmd == "open" and self.asked:   # what the server loads the scene with (its variant, the robot's models)
+            body["load"] = json.loads(json.dumps(self.view, default=lambda o: np.asarray(o).tolist()))
+            body["at"] = time.time()       # asked again is another command
         with self._outbox_cv:
             if cmd == "set" and self._outbox and self._outbox["cmd"] == "open" and self._outbox["scene"] == body["scene"]:
                 body["cmd"] = "open"
+                body.update({k: self._outbox[k] for k in ("load", "at") if k in self._outbox})
             self._outbox = body
             self._outbox_cv.notify_all()
 
@@ -1658,6 +1722,9 @@ class Session:
                 if "render server 400" in str(exc):   # refused (a "set" for a scene the record does not hold): nothing to retry
                     continue
                 client = None
+                if body["cmd"] == "open" and self.asked:   # the user's choice is not lost with one connection
+                    with self._outbox_cv:
+                        self._outbox = self._outbox or body
                 time.sleep(1.0)
 
     def _watch_session(self) -> None:
@@ -1685,6 +1752,11 @@ class Session:
                     self.server_session = rec
                     self.version += 1
                     self.cv.notify_all()
+            if rec.get("load_error") and rec.get("scene") == (self.view or {}).get("scan") and self.asked:
+                with self.cv:
+                    self.asked, self.error = False, rec["load_error"]
+                    self.version += 1
+                    self.cv.notify_all()
             self._follow_server()
 
     def _follow_server(self) -> None:
@@ -1698,9 +1770,18 @@ class Session:
             self._following = True
         threading.Thread(target=self._follow_loop, name="session-follow", daemon=True).start()
 
+    def _learn_scans(self) -> None:
+        """The server's scene list again when it holds a scene this viewer has not heard of (converted or added since it started)."""
+        if self._held() <= set(self.scans):
+            return
+        client = self._session_client(10.0)
+        if client is not None:
+            self.scans.update(client.info().get("scans") or {})
+
     def _follow_loop(self) -> None:
         try:
             for _ in range(3):   # the record may move again while the scene opens
+                self._learn_scans()
                 with self.cv:
                     rec = dict(self.server_session or {})
                     scene = rec.get("scene")
@@ -1711,6 +1792,8 @@ class Session:
                     wanted = scene if scene and scene in self.scans and scene != here and rec.get("client") != self.SESSION_CLIENT \
                         and not (self.opening and not self.opening.get("error")) else None
                 if wanted is None:
+                    if here is not None and scene == here:
+                        self._apply_record(rec)
                     return
                 pose = rec.get("pose") or {}
                 self.start(wanted, pose.get("viewpoint"),

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -323,6 +324,45 @@ def _vertex_extent(scene_dir: Path, surfaces: list, lo: float, hi: float, cache:
 _EXTENTS: dict = {}   # mesh file -> the 8 corners of its vertices' box: the second map of a scene reads only what is near
 
 
+_BY_CONTENT = re.compile(r"_[0-9a-f]{20}\.ply$")   # an asset named by its content's hash: what is known of it stays true
+
+
+def _extents_file(scene_dir: Path) -> Path:
+    return scene_dir / "map" / "mesh_extents.json"
+
+
+def _load_extents(scene_dir: Path) -> int:
+    """The boxes a process before this one found (_save_extents) into _EXTENTS. Without them the first floor under a robot read every mesh of
+    the scene off its disk (GYEONGGI14_03: 7,394 files, 51 s over the network). Returns how many of this scene's are known by content."""
+    try:
+        known = json.loads(_extents_file(scene_dir).read_text())
+    except (OSError, ValueError):
+        return 0
+    for name, box in known.items():
+        file = scene_dir / name
+        if file not in _EXTENTS and _BY_CONTENT.search(name):
+            _EXTENTS[file] = None if box is None else np.array([[x, y, z] for x in box[0:2] for y in box[2:4] for z in box[4:6]])
+    return len(known)
+
+
+def _save_extents(scene_dir: Path, surfaces: list, had: int) -> None:
+    out = {}
+    for f in {s["file"] for s in surfaces if s["file"] and _BY_CONTENT.search(s["file"])}:
+        if scene_dir / f in _EXTENTS:
+            c = _EXTENTS[scene_dir / f]
+            out[f] = None if c is None else [float(v) for a in range(3) for v in (c[:, a].min(), c[:, a].max())]
+    if len(out) <= had:
+        return
+    file = _extents_file(scene_dir)
+    try:
+        file.parent.mkdir(exist_ok=True)
+        tmp = file.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(out, separators=(",", ":")))
+        tmp.replace(file)
+    except OSError:
+        pass   # a scene that cannot be written: found again next time
+
+
 def _mesh(file: Path, cache: dict):
     if file not in cache:
         try:
@@ -381,6 +421,7 @@ def build(scene_dir, floor_z: float, top: float = 1.4, cell: float = 0.05, bound
     lo, hi = float(floor_z) - below, float(floor_z) + float(top)
     spacing = cell * 0.5
     cache: dict = {}
+    had = _load_extents(scene_dir)
     if bounds is None:
         bounds = _vertex_extent(scene_dir, surfaces, lo, hi, cache)
     x0, y0, x1, y1 = (float(v) for v in bounds)
@@ -412,7 +453,7 @@ def build(scene_dir, floor_z: float, top: float = 1.4, cell: float = 0.05, bound
         return int(len(flat))
 
     for n, s in enumerate(surfaces):
-        if progress is not None and n % 200 == 0:
+        if progress is not None and n % 20 == 0:
             progress(n / max(len(surfaces), 1))
         mesh = _surface_mesh(scene_dir, s, cache, lo, hi, (x0, y0, x1, y1))
         if mesh is None:
@@ -448,6 +489,7 @@ def build(scene_dir, floor_z: float, top: float = 1.4, cell: float = 0.05, bound
                     samples += bin_points(pts, np.repeat(part_up, len(w)), mat)
         if len(cache) > 64:       # the meshes are read once each (instances aside): do not keep them all
             cache.clear()
+    _save_extents(scene_dir, surfaces, had)
     if not samples:
         raise ValueError(f"{scene_dir}: nothing between {lo:.2f} and {hi:.2f} m within the bounds")
     heights[np.isinf(heights)] = np.nan
@@ -498,11 +540,11 @@ def floor_under(gm: GroundMap, x: float, y: float, near: float | None = None) ->
     return start
 
 
-def floor_probe(scene_dir, eye, reach=(0.0, 0.0)) -> GroundMap | None:
+def floor_probe(scene_dir, eye, reach=(0.0, 0.0), progress=None) -> GroundMap | None:
     """What lies under a camera at ``eye`` (x, y, height), up to ``reach`` (dx, dy) from it, seen from its height."""
     x, y = sorted((eye[0], eye[0] + reach[0])), sorted((eye[1], eye[1] + reach[1]))
     try:
         return build(scene_dir, eye[2] - 0.05, top=0.0, cell=0.1, below=40.0,
-                     bounds=(x[0] - 1.5, y[0] - 1.5, x[1] + 1.5, y[1] + 1.5))
+                     bounds=(x[0] - 1.5, y[0] - 1.5, x[1] + 1.5, y[1] + 1.5), progress=progress)
     except ValueError:
         return None

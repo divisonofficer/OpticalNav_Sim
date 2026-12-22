@@ -1,0 +1,15 @@
+--- a/src/render/scene_optix.inl
++++ b/src/render/scene_optix.inl
+@@ -392,8 +392,11 @@
+                 if (!changed)
+                     continue;
+                 MiOptixAccelData one;
++                // Not compacted: the compacted size is read back, which waits for
++                // everything on the GPU (a flash that follows the camera made
++                // every frame wait for the one before it)
+                 build_gas(s.context, sd.blases, { sd.top_blases[k] }, one,
+-                          s.compact_accel);
++                          /* compact = */ false);
+                 if (s.accel.gas[k].buffer)
+                     jit_free(s.accel.gas[k].buffer);
+                 s.accel.gas[k] = one.gas[0];

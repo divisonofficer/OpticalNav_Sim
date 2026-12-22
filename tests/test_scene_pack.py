@@ -42,6 +42,8 @@ def make_scene(d: Path) -> None:
     write_ply(d / "assets/b.ply", quad * 0.5 + [0, 0, -2], faces, np.tile([0, 0, 1.0], (4, 1)), np.zeros((4, 2)))
     # c: a mesh placed by a to_world (left as a file)
     write_ply(d / "assets/c.ply", quad * 0.25, faces)
+    # a shapegroup's mesh, with normals of its own
+    write_ply(d / "assets/leaf.ply", quad * 0.2, faces, n)
     rng = np.random.default_rng(1)
     Image.fromarray(rng.integers(0, 255, (8, 8, 3), dtype=np.uint8)).save(d / "assets/t.png")
     (d / "base.xml").write_text(
@@ -53,6 +55,10 @@ def make_scene(d: Path) -> None:
         '    <bsdf type="diffuse">\n      <rgb name="reflectance" value="0.5 0.5 0.5" />\n    </bsdf>\n  </shape>\n'
         '  <shape type="ply" id="c">\n    <string name="filename" value="assets/c.ply" />\n'
         '    <transform name="to_world">\n      <translate value="0.6 0.6 -1" />\n    </transform>\n  </shape>\n'
+        '  <shape type="shapegroup" id="g">\n    <shape type="ply">\n      <string name="filename" value="assets/leaf.ply" />\n'
+        '      <bsdf type="diffuse" />\n    </shape>\n  </shape>\n'
+        '  <shape type="instance" id="copy">\n    <ref id="g" />\n    <transform name="to_world">\n      <translate value="-0.7 -0.7 -1.5" />\n'
+        '    </transform>\n  </shape>\n'
         '</scene>\n')
 
 
@@ -68,7 +74,7 @@ def test_packed_scene_loads_the_same(tmp_path):
     make_scene(d)
     stats = scene_pack.pack_scene(d)
     entries = scenepack.index_of(d)["entries"]
-    assert set(entries) == {"assets/a.ply", "assets/b.ply", "assets/t.png"}   # c has a to_world: left as a file
+    assert set(entries) == {"assets/a.ply", "assets/b.ply", "assets/leaf.ply", "assets/t.png"}   # c has a to_world: left as a file
     assert stats["mesh_files_skipped"] == 1
     assert entries["assets/b.ply"]["flat"] and not entries["assets/b.ply"]["uvs"]
     assert entries["assets/a.ply"]["normals"] and entries["assets/a.ply"]["uvs"]
@@ -78,13 +84,14 @@ def test_packed_scene_loads_the_same(tmp_path):
     text = (d / "base.xml").read_text()
     plain = mi.load_string(text)
     packed_text, reader = scenepack.attach(mi, d, text)
-    assert packed_text.count('type="packmesh"') == 2 and packed_text.count('type="packtex"') == 1
+    assert packed_text.count('type="packmesh"') == 3 and packed_text.count('type="packtex"') == 1
     try:
         packed = mi.load_string(packed_text)
     finally:
         scenepack.detach(reader)
 
     # the same hits: points, shading normals, UVs and the texture's value there
+    seen = set()
     for x in np.linspace(-0.9, 0.9, 7):
         for y in np.linspace(-0.9, 0.9, 7):
             ray = mi.Ray3f(mi.Point3f(x, y, 1.0), mi.Vector3f(0, 0, -1))
@@ -97,11 +104,13 @@ def test_packed_scene_loads_the_same(tmp_path):
             assert np.allclose(np.array(a.sh_frame.n), np.array(b.sh_frame.n), atol=1e-5)
             assert np.allclose(np.array(a.n), np.array(b.n), atol=1e-6)
             assert a.shape.id() == b.shape.id()
+            seen.add(a.instance is not None and a.shape.id() not in ("a", "b", "c"))
             if a.shape.id() == "a":
                 assert np.allclose(np.array(a.uv), np.array(b.uv), atol=1e-6)
                 ctx = mi.BSDFContext()
                 ea, eb = a.bsdf().eval_diffuse_reflectance(a), b.bsdf().eval_diffuse_reflectance(b)
                 assert np.allclose(np.array(ea), np.array(eb), atol=1e-6), ctx
+    assert seen == {True, False}   # the group's copy was hit too
 
 
 def test_server_packs_a_scene_its_merge_changed(tmp_path, monkeypatch):

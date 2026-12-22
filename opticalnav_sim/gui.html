@@ -237,6 +237,7 @@ main .pane.drop { outline: 2px dashed var(--accent); outline-offset: -3px; }
 .frame.placing img { cursor: copy; }
 .place-hint { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); background: rgba(14, 19, 22, .82); color: var(--ink);
   font: 12px var(--mono); padding: 5px 10px; border-radius: 6px; pointer-events: none; white-space: nowrap; }
+.session-bar[hidden] { display: none; }   /* display: flex below would show it, with what it last said */
 .session-bar { top: 44px; display: flex; gap: 10px; align-items: center; pointer-events: auto; }
 .session-bar button { font: inherit; padding: 2px 10px; cursor: pointer; }
 .place-hint.bad { color: var(--bad, #ff6b6b); }
@@ -1130,6 +1131,17 @@ function sensorWaitHtml(sn) {
   }
   lines.push(`<small>센서 크기마다(그 씬에서 처음 한 번) 커널을 컴파일하며 freeze를 기록합니다: 진행률은 컴파일 중 움직이지 않고, 이 서버의 기록은 2~10분입니다. 서버를 다시 띄우지 않는 동안 같은 크기를 다시 열면 수 초입니다 (씬을 처음 열 때는 로드·병합이 먼저)</small>`);
   return lines.join("<br>");
+}
+// placing a robot (robot_view.BUILD_STEPS): which step, how far it is, how long it has taken. The last step, the first picture, is the
+// render server's work: its own text and percent
+function robotProgressHtml() {
+  const p = R && R.progress;
+  if (!p) return "";
+  const act = p.step === p.steps && S && S.renderer && S.renderer.activity || {}, a = act.progress || {};
+  const pct = p.percent ?? a.overall ?? a.percent ?? null;
+  const server = act.what ? `<br><small>${esc(rendererText(act))}</small>` : "";
+  return `<b>단계 ${p.step}/${p.steps}</b> · ${esc(R.message || "로봇을 준비하는 중")}${pct != null ? ` · ${pct}%` : ""}<br><small>이 단계 ${Math.round(p.step_s)} s · 전체 ${Math.round(p.total_s)} s</small>${server}`
+    + (pct != null ? `<span style="display:block;height:6px;margin-top:5px;border-radius:3px;background:var(--line,#333);overflow:hidden"><span style="display:block;height:100%;width:${pct}%;background:var(--accent,#3fc9d4)"></span></span>` : "");
 }
 function rendererText(r) {
   if (!r) return "";
@@ -2537,7 +2549,7 @@ function renderRobot() {
   const raster = on && S && S.render_mode && S.render_mode === "cycles" ? "Cycles는 로봇을 그리지 않습니다 (Mitsuba, 래스터, 솔리드에서 보입니다). " : "";
   $("robot-note").classList.remove("bad");
   if (R.error) { const n = $("robot-note"); n.textContent = `로봇: ${R.error}`; n.classList.add("bad"); }
-  else { robotNote(raster + (R.message || "")); if (performance.now() < robotFail.until) $("robot-note").classList.add("bad"); }
+  else { robotNote(raster + (R.message || "")); if (R.progress && !(performance.now() < robotFail.until)) $("robot-note").innerHTML = robotProgressHtml(); if (performance.now() < robotFail.until) $("robot-note").classList.add("bad"); }
   if ($("robot-follow").checked !== (R.follow_mode === "ride")) $("robot-follow").checked = R.follow_mode === "ride";
   if ($("robot-track").checked !== (R.follow_mode === "track")) $("robot-track").checked = R.follow_mode === "track";
   const rec = R.recording || { phase: "idle" };
@@ -2566,7 +2578,7 @@ function renderRobot() {
     if (sub.kind !== "sensor" || (on && (R.sensors || []).some((x) => x.name === sub.sensor))) continue;
     $(`simg-${sub.id}`).hidden = true; $(`swait-${sub.id}`).hidden = false; sub.seq = 0;
     $(`title-${sub.id}`).textContent = sensorLabel(sub.sensor);
-    $(`swait-${sub.id}`).textContent = busy ? "로봇을 준비하는 중…" : "로봇이 없습니다. 오른쪽 로봇 탭에서 스폰하세요.";
+    $(`swait-${sub.id}`).innerHTML = busy ? robotProgressHtml() || "로봇을 준비하는 중…" : "로봇이 없습니다. 오른쪽 로봇 탭에서 스폰하세요.";
   }
   const optKey = JSON.stringify(SUBS.map((sub) => sourceOptions(sub)));   // the windows' source menus say the sensors' labels
   if (optKey !== renderRobot.optKey) { renderRobot.optKey = optKey; syncSources(); }
@@ -2579,7 +2591,7 @@ function renderRobot() {
       sensorTabs(sub, on ? sn : null);
       if (!on) {
         sub.seq = 0; img.hidden = true; wait.hidden = false; $(`title-${sub.id}`).innerHTML = "";
-        wait.textContent = busy ? "로봇을 준비하는 중…" : "로봇이 없습니다. 오른쪽 로봇 탭에서 스폰하세요.";
+        wait.innerHTML = busy ? robotProgressHtml() || "로봇을 준비하는 중…" : "로봇이 없습니다. 오른쪽 로봇 탭에서 스폰하세요.";
       }
       const cloud = on && sn.points && (sn.settings || {}).view === "cloud";   // a LiDAR's points: the page's own 3D view
       syncOverlayBar(sub, on ? sn : null);

@@ -4,7 +4,7 @@
     python3 tools/scene_pack.py --pack packs/blend-cache --scene blend_INST_PH56 [--level 3] [--remove]
 
 ``scene.pack`` + ``scene.pack.json`` go beside base.xml. A mesh is packed when every shape that names its file is a plain
-``ply`` shape without a ``to_world`` and the file holds positions, optionally normals and UVs, and triangles (a mesh with
+``ply`` shape (a shapegroup's too) without a ``to_world`` and the file holds positions, optionally normals and UVs, and triangles (a mesh with
 further vertex attributes stays a file). Left out of a packed mesh:
   * normals, when every vertex normal is its face's normal (the mesh is loaded with ``face_normals``: the same shading);
   * UVs, when no BSDF of a shape that names the file reads them (no bitmap, no image or uv in a cyclestex program).
@@ -60,7 +60,7 @@ _mi = [None]
 def read_ply_mitsuba(path: Path):
     """The same of a PLY with further vertex attributes (a movable object's ``body``, a program's colour attributes, orco / gen),
     read by Mitsuba's own loader so the attributes come out under the names and sizes its scenes see: (positions, normals |
-    None, uvs | None, faces, [(name, size, values)]); None when Mitsuba is not importable or the mesh has face attributes."""
+    None, uvs | None, faces, [(name, size, values)]); None when the mesh has face attributes, RuntimeError without Mitsuba."""
     if _mi[0] is None:
         try:
             import mitsuba as mi
@@ -69,8 +69,8 @@ def read_ply_mitsuba(path: Path):
         except Exception:  # noqa: BLE001 - these files then stay files
             _mi[0] = False
     mi = _mi[0]
-    if not mi:
-        return None
+    if not mi:   # not skipped in silence: 56 scenes packed so on 12-22 left their largest meshes (the plants) to be read one by one
+        raise RuntimeError(f"{path.name} has further vertex attributes: packing it needs Mitsuba (PYTHONPATH=<mitsuba build>/python)")
     mesh = mi.load_dict({"type": "ply", "filename": str(path)})
     params = mi.traverse(mesh)
     nv = mesh.vertex_count()
@@ -143,12 +143,12 @@ def pack_scene(scene_dir: Path, level: int = 3, remove: bool = False) -> dict:
     mesh_uv: dict[str, bool] = {}
     images: set[str] = set()
     for t in texts:
-        for m in re.finditer(r'<shape type="(\w+)"[^>]*>(.*?)\n(  |    )</shape>', t, re.S):
+        # every ply shape, a shapegroup's own too (left out until 12-22: the plants' meshes, GYEONGGI14_03's 1.6 GB in 166 files, were read one
+        # by one). A ply holds no other shape, so its body ends at the next </shape>
+        for m in re.finditer(r'<shape type="(ply)"[^>]*>(.*?)</shape>', t, re.S):
             body = m.group(2)
-            if m.group(1) in ("shapegroup",):
-                continue
             fm = re.match(r'\s*<string name="filename" value="([^"]+)" />', body)
-            if m.group(1) != "ply" or fm is None:
+            if fm is None:
                 continue
             f = fm.group(1)
             plain = '<transform name="to_world"' not in body

@@ -6449,11 +6449,18 @@ class Renderer:
                         denoised = True
                         if jai is not None and len(clean) == 2:
                             dr, mi = self.dr, self.mi
-                            tidy = lambda v: dr.clip(dr.select(dr.isnan(v), 0.0, v), 0.0, 6e4)
                             at = dr.arange(mi.UInt32, int(width) * int(height)) * 3
                             grey = sum(dr.gather(mi.Float, clean[1].array, at + k) * float(LUMA[k]) for k in range(3))
-                            got, unpack = self._jai_on_gpu().queue(jai[0], *self._jai_light(tidy(clean[0].array), tidy(grey), int(height), int(width), jai[2]), jai[1])
-                            jai_picture = (got if self.readback is None else self.readback.start(got, (dr.width(got),)), unpack)
+                            jai_picture = self._jai_queue(jai, clean[0].array, grey, int(height), int(width))
+                elif jai is not None and not denoise and mode == "rgb" and resident.rgbn and not phasor and not transient \
+                        and len(only) == 1 and hasattr(only[0][0], "array") and len(only[0][0].shape) == 3 and only[0][0].shape[2] == 4:
+                    # not denoised: the picture made of the film itself. Without this it went to the host and back, 90 ms a frame on a driving
+                    # robot (2026-12-22)
+                    dr, mi, flat, n = self.dr, self.mi, only[0][0].array, int(width) * int(height)
+                    i, light = dr.arange(mi.UInt32, n), dr.zeros(mi.Float, 3 * n)
+                    for k in range(3):
+                        dr.scatter(light, dr.gather(mi.Float, flat, i * 4 + k), i * 3 + k)
+                    jai_picture = self._jai_queue(jai, light, dr.gather(mi.Float, flat, i * 4 + 3), int(height), int(width))
                 elif DENOISE_GPU and DENOISE_GUIDES and denoise and mode == "polar" and resident.rgbn and not phasor and not transient \
                         and len(only) == 1 and len(only[0]) == 2 and hasattr(only[0][0], "array") and hasattr(resident, "guide_images") \
                         and len(only[0][0].shape) == 3 and only[0][0].shape[2] in (19, 20):
@@ -6704,6 +6711,8 @@ class Renderer:
         kernels = {"kernels": 0, "codegen_s": 0.0, "compile_s": 0.0, "gpu_s": 0.0}
         if self.kernel_history:
             history = self.dr.kernel_history()
+            if os.environ.get("OPTICALNAV_KERNEL_LOG"):   # each kernel of a frame: its type, size and GPU ms (a measurement)
+                print("[kernels] " + "  ".join(f"{str(h.get('type')).split('.')[-1]}:{h.get('size', 0)}:{h.get('execution_time', 0):.2f}" for h in history), flush=True)
             kernels = {  # milliseconds in Dr.Jit's history -> seconds
                 "kernels": len(history),
                 "codegen_s": sum(k.get("codegen_time", 0.0) for k in history) / 1000.0,
@@ -7018,6 +7027,13 @@ class Renderer:
         from .hw import optics
         radiance, nir = (optics.remap(np.ascontiguousarray(a, np.float32), *lens[:2]) for a in (radiance, nir))
         return radiance * lens[2][..., None], nir * lens[2]
+
+    def _jai_queue(self, jai: tuple, radiance, nir, h: int, w: int) -> tuple:
+        """A JAI Fusion's picture (``jai``: _jai_behind) of light on the GPU, flat arrays: (what is read back, what unpacks it)."""
+        dr = self.dr
+        tidy = lambda v: dr.clip(dr.select(dr.isnan(v), 0.0, v), 0.0, 6e4)
+        got, unpack = self._jai_on_gpu().queue(jai[0], *self._jai_light(tidy(radiance), tidy(nir), h, w, jai[2]), jai[1])
+        return (got if self.readback is None else self.readback.start(got, (dr.width(got),)), unpack)
 
     def _jai_light(self, radiance, nir, h: int, w: int, lens) -> tuple:
         return (radiance, nir, h, w) if lens is None else self._jai_on_gpu().through_lens(radiance, nir, h, w, lens)
@@ -7350,10 +7366,74 @@ class SceneNotResident(RuntimeError):
         self.scan, self.resident = scan, resident
 
 
+def sample_main_thread(period: float = 0.0005, every: float = 5.0) -> None:
+    """OPTICALNAV_SAMPLER=1: where the render thread is, sampled, into the log every few seconds: the lines of this package it stood in, by
+    their share (a measurement: where a frame's CPU goes and what waits for the GPU)."""
+    import collections
+    import sys
+    main, here = threading.main_thread().ident, str(Path(__file__).parent)
+
+    def run() -> None:
+        count, last = collections.Counter(), time.monotonic()
+        while True:
+            f, stack = sys._current_frames().get(main), []
+            while f is not None:
+                if f.f_code.co_filename.startswith(here):
+                    stack.append(f"{f.f_code.co_name}:{f.f_lineno}")
+                f = f.f_back
+            count[" < ".join(stack[:4])] += 1
+            time.sleep(period)
+            if time.monotonic() - last > every:
+                n = sum(count.values())
+                print(f"[sampler] {n} samples\n" + "\n".join(f"  {100 * c / n:5.1f} %  {k}" for k, c in count.most_common(22)), flush=True)
+                count, last = collections.Counter(), time.monotonic()
+    threading.Thread(target=run, name="sampler", daemon=True).start()
+    # a wait inside Dr.Jit holds the GIL and is not sampled: the steps of a frame, timed
+    spent, frames = collections.OrderedDict(), [0]
+
+    def timed(owner, name: str) -> None:
+        inner = getattr(owner, name)
+
+        def outer(*args, **kw):
+            t = time.perf_counter()
+            try:
+                return inner(*args, **kw)
+            finally:
+                if threading.get_ident() == main:
+                    had = spent.get(name, (0.0, 0.0))
+                    dt = 1000 * (time.perf_counter() - t)
+                    spent[name] = (had[0] + dt, max(had[1], dt))
+                    if name == "_start":
+                        frames[0] += 1
+                        if frames[0] % 50 == 0:
+                            print("[steps] ms a frame (longest): " + "  ".join(f"{k} {v / 50:.1f} ({m:.0f})" for k, (v, m) in spent.items()), flush=True)
+                            spent.clear()
+        setattr(owner, name, outer if not isinstance(owner.__dict__.get(name), staticmethod) else staticmethod(outer))
+    for owner, names in ((Resident, ("set_bodies", "set_objects", "_set_camera", "_write_assist", "_shutter_camera", "_restore_sensor", "pass_integrators",
+                                     "launch", "guide_images", "finish")),
+                         (Renderer, ("_denoise_gpu", "_jai_queue", "_jai_light", "_start", "object_shapes", "plan"))):
+        for name in names:
+            if hasattr(owner, name):
+                timed(owner, name)
+    from . import fireflies, readback
+    timed(readback.AsyncReadback, "start")
+
+
 def make_handler(renderer: Renderer, token: str | None = None, robot=None):
     """``robot``: a robot_host.RobotHost, the one robot of this server (None: no /v1/robot routes)."""
-    session = SessionRecord()   # the viewer's scene, pose and settings (session_state.py): a record, it loads and renders nothing
+    session = SessionRecord()   # the viewer's scene, pose and settings (session_state.py)
     renderer.on_scene_loaded = lambda scan, variant: session.note_loaded(scan, variant)   # the scene the server holds is the session's
+
+    def open_scene(view: dict) -> None:
+        """Load a scene a viewer opened, by rendering the view it will ask for first (so its recording is made too)."""
+        view.pop("resident_only", None)
+        if session.get()["scene"] != view["scan"]:   # another was opened meanwhile
+            return
+        try:
+            renderer.render_views([view], np.float32)
+        except Exception as exc:  # noqa: BLE001 - told through the record
+            print(f"[session] opening {view['scan']} failed: {type(exc).__name__}: {exc}", flush=True)
+            session.note_load_error(view["scan"], f"{type(exc).__name__}: {exc}")
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -7594,7 +7674,13 @@ def make_handler(renderer: Renderer, token: str | None = None, robot=None):
             if route == "/v1/session":   # {"cmd": "open" | "set" | "close", ...}: an explicit command of a viewer (never a render)
                 try:
                     body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
-                    return self._json(200, session.apply(body))
+                    if body.get("load") is not None and (body.get("cmd") != "open" or not isinstance(body["load"], dict)
+                                                         or body["load"].get("scan") != body.get("scene") or body["scene"] not in renderer.meta):
+                        raise ValueError('"load" is the view an "open" loads its own scene with')
+                    said = session.apply(body)
+                    if body.get("load") is not None:
+                        threading.Thread(target=open_scene, args=(dict(body["load"]),), name="session-open", daemon=True).start()
+                    return self._json(200, said)
                 except (SessionError, ValueError) as exc:
                     return self._json(400, {"error": str(exc)})
             if route == "/v1/lighting":  # {"scan", "scenario"}: what a lighting scenario does to that scene (lighting.py)
@@ -7902,6 +7988,8 @@ def main() -> int:
         robot = RobotHost(f"http://{host}:{args.port}", args.token, args.rig_calibration, args.robot, modes=sorted(renderer.variant_of))
     server = ThreadingHTTPServer((args.host, args.port), make_handler(renderer, args.token, robot))
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    if os.environ.get("OPTICALNAV_SAMPLER"):
+        sample_main_thread()
     print(f"[serve] http://{args.host}:{args.port}  modes={renderer.variant_of}  shared_rgb={renderer.shared_rgb}  scans={len(renderer.meta)}  "
           f"path_nocaustics={renderer.has_nocaustics}  freeze={renderer.freeze}  "
           f"kernel_history={renderer.kernel_history}  ser={renderer.ser}", flush=True)
