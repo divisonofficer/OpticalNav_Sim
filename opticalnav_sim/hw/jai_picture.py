@@ -74,5 +74,6 @@ class JaiPictures:
             if (W, H) != tuple(size):
                 pic, linear = np.rint(_resize(pic, size[0], size[1], Image.BOX)), _resize(linear, size[0], size[1], Image.BOX)
             out[name], out[name + "_linear"] = np.clip(pic, 0, 255).astype(np.uint8), np.clip(linear, 0.0, 1.0).astype(np.float32)
-            told[name] = {"exposure_ms": round(1e3 * t, 3), "gain_db": round(gain, 2)}
+            told[name] = {"exposure_ms": round(1e3 * t, 3), "gain_db": round(gain, 2),
+                          "level": sensor_model.ExposureControl().level(frame, spec, t, gain, light)}
         return {**out, "exposure": told}

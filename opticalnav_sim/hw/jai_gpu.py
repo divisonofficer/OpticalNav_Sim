@@ -53,7 +53,7 @@ def poisson(mi, mean, uniform, normal):
 class JaiGpu:
     def __init__(self, mi, wrap=None):
         """``wrap``: what to do to each frozen function (the render server's static cache)."""
-        self.mi, self.wrap, self.frozen, self.tables = mi, wrap or (lambda f: f), {}, {}
+        self.mi, self.wrap, self.frozen, self.tables, self.lenses, self.warps = mi, wrap or (lambda f: f), {}, {}, {}, {}
 
     @staticmethod
     def supports(camera) -> bool:
@@ -103,7 +103,7 @@ class JaiGpu:
                 light = dr.maximum(dr.lerp(dr.lerp(at(0, 0), at(0, 1), ax), dr.lerp(at(1, 0), at(1, 1), ax), ay), 0.0)
                 dr.eval(light)
                 t, g = self._meter(light, resp, well, target, t_lo, t_hi, g_lo, g_hi)
-                told += [t, g]
+                told += [t, g, dr.mean(dr.minimum(light * (resp * t * dr.power(10.0, g / 20.0) / well), 1.0))]   # (ExposureControl.level)
                 electrons = light * (resp * t) + dark * t
                 if noise:
                     rng = mi.PCG32(size=H * W, initstate=mi.UInt64(seed) * 2 + band)
@@ -141,7 +141,7 @@ class JaiGpu:
                 for b in range(kx):
                     s, ws = r * W + dr.gather(mi.UInt32, ix, ox * kx + b), wr * dr.gather(mi.Float, wx, ox * kx + b)
                     sums = [q + ws * dr.gather(mi.Float, p, s) for q, p in zip(sums, planes)]
-            out = dr.zeros(mi.Float, 5 * h * w + 4)
+            out = dr.zeros(mi.Float, 5 * h * w + 6)
             for k, q in enumerate(sums):
                 dr.scatter(out, dr.clip(dr.round(q), 0.0, 255.0) if k < 4 else dr.clip(q, 0.0, 1.0), j + k * h * w)
             for k, q in enumerate(told):
@@ -157,6 +157,33 @@ class JaiGpu:
             raise ValueError(f"radiance H x W x 3 and nir H x W of one render, got {radiance.shape} and {nir.shape}")
         out, unpack = self.queue(camera, mi.Float(radiance.ravel()), mi.Float(nir.ravel()), *nir.shape, seed)
         return lambda: unpack(np.array(out, dtype=np.float32))
+
+    def through_lens(self, radiance, nir, h: int, w: int, lens: tuple):
+        """Light still on the GPU (as ``queue`` takes it) as a lens images it: hw.optics.remap at ``lens`` = (map_x, map_y, falloff), H x W
+        each, times the falloff. Returns (radiance, nir, H, W)."""
+        import drjit as dr
+        mi = self.mi
+        H, W = lens[0].shape
+        key = (h, w, id(lens[0]))
+        if key not in self.lenses:
+            x, y = np.clip(lens[0], 0.0, w - 1.0), np.clip(lens[1], 0.0, h - 1.0)
+            x0, y0 = np.minimum(np.floor(x), w - 2), np.minimum(np.floor(y), h - 2)
+            if len(self.lenses) > 8:
+                self.lenses.clear()
+            self.lenses[key] = (lens, mi.UInt32((y0 * w + x0).astype(np.uint32).ravel()), *(
+                mi.Float(np.ascontiguousarray(a, np.float32).ravel()) for a in (x - x0, y - y0, lens[2])))   # (``lens`` kept: its id is the key)
+        _, at, fx, fy, fall = self.lenses[key]
+        if (h, w, H, W) not in self.warps:
+            def warp(rgb, grey, at, fx, fy, fall):
+                def pick(flat, n, c):
+                    g = lambda d: dr.gather(mi.Float, flat, (at + d) * n + c)
+                    return dr.lerp(dr.lerp(g(0), g(1), fx), dr.lerp(g(w), g(w + 1), fx), fy) * fall
+                out, j = dr.zeros(mi.Float, 3 * H * W), dr.arange(mi.UInt32, H * W)
+                for c in range(3):
+                    dr.scatter(out, pick(rgb, 3, c), j * 3 + c)
+                return out, pick(grey, 1, 0)
+            self.warps[h, w, H, W] = self.wrap(dr.freeze(warp, backend=dr.JitBackend.CUDA, auto_opaque=False))
+        return (*self.warps[h, w, H, W](radiance, nir, at, fx, fy, fall), H, W)
 
     def queue(self, camera, radiance, nir, h: int, w: int, seed: int = 0):
         """The same of light still on the GPU: ``radiance`` (h w 3) and ``nir`` (h w) flat arrays, finite and not negative. Returns (a GPU
@@ -188,5 +215,5 @@ class JaiGpu:
             p = a[:5 * h * w].reshape(5, h, w)
             t = a[5 * h * w:].astype(float)
             return {"rgb": np.ascontiguousarray(p[:3].transpose(1, 2, 0)).astype(np.uint8), "nir": p[3].astype(np.uint8), "nir_linear": p[4].copy(),
-                    "exposure": {n: {"exposure_ms": round(1e3 * t[2 * k], 3), "gain_db": round(t[2 * k + 1], 2)} for k, n in enumerate(("rgb", "nir"))}}
+                    "exposure": {n: {"exposure_ms": round(1e3 * t[3 * k], 3), "gain_db": round(t[3 * k + 1], 2), "level": float(t[3 * k + 2])} for k, n in enumerate(("rgb", "nir"))}}
         return out, unpack

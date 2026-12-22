@@ -813,6 +813,7 @@ DENOISE_GUIDES = os.environ.get("OPTICALNAV_DENOISE_GUIDES", "1") != "0"
 # A single unpolarized RGBN view denoised without leaving the GPU (Renderer._denoise_gpu): the film, its fireflies and the guides went to the
 # host and back for each band, 12.8 of a 4 spp frame's 46 ms at 512 x 384 against 3.9 on the GPU, the same pictures. 0: as before.
 DENOISE_GPU = os.environ.get("OPTICALNAV_DENOISE_GPU", "1") != "0"
+PRISM_LENSES: dict = {}   # Renderer._prism_lens: a robot camera's lens tables, by intrinsics and render size
 JAI_GPU = os.environ.get("OPTICALNAV_JAI_GPU", "1") != "0"   # a view's JAI Fusion "camera" developed on the GPU (hw.jai_gpu); 0: hw.jai_picture on the host, 300 ms
 FLIR_GPU = os.environ.get("OPTICALNAV_FLIR_GPU", "1") != "0"   # a mosaic view's polarization camera developed on the GPU (hw.flir_gpu); 0: on the host, 40 ms
 # 4 since 2026-12-21 (16 from 12-19): error times render time, GYEONGGI14_02 under four lightings and BUNDANG11_08's day and night. 16 was
@@ -834,7 +835,7 @@ SETTLE_SKYMAP = os.environ.get("OPTICALNAV_SETTLE_SKYMAP", "0") != "0"
 FREEZE_WARN_AFTER = 1 if FREEZE_DEBUG else 2   # past this many recordings Dr.Jit names the input that changed (Info)
 RECORD_BOTH_PASSES = os.environ.get("OPTICALNAV_RECORD_BOTH", "0") != "0"   # light on and off recorded together
 LOAD_PARALLEL = os.environ.get("OPTICALNAV_LOAD_PARALLEL", "0") != "0"   # see Resident: a cached render kernel
-SCENEPACK = os.environ.get("OPTICALNAV_SCENEPACK", "0") != "0"   # see Resident: a scene's files read ahead from one pack
+SCENEPACK = os.environ.get("OPTICALNAV_SCENEPACK", "1") != "0"   # see Resident: a scene's files read ahead from one pack (on by default since 12-22)
 _CYCLESTEX = re.compile(r'<texture name="([a-z_]+)" type="cyclestex">(.*?)</texture>', re.S)
 
 
@@ -3537,6 +3538,10 @@ class Resident:
         pose = (np.asarray(c2w, dtype=np.float64).tobytes(), int(width), int(height), float(hfov_deg), follow, look)
         if pose == self.pose:
             return {"traverse_s": 0.0, "update_s": 0.0}
+        # the camera's poses while the shutter is open are nothing written with the Look: left in it, every moving frame was a new Look and
+        # walked the whole scene (20 ms). The flash stands at the middle one for the whole exposure (_shutter_camera)
+        lit_from = np.asarray(look.shutter[len(look.shutter) // 2], np.float64).reshape(4, 4) if len(look.shutter) > 1 else c2w
+        look = dc_replace(look, shutter=())
         t0 = time.perf_counter()
         self.aim_emitter_weights(np.asarray(c2w, np.float64)[:3, 3])   # the lights near this camera picked more often
         origin, target, up = frames.lookat(c2w)
@@ -3580,13 +3585,13 @@ class Resident:
                 d = float(self.flash["distance_m"])
                 up = np.eye(4)
                 up[1, 3] = 3.0 if lift else 0.0
-                writes = {self.k_flash: up @ flash_matrix(c2w, size, d)}
+                writes = {self.k_flash: up @ flash_matrix(lit_from, size, d)}
                 if self.k_polarizer is not None:
                     writes[self.k_polarizer] = up @ flash_matrix(
-                        c2w, size, d + 0.01, float(self.flash.get("polarizer_angle_deg") or 0.0))
+                        lit_from, size, d + 0.01, float(self.flash.get("polarizer_angle_deg") or 0.0))
                 if follow and any(look.flash_offset):  # off the camera's axis (the viewer's rig editor), still facing its view
                     for k in writes:
-                        writes[k][:3, 3] += level_offset(c2w, look.flash_offset)
+                        writes[k][:3, 3] += level_offset(lit_from, look.flash_offset)
                 self._write_assist(p, writes)
                 self.parked = not follow
             if p is not None:
@@ -3595,6 +3600,15 @@ class Resident:
                 self._evaluate_transforms(p)
         self.fov, self.size, self.pose = float(hfov_deg), (int(width), int(height)), pose
         return {"traverse_s": t1 - t0, "update_s": t2 - t1, "scene_update_s": time.perf_counter() - t2}
+
+    def _shutter_camera(self, c2w: np.ndarray) -> None:
+        """The camera alone at one of its poses while the shutter is open (_set_camera has set the frame up). The flash stays where the middle of
+        the exposure has it, and the robot's links where the frame has them: it moves a few centimetres at most in an exposure, and writing it rebuilt the scene's top-level
+        structure, which waited for every pass on the GPU: eight poses, eight waits."""
+        origin, target, up = frames.lookat(c2w)
+        ps = self.mi.traverse(self.sensor)
+        ps["to_world"] = self.mi.ScalarTransform4f.look_at(origin=origin, target=target, up=up)
+        self._camera_only(ps)
 
     def _pixel_dirs(self, width: int, height: int, hfov_deg: float) -> None:
         """Cache the unit camera-space directions through each pixel's centre (self._depth_dirs) and their depth per
@@ -4373,7 +4387,7 @@ class Resident:
             args = self.frozen_args[key]
             n_before = getattr(self.frozen[key], "n_recordings", 0)
             if len(shutter) > 1:
-                self._set_camera(shutter[0], width, height, hfov_deg, follow, look)
+                self._shutter_camera(shutter[0])
             img = self.frozen[key](*args, dr.opaque(mi.UInt32, (int(seed) * repeats) & 0xFFFFFFFF))  # replays (the seed wraps in 32 bits: a seed of 4e9 x 64 repeats overflowed), launching the kernels
             # A moving exposure: each of its poses on its own when it has CAP_POSE_PASSES replays, else all together over 5x5
             # pixels (the poses are about 1.5 px apart: a small lamp that moves is found again next to where it was; over 3x3
@@ -4387,7 +4401,7 @@ class Resident:
                 caps[0].add(img)
             for i in range(1, repeats):  # same distribution as one render at spp x repeats
                 if len(shutter) > 1 and i % per_pose == 0:   # the camera where it is at this share of the exposure
-                    self._set_camera(shutter[i // per_pose], width, height, hfov_deg, follow, look)
+                    self._shutter_camera(shutter[i // per_pose])
                 one = self.frozen[key](*args, dr.opaque(mi.UInt32, (int(seed) * repeats + i) & 0xFFFFFFFF))
                 if caps is not None:
                     if each and i % per_pose == 0:   # the pose before is complete
@@ -4397,7 +4411,7 @@ class Resident:
                 else:
                     img = img + one
             if len(shutter) > 1:   # back where the view says it is (the guides and depth images are of that pose)
-                self._set_camera(c2w, width, height, hfov_deg, follow, look)
+                self._shutter_camera(c2w)
         finally:
             progress.FREEZE.end(False)
         n_after = getattr(self.frozen[key], "n_recordings", 0)
@@ -5321,6 +5335,17 @@ class Renderer:
                 if "nothing to do" not in said:
                     changed = True
                     print(f"[merge] {said[-400:]}", flush=True)
+            if changed and SCENEPACK and (tools / "scene_pack.py").is_file():
+                # the merge wrote new meshes into base.xml: a pack written before it holds none of them (42 scenes of
+                # blend-cache on 12-22: GYEONGGI14_03 read 277 of its 872 files one by one off the network share)
+                with ACTIVITY.doing(f"packing {scan}"):
+                    try:
+                        done = subprocess.run([sys.executable, str(tools / "scene_pack.py"), "--pack", str(self.pack_of[scan]),
+                                               "--scene", scan], capture_output=True, text=True, timeout=3600)
+                        said = (done.stdout or done.stderr or "").strip()[-400:]
+                        print(f"[pack] {said if not done.returncode else f'failed (exit {done.returncode}): {said}'}", flush=True)
+                    except subprocess.TimeoutExpired:
+                        print(f"[pack] {scan}: scene_pack.py gave no answer in an hour, its files load one by one", flush=True)
             if changed:
                 self.reload_meta(scan)
                 print(f"[merge] {scan} ready in {time.monotonic() - started:.0f} s", flush=True)
@@ -6427,7 +6452,7 @@ class Renderer:
                             tidy = lambda v: dr.clip(dr.select(dr.isnan(v), 0.0, v), 0.0, 6e4)
                             at = dr.arange(mi.UInt32, int(width) * int(height)) * 3
                             grey = sum(dr.gather(mi.Float, clean[1].array, at + k) * float(LUMA[k]) for k in range(3))
-                            got, unpack = self._jai_on_gpu().queue(jai[0], tidy(clean[0].array), tidy(grey), int(height), int(width), jai[1])
+                            got, unpack = self._jai_on_gpu().queue(jai[0], *self._jai_light(tidy(clean[0].array), tidy(grey), int(height), int(width), jai[2]), jai[1])
                             jai_picture = (got if self.readback is None else self.readback.start(got, (dr.width(got),)), unpack)
                 elif DENOISE_GPU and DENOISE_GUIDES and denoise and mode == "polar" and resident.rgbn and not phasor and not transient \
                         and len(only) == 1 and len(only[0]) == 2 and hasattr(only[0][0], "array") and hasattr(resident, "guide_images") \
@@ -6944,7 +6969,8 @@ class Renderer:
         "rgb" (uint8, gamma and black level in), "nir_camera" (uint8, the same of the near-infrared sensor), "nir_linear" (float32 0..1, before
         gamma, the black level off: for a policy that tone-maps near-infrared itself), "exposure" and "nir_exposure" ([seconds, gain dB]). The
         reply's "radiance" and "nir" stay the render's light. Options: "gamma" (0.45), "black_level" (a share of the range, 16/1023 assumed),
-        "max_exposure_s" (0.03), "max_gain_db" (24), "exposure_s" (that time, auto gain), "noise", "seed", "unit".
+        "max_exposure_s" (0.03), "max_gain_db" (24), "exposure_s" (that time, auto gain), "noise", "seed", "unit"; "exposure" and
+        "nir_exposure" ([seconds, dB]: held), "target" (the two meters'), "optics" (_prism_lens). "meter": what each channel's meter read.
         ``jai``: what develops a JaiPictures' frame (_develop_jai; None: the camera itself, on the host)."""
         if out.get("radiance") is None or out.get("nir") is None:
             raise ValueError('"camera": a JAI Fusion needs the view in "mode": "rgb" with "bands": "both"')
@@ -6954,10 +6980,54 @@ class Renderer:
         if out.get("jai") is not None:   # made behind the render already (_start)
             got = out["jai"]
         else:
-            light = (np.asarray(out["radiance"])[..., :3], np.asarray(out["nir"]), seed)
+            light = (*Renderer._prism_lit(view, cam, np.asarray(out["radiance"])[..., :3], np.asarray(out["nir"])), seed)
             got = jai(camera, *light) if jai is not None else camera(*light)
         told = {k: np.array([v["exposure_ms"] / 1e3, v["gain_db"]], np.float32) for k, v in got["exposure"].items()}
-        return {"rgb": got["rgb"], "nir_camera": got["nir"], "nir_linear": got["nir_linear"], "exposure": told["rgb"], "nir_exposure": told["nir"]}
+        return {"rgb": got["rgb"], "nir_camera": got["nir"], "nir_linear": got["nir_linear"], "exposure": told["rgb"], "nir_exposure": told["nir"],
+                "meter": np.array([got["exposure"][k].get("level", 0.0) for k in ("rgb", "nir")], np.float32)}
+
+    @staticmethod
+    def _prism_lens(view: dict, cam: dict) -> tuple | None:
+        """(map_x, map_y, falloff) of a JAI view's "optics" ({"width", "height", "fx", "fy", "cx", "cy", "dist", "falloff"}: the camera's intrinsics; the
+        view is the pinhole render that holds them, hw.optics.render_plan), or None. The picture is then the lens's, at its own size."""
+        o = cam.get("optics")
+        if not o:
+            return None
+        from .hw import config, optics, sensor
+        k = optics.Intrinsics(int(o["width"]), int(o["height"]), *(float(o[n]) for n in ("fx", "fy", "cx", "cy")), tuple(float(v) for v in o.get("dist", ())))
+        size = (int(view["width"]), int(view["height"]))
+        if not (16 <= k.width <= size[0] and 16 <= k.height <= size[1]):
+            raise ValueError('"camera": {"optics"} must be 16 pixels or more and no larger than the view')
+        falloff = float(o["falloff"]) if "falloff" in o else float(config.CAMERAS[cam["model"]]().lens.falloff)
+        key = (k, size, falloff)
+        if key not in PRISM_LENSES:
+            plan = optics.render_plan(k, canvas=size)
+            if (plan.width, plan.height) != size:
+                raise ValueError(f'"camera": {{"optics"}} needs a view of {plan.width} x {plan.height}, not {size[0]} x {size[1]}')
+            if len(PRISM_LENSES) > 8:
+                PRISM_LENSES.clear()
+            PRISM_LENSES[key] = (plan.map_x, plan.map_y, sensor.vignetting(k, falloff).astype(np.float32))
+        return PRISM_LENSES[key]
+
+    @staticmethod
+    def _prism_lit(view: dict, cam: dict, radiance, nir) -> tuple:
+        """A finished render's light as the camera's lens images it (_prism_lens), on the host."""
+        lens = Renderer._prism_lens(view, cam)
+        if lens is None:
+            return radiance, nir
+        from .hw import optics
+        radiance, nir = (optics.remap(np.ascontiguousarray(a, np.float32), *lens[:2]) for a in (radiance, nir))
+        return radiance * lens[2][..., None], nir * lens[2]
+
+    def _jai_light(self, radiance, nir, h: int, w: int, lens) -> tuple:
+        return (radiance, nir, h, w) if lens is None else self._jai_on_gpu().through_lens(radiance, nir, h, w, lens)
+
+    def develop_images(self, camera: dict, radiance: np.ndarray, nir: np.ndarray) -> dict:
+        """POST /v1/develop: a finished render (a mean of passes) through a JAI Fusion, as a view's "camera" takes its own render."""
+        if radiance.ndim != 3 or radiance.shape[2] != 3 or nir.shape != radiance.shape[:2]:
+            raise ValueError("radiance H x W x 3 and nir H x W of one render")
+        view = {"camera": camera, "width": radiance.shape[1], "height": radiance.shape[0]}
+        return self._prism_image(view, camera, {"radiance": radiance, "nir": nir}, self._develop_jai)
 
     @staticmethod
     def _prism_camera(view: dict, cam: dict) -> tuple:
@@ -6969,7 +7039,18 @@ class Renderer:
             raise ValueError('a JAI Fusion: "gamma" 0.45..1, "max_exposure_s" 0.0001..8, "max_gain_db" 0..24, "black_level" 0..0.25')
         fixed = cam.get("exposure_s")
         limits = {"exposure_limits": (float(fixed), float(fixed)) if fixed else (1.0e-4, top_s), "gain_limits": (0.0, top_db)}
-        camera = JaiPictures(cam["model"], exposure=limits, nir_exposure=limits, black_level=None if black is None else float(black), gamma=gamma,
+        both = []
+        for name in ("exposure", "nir_exposure"):   # [seconds, dB]: this frame's setting, held (a robot's own auto exposure); "target": the meter's
+            held, one = cam.get(name), dict(limits)
+            if held is not None:
+                t, g = float(held[0]), float(held[1])
+                if not 1e-5 <= t <= 8.0 or not 0.0 <= g <= 24.0:
+                    raise ValueError(f'a JAI Fusion: "{name}" [seconds 0.00001..8, dB 0..24]')
+                one = {"exposure_limits": (t, t), "gain_limits": (g, g)}
+            both.append(one)
+        if cam.get("target") is not None:
+            both[0]["target"], both[1]["target"] = (min(max(float(v), 1e-3), 1.0) for v in cam["target"])
+        camera = JaiPictures(cam["model"], exposure=both[0], nir_exposure=both[1], black_level=None if black is None else float(black), gamma=gamma,
                              noise=bool(cam.get("noise", True)), unit=int(cam.get("unit", 0)))
         return camera, int(cam.get("seed", view.get("seed", 0)))
 
@@ -7053,7 +7134,7 @@ class Renderer:
                 or float(view.get("render_scale", 1.0)) != 1.0:
             return None
         camera, seed = self._prism_camera(view, cam)
-        return (camera, seed) if JaiGpu.supports(camera) else None
+        return (camera, seed, self._prism_lens(view, cam)) if JaiGpu.supports(camera) else None
 
     # the outputs _finish handles itself (converted, left out on request, or internal); everything else passes through
     FINISHED_KEYS = frozenset({"rgb_src", "s0", "s1", "s2", "s3", "radiance", "nir", "nir_s0", "nir_s1", "nir_s2", "nir_s3",
@@ -7477,10 +7558,28 @@ def make_handler(renderer: Renderer, token: str | None = None, robot=None):
             except Exception as exc:  # noqa: BLE001 - report, keep serving
                 self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
 
+        def _develop_post(self):
+            """NPZ in (``radiance``, ``nir``, ``camera``: a view's "camera" as JSON text): Renderer.develop_images' pictures out, NPZ."""
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= MAX_DENOISE_BODY:
+                    raise ValueError(f"request body must be 1..{MAX_DENOISE_BODY} bytes")
+                npz = np.load(io.BytesIO(self.rfile.read(length)))
+                out = renderer.develop_images(json.loads(str(npz["camera"])), npz["radiance"].astype(np.float32), npz["nir"].astype(np.float32))
+                buf = io.BytesIO()
+                np.savez(buf, **out)
+                self._send(200, buf.getvalue(), "application/octet-stream", {})
+            except (KeyError, ValueError, TypeError, OSError) as exc:
+                self._json(400, {"error": f"{type(exc).__name__}: {exc}"})
+            except Exception as exc:  # noqa: BLE001 - report, keep serving
+                self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
+
         def do_POST(self):
             if not self._authorized():
                 return
             route = self.path.split("?")[0].rstrip("/")
+            if route == "/v1/develop":
+                return self._develop_post()
             if route == "/v1/denoise":
                 return self._denoise_post()
             if route.startswith("/v1/robot/") and robot is not None:

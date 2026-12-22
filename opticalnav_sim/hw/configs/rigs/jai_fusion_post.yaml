@@ -1,10 +1,10 @@
-# A JAI Fusion RGB-NIR camera (FS-3200D-10GE: a Bayer and a NIR IMX252 behind one dichroic prism and lens) on a post. One
+# A JAI Fusion RGB-NIR camera (FS-1600D-10GE, the lab's camera: a Bayer and a NIR IMX273 behind one dichroic prism and lens) on a post. One
 # render feeds both sensors; each has its own exposure, gain, auto exposure and ISP (hw/cameras.py PrismCameraSpec, the
 # numbers worked out from JAI's datasheet there). Lens: the Fujinon HF6XA-5M model until the one in use is known. Post
 # and mass: a design, not a measured rig.
 kind: rig
 label: JAI Fusion RGB-NIR
-description: 20 mm 프로파일 기둥 0.2 m, JAI FS-3200D-10GE(프리즘 RGB + NIR, 센서 2개 독립)
+description: 20 mm 프로파일 기둥 0.2 m, JAI FS-1600D-10GE(프리즘 RGB + NIR, 센서 2개 독립)
 mass: 1.1
 parts:
   - name: post
@@ -14,4 +14,4 @@ parts:
       bars: [{from: [0.0, 0.0, 0.0], to: [0.0, 0.0, 0.2]}]
       plates: [{size: [0.08, 0.08, 0.004], at: [0.0, 0.0, 0.002]}]
       points: {top: {xyz: [0.0, 0.0, 0.2]}}
-  - {name: fusion, type: camera, model: jai_fs3200d, label: JAI RGB-NIR, parent: post, link: top, mount: {xyz: [0.04, 0.0, 0.03]}}
+  - {name: fusion, type: camera, model: jai_fs1600d, params: {render_scale: 0.35556}, label: JAI RGB-NIR, parent: post, link: top, mount: {xyz: [0.04, 0.0, 0.03]}}

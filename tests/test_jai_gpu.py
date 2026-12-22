@@ -74,3 +74,78 @@ def test_poisson(mi, mean):
 def test_what_the_gpu_cannot_do_is_left_to_the_host():
     from opticalnav_sim.hw.jai_gpu import JaiGpu
     assert JaiGpu.supports(JaiPictures("jai_fs1600d")) and not JaiGpu.supports(JaiPictures("jai_fs1600d", full_sensor=False))
+
+
+def lens_view():
+    from opticalnav_sim.hw import config, optics
+    k = config.CAMERAS["jai_fs1600d"]().intrinsics(0.12)
+    plan = optics.render_plan(k)
+    return {"width": plan.width, "height": plan.height}, {"model": "jai_fs1600d", "noise": False, "optics": {
+        "width": k.width, "height": k.height, "fx": k.fx, "fy": k.fy, "cx": k.cx, "cy": k.cy, "dist": list(k.dist)}}
+
+
+def test_the_lens_on_the_gpu_is_the_hosts(mi):
+    from opticalnav_sim.hw.jai_gpu import JaiGpu
+    from opticalnav_sim.server import Renderer
+    view, cam = lens_view()
+    light = scene(0.02, 0.014, view["height"], view["width"])
+    lens, g = Renderer._prism_lens(view, cam), JaiGpu(mi)
+    host = Renderer._prism_lit(view, cam, *light)
+    for _ in range(2):   # recorded, then replayed
+        rgb, nir, h, w = g.through_lens(mi.Float(light[0].ravel()), mi.Float(light[1].ravel()), *light[1].shape, lens)
+    assert (w, h) == (cam["optics"]["width"], cam["optics"]["height"])
+    for got, want in ((np.array(rgb), host[0]), (np.array(nir), host[1])):   # (OpenCV's remap steps by 1/32 pixel)
+        assert np.abs(got - want.ravel()).mean() < 0.01 * want.mean()
+
+
+def test_a_held_exposure_and_the_meter():
+    """The setting a robot's auto exposure holds is the one used, and following the meter's level is what ExposureControl.next does."""
+    from opticalnav_sim.hw.sensor import ExposureControl
+    from opticalnav_sim.server import Renderer
+    view, cam = lens_view()
+    radiance, nir = scene(0.02, 0.014, view["height"], view["width"])
+    out = Renderer._prism_image({**view}, {**cam, "exposure": [0.002, 3.0], "nir_exposure": [0.004, 0.0]}, {"radiance": radiance, "nir": nir})
+    assert out["rgb"].shape[:2] == out["nir_camera"].shape == (cam["optics"]["height"], cam["optics"]["width"])
+    np.testing.assert_allclose(out["exposure"], [0.002, 3.0], rtol=1e-3)
+    np.testing.assert_allclose(out["nir_exposure"], [0.004, 0.0], atol=1e-6)
+    from types import SimpleNamespace
+    from opticalnav_sim.hw import config
+    spec, light, frame = config.CAMERAS["jai_fs1600d"](), np.full((8, 8), 0.05), SimpleNamespace()
+    a, b = (ExposureControl(exposure_s=0.002, gain_db=3.0) for _ in range(2))
+    used = a.next(frame, spec, light)
+    b.follow(used, b.level(frame, spec, *used, light))
+    assert (a.exposure_s, a.gain_db) == pytest.approx((b.exposure_s, b.gain_db))
+
+
+def test_the_meter_reads_the_same_on_the_gpu(mi):
+    from opticalnav_sim.hw.jai_gpu import JaiGpu
+    cam, light = JaiPictures("jai_fs1600d", noise=False), scene(0.02, 0.014)
+    gpu, host = JaiGpu(mi).start(cam, *light)(), cam(*light)
+    for band in ("rgb", "nir"):
+        assert gpu["exposure"][band]["level"] == pytest.approx(host["exposure"][band]["level"], rel=0.02)
+
+
+def test_a_robots_jai_camera_asks_for_its_picture_and_reads_it():
+    """robot_view: the "camera" it sends is one the server makes a picture of, and that picture's reading moves the auto exposure on."""
+    import threading
+    from types import SimpleNamespace
+    from opticalnav_sim.hw import config, isp, optics
+    from opticalnav_sim.robot_view import RobotSession
+    from opticalnav_sim.server import Renderer
+    spec = config.CAMERAS["jai_fs1600d"](render_scale=0.12)
+    actor, k = SimpleNamespace(name="fusion", spec=spec, state=spec.make_state()), spec.intrinsics()
+    plan = optics.render_plan(k)
+    view = {"width": plan.width, "height": plan.height, "seed": 5}
+    request = {"view": view, "intrinsics": k, "time": 0.0, "pose": np.eye(4)}
+    robot = object.__new__(RobotSession)
+    robot.lock, robot.settings = threading.RLock(), {"fusion": {"ev": 1.0}}
+    cam = robot._gpu_camera("fusion", actor, request)
+    assert cam["model"] == "jai_fs1600d" and "exposure" not in cam and cam["target"][0] == pytest.approx(0.54)
+    radiance, nir = scene(0.02, 0.014, plan.height, plan.width)
+    out = Renderer._prism_image(view, cam, {"radiance": radiance, "nir": nir})
+    reading = robot._read_gpu(actor, request, out)
+    assert reading.picture.shape == (k.height, 2 * k.width, 3) and reading.picture.dtype == np.uint8
+    held = robot._gpu_camera("fusion", actor, request)
+    assert held["exposure"][0] == pytest.approx(actor.state.exposure.exposure_s) and "nir_exposure" in held
+    spec.isp = isp.Isp(tone="reinhard")   # not the stock camera: made on the host
+    assert robot._gpu_camera("fusion", actor, request) is None

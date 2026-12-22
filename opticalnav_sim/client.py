@@ -207,6 +207,14 @@ class RenderClient:
         npz = np.load(io.BytesIO(data))
         return {k: npz[k].astype(np.float32) for k in npz.files}
 
+    def develop(self, camera: dict, radiance: np.ndarray, nir: np.ndarray) -> dict[str, np.ndarray]:
+        """A finished render's light through a JAI Fusion on the server's GPU: ``camera`` as a view's "camera"; "rgb", "nir_camera", "meter"..."""
+        buf = io.BytesIO()
+        np.savez(buf, camera=np.array(json.dumps(camera)), radiance=np.asarray(radiance, np.float32), nir=np.asarray(nir, np.float32))
+        data, _ = self._request("POST", "/v1/develop", buf.getvalue(), "application/octet-stream")
+        npz = np.load(io.BytesIO(data))
+        return {k: npz[k] for k in npz.files}
+
     def close(self) -> None:
         if self._conn is not None:
             self._conn.close()

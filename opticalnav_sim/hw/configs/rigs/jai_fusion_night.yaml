@@ -16,7 +16,8 @@ parts:
       points: {top: {xyz: [0.0, 0.0, 0.2]}}
   - name: fusion
     type: camera
-    model: jai_fs3200d
+    model: jai_fs1600d
+    params: {render_scale: 0.35556}   # 512 x 384 of the 1440 x 1080 sensor, the size the VLN cameras use
     label: JAI RGB-NIR
     parent: post
     link: top

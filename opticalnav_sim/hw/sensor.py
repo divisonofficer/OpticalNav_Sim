@@ -164,8 +164,17 @@ class ExposureControl:
         signal = light * (responsivity(spec) * exposure_s * 10.0 ** (gain_db / 20.0) / well)
         return float(np.minimum(signal, 1.0).mean())
 
+    def follow(self, used: tuple, level: float) -> None:
+        """``next``'s second half for a frame metered elsewhere (hw.jai_gpu): it was taken with ``used`` (seconds, dB) and its meter read
+        ``level``. The setting moves on; the first frame of a camera (taken settled) starts it."""
+        if self.auto:
+            self.exposure_s, self.gain_db = used if self.exposure_s is None else self._from_level(level, *used, 1.0 - self.damping)
+
     def _towards(self, frame, spec, exposure_s: float, gain_db: float, share: float, light) -> tuple[float, float]:
-        level = max(self.level(frame, spec, exposure_s, gain_db, light), 1e-9)
+        return self._from_level(self.level(frame, spec, exposure_s, gain_db, light), exposure_s, gain_db, share)
+
+    def _from_level(self, level: float, exposure_s: float, gain_db: float, share: float) -> tuple[float, float]:
+        level = max(level, 1e-9)
         total = exposure_s * 10.0 ** (gain_db / 20.0) * (self.target / level) ** share   # time x gain: the sensitivity
         low_gain = 10.0 ** (self.gain_limits[0] / 20.0)
         t = float(np.clip(total / low_gain, *self.exposure_limits))

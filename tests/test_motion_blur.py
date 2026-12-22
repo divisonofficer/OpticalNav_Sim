@@ -64,3 +64,31 @@ def test_short_exposure_or_blur_off_is_a_still_frame():
     w2.shutter_path(cam2, VIEW)
     w2.time, cam2.m = 0.1, yaw(10.0)
     assert w2.shutter_path(cam2, VIEW) is None
+
+
+def test_only_the_camera_moves_while_the_shutter_is_open():
+    """The flash is written once, at the exposure's middle pose (writing it at every pose waited for the GPU each time), and the poses are no
+    part of the Look: a new exposure is not a new Look (which walks the whole scene)."""
+    import types
+    import numpy as np
+    from opticalnav_sim import server
+    wrote, looks = [], []
+    r = object.__new__(server.Resident)
+
+    class Params(dict):
+        def update(self, *a):
+            pass
+    T = types.SimpleNamespace(look_at=staticmethod(lambda **k: k))
+    r.mi = types.SimpleNamespace(ScalarTransform4f=T, traverse=lambda o: looks.append(o) or Params(), ScalarVector2u=lambda *a: a)
+    r.mode, r.pose, r.fov, r.ks_size, r.sensor, r.scene, r.parked = "polar", "earlier", 60.0, None, "sensor", "scene", False
+    r.k_flash, r.k_polarizer, r.band_keys, r.look = "flash.to_world", None, True, server.Look()
+    r.flash = {"size_world": (0.1, 0.1), "distance_m": 0.2}
+    r.aim_emitter_weights, r._camera_only = lambda eye: None, lambda ps: None
+    r._write_assist = lambda p, w: wrote.append(w["flash.to_world"])
+    pose = lambda x: np.array([[1, 0, 0, x], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]], float)
+    look = server.Look(shutter=tuple(tuple(pose(x).ravel()) for x in (0.0, 1.0, 2.0, 3.0)))
+    r._set_camera(pose(3.0), 64, 48, 60.0, True, look)
+    assert "scene" not in looks and len(wrote) == 1
+    np.testing.assert_allclose(wrote[0], server.flash_matrix(pose(2.0), [0.1, 0.1], 0.2))
+    r._shutter_camera(pose(0.0))
+    assert len(wrote) == 1

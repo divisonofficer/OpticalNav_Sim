@@ -57,8 +57,8 @@ PUSH_LAG_M = 0.05            # the robot's body in the physics this far behind i
 # sensor model adds the real noise afterwards, and a moving robot's 16 spp frames were shown as raw path-tracing noise.
 SENSOR_DENOISE_MIN_SPP = int(os.environ.get("OPTICALNAV_SENSOR_DENOISE_MIN_SPP", "16"))
 MEASURE_WORKERS = max(1, int(os.environ.get("OPTICALNAV_ROBOT_MEASURE_WORKERS", "6")))
-# measurements of one sensor under way at once while the robot moves: the next frame's render would overlap this one's
-# reading (a camera's sensor model and ISP, 60-75 ms, after a ~100 ms round trip). At 2 the render requests of a camera
+# renders of one sensor under way at once while the robot moves (the reading of the frame before runs beside them, see
+# _measure). At 2 the render requests of a camera
 # stopped being answered within a minute (2026-11-30, PH71; cause not found yet): 1 until it is
 SENSOR_PIPELINE = max(1, int(os.environ.get("OPTICALNAV_SENSOR_PIPELINE", "1")))
 DEFAULT_CONFIG = "ranger_mini"
@@ -852,9 +852,10 @@ class RobotSession:
         return self._read(name, actor, request, outs, isp), shown, look
 
     def _render(self, name: str, settled: bool, spp: int, template: dict | None, before=None, client=None, passes: int = 8,
-                abort=None, denoise: bool = True, progress=None):
+                abort=None, denoise: bool = True, progress=None, behind: bool = False):
         """sense's first half: the render server's answer, ``(actor, request, outs, spp shown, look)`` or None (also when
-        ``abort()`` stopped a clean render). ``denoise`` False: never denoised (the camera's own switch)."""
+        ``abort()`` stopped a clean render). ``denoise`` False: never denoised (the camera's own switch). ``behind``: a moving JAI
+        Fusion's picture comes with its render (_gpu_camera), for _read_gpu."""
         with self.lock:   # the poses of this moment
             world, actor = self.world, self.sensors[name]
             spec = actor.spec
@@ -875,6 +876,9 @@ class RobotSession:
         if before is not None and not before(look):
             return None
         client = client or world.client
+        camera = self._gpu_camera(name, actor, request) if behind and not (spec.accumulates and settled) and views[0]["mode"] == "rgb" else None
+        if camera is not None:   # its picture made on the GPU, behind the render
+            views = [dict(v, camera=camera) for v in views]
         if spec.accumulates and settled:
             # a one-view camera shows its picture growing (progress: actor, request, outs, spp, look)
             grow = (lambda out, n: progress(actor, request, [out], n, look)) if progress is not None and len(views) == 1 else None
@@ -901,6 +905,44 @@ class RobotSession:
         if pool is not None:   # the sensor's noise and the ISP in a worker process, off the viewer's GIL (hw.offload)
             return spec.read(self.world, actor, request, outs, develop=pool.develop)
         return spec.read(self.world, actor, request, outs)
+
+    def _gpu_camera(self, name: str, actor, request: dict) -> dict | None:
+        """The view's "camera" with which the render server makes this sensor's picture on the GPU (a JAI Fusion as its model has it): the
+        lens, the noise, the ISP, at the setting the camera's auto exposure holds now. None: _read makes it, on the host (200 ms)."""
+        from .hw import config
+        spec = actor.spec
+        for model in ("jai_fs1600d", "jai_fs3200d"):
+            stock = config.CAMERAS[model]()
+            if all(repr(getattr(spec, f, None)) == repr(getattr(stock, f)) for f in ("model", "sensor", "nir_sensor", "lens", "isp", "nir_isp")):   # (an Isp holds arrays: no ==)
+                break
+        else:
+            return None
+        self._apply_exposure(name, actor)
+        k, controls = request["intrinsics"], (actor.state.exposure, actor.state.exposure_nir)
+        out = {"model": model, "seed": int(request["view"].get("seed", 0)), "target": [float(c.target) for c in controls],
+               "max_exposure_s": float(controls[0].exposure_limits[1]), "max_gain_db": float(controls[0].gain_limits[1]),
+               "optics": {"width": k.width, "height": k.height, "fx": k.fx, "fy": k.fy, "cx": k.cx, "cy": k.cy,
+                          "dist": [float(v) for v in k.dist], "falloff": float(spec.lens.falloff)}}
+        for field, c in zip(("exposure", "nir_exposure"), controls):
+            if not c.auto and c.exposure_s is None:
+                c.exposure_s = 0.005
+            if c.exposure_s is not None:   # (None: the first frame, taken settled)
+                out[field] = [float(c.exposure_s), float(c.gain_db)]
+        return out
+
+    @staticmethod
+    def _read_gpu(actor, request: dict, out: dict):
+        """The Reading of a picture the render server made (_gpu_camera); the auto exposure moves on by what its meters read."""
+        from .hw.sensing import Reading
+        spec, told = actor.spec, []
+        for c, field, level in zip((actor.state.exposure, actor.state.exposure_nir), ("exposure", "nir_exposure"), out["meter"]):
+            t, g = (float(v) for v in out[field])
+            c.follow((t, g), float(level))
+            told.append(f"{t * 1e3:.2f} ms +{g:.1f} dB")
+        colour, grey = np.asarray(out["rgb"]), np.asarray(out["nir_camera"])
+        picture = np.concatenate([colour, np.repeat(grey[..., None], 3, axis=2)], axis=1)
+        return Reading(actor.name, spec.modality, request["time"], request["pose"], {"picture_nir": grey}, picture,
+                       {"model": spec.model, "size": f"{colour.shape[1]}x{colour.shape[0]} x2", "exposure": f"RGB {told[0]}, NIR {told[1]}"})
 
     def picture_without_isp(self, name: str, actor, request: dict, out: dict):
         """A camera's render with its lens's distortion and a display tone alone: no exposure, noise, mosaic or ISP (a
@@ -984,11 +1026,12 @@ class RobotSession:
 
         Each sensor's measurement (its render, then its reading: the sensor model and ISP, 25 to 90 ms a camera at
         preview sizes) runs on a worker of its own, so the sensors' renders are on the render server side by side (it
-        overlaps one's readback and the other's tracing) and a reading never holds up another sensor's render. A sensor
-        has at most one measurement under way: its frames stay in order and its auto exposure sees them one by one.
+        overlaps one's readback and the other's tracing) and a reading never holds up another sensor's render. A moving
+        sensor's next render starts when this one's is back, beside its reading: one render and one reading of a sensor
+        at a time, so its frames stay in order and its auto exposure sees them one by one.
         Done one after another on this thread, two cameras made ~4 frames a second each while turning; see README."""
-        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor
-        from concurrent.futures import wait as wait_any
+        from concurrent.futures import ThreadPoolExecutor
+        wake = threading.Event()   # a render came back or a measurement ended
         pool = ThreadPoolExecutor(MEASURE_WORKERS, thread_name_prefix="robot-measure" if lit else "robot-measure-geometry")
         local = threading.local()
         under_way: dict = {}   # sensor name -> the futures of its measurements (SENSOR_PIPELINE while moving)
@@ -1014,14 +1057,13 @@ class RobotSession:
                     if not under_way[n]:
                         under_way.pop(n)
                 # standing still a camera makes one clean picture at a time (its passes); moving, frames overlap
-                depth = SENSOR_PIPELINE if time.monotonic() - self.moved_at < 0.6 else 1
-                free = [n for n in order if len(under_way.get(n, ())) < depth]
+                moving = time.monotonic() - self.moved_at < 0.6
+                free = [n for n in order if len(under_way.get(n, ())) < (SENSOR_PIPELINE + 1 if moving else 1)
+                        and sum(not f.rendered.is_set() for f in under_way.get(n, ())) < SENSOR_PIPELINE]
                 busy = sum(len(v) for v in under_way.values())
                 if not free or busy >= MEASURE_WORKERS:
-                    if under_way:
-                        wait_any([f for v in under_way.values() for f in v], timeout=0.1, return_when=FIRST_COMPLETED)
-                    else:
-                        time.sleep(0.05)
+                    wake.wait(0.1 if under_way else 0.05)
+                    wake.clear()
                     continue
                 name = free[turn % len(free)]
                 turn += 1
@@ -1033,13 +1075,15 @@ class RobotSession:
                 if spec.rate_hz and time.monotonic() - started < 1.0 / spec.rate_hz:   # not due yet
                     time.sleep(0.01 / len(free))
                     continue
-                fut = pool.submit(lambda n=name: self._measure_one(run, n, client()))
-                fut.started = time.monotonic()
+                back, at = threading.Event(), time.monotonic()
+                fut = pool.submit(lambda n=name, b=back: self._measure_one(run, n, client(), lambda: (b.set(), wake.set())))
+                fut.started, fut.rendered = at, back
+                fut.add_done_callback(lambda _, b=back: (b.set(), wake.set()))
                 under_way.setdefault(name, []).append(fut)
         finally:
             pool.shutdown(wait=False)
 
-    def _measure_one(self, run: int, name: str, client) -> None:
+    def _measure_one(self, run: int, name: str, client, rendered=None) -> None:
         """A worker of _measure: one measurement of a sensor, then it is the sensor's frame."""
         template = self.view_source() if self.view_source is not None else None
         # standing still for a while: more samples, once per camera (a clean image to look at); moving: few
@@ -1075,7 +1119,15 @@ class RobotSession:
             def _show(actor, request, outs, shown_spp, look, still=False):
                 t1 = time.monotonic()
                 server = dict(getattr(used, "last_timing", {}) or {})
-                reading = self._read(name, actor, request, outs, own.get("isp") is not False)
+                reading, out = None, outs[0] if outs and own.get("isp") is not False else {}
+                light, grey = out.get("radiance", out.get("s0")), out.get("nir", out.get("nir_s0"))   # (nir_s0: rendered polarized)
+                if "meter" not in out and light is not None and grey is not None and hasattr(used, "develop"):
+                    camera = self._gpu_camera(name, actor, request)   # a mean of passes: through the same camera, once
+                    out = out if camera is None else used.develop(camera, light, grey)
+                if "meter" in out:
+                    reading = self._read_gpu(actor, request, out)
+                else:
+                    reading = self._read(name, actor, request, outs, own.get("isp") is not False)
                 jpeg = _jpeg(reading.picture)
                 lidar = isinstance(reading.data, dict) and "points" in reading.data
                 cloud = _cloud_bytes(reading.data) if lidar else None
@@ -1103,7 +1155,9 @@ class RobotSession:
             got = self._render(name, settled, spp, template, lambda look: not (
                 settled and have.get("still") and have.get("look") == look and have.get("pose_seq") == seq_at), client, passes,
                 abort=lambda: self.pose_seq != seq_at,   # moved on: a moving frame now, not the rest of this clean one
-                denoise=own.get("denoise") is not False, progress=show)
+                denoise=own.get("denoise") is not False, progress=show, behind=own.get("isp") is not False)
+            if rendered is not None:
+                rendered()   # the next frame's render may start: this one's reading is this thread's alone
             if got is None:
                 time.sleep(0.03)
                 return

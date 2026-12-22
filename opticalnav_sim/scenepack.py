@@ -171,7 +171,10 @@ def _register(mi) -> None:
         p.set_id(props.id())
         if e.get("flat"):   # stored without normals: every vertex normal was its face's
             p["face_normals"] = True
-        mesh = mi.Mesh(props.id() or key, int(e["vertices"]), int(e["faces"]), p, a["normals"] is not None, a["uvs"] is not None)
+        # a PLY without normals (and not flat) gets smooth ones from Mitsuba's loader: made here the same way below
+        smooth = a["normals"] is None and not e.get("flat") and not bool(p.get("face_normals", False))
+        mesh = mi.Mesh(props.id() or key, int(e["vertices"]), int(e["faces"]), p, a["normals"] is not None or smooth,
+                       a["uvs"] is not None)
         for name, width, _ in a["attrs"]:   # made at their size, filled below with the other buffers
             mesh.add_attribute(name, width, [0.0] * (int(e["vertices"]) * width))
         q = mi.traverse(mesh)
@@ -184,6 +187,8 @@ def _register(mi) -> None:
         if a["uvs"] is not None:
             q["vertex_texcoords"] = a["uvs"]
         q.update()
+        if smooth:
+            mesh.recompute_vertex_normals()
         return mesh
 
     def packtex(props):
