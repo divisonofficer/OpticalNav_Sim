@@ -83,7 +83,7 @@ def test_only_the_camera_moves_while_the_shutter_is_open():
     r.mode, r.pose, r.fov, r.ks_size, r.sensor, r.scene, r.parked = "polar", "earlier", 60.0, None, "sensor", "scene", False
     r.k_flash, r.k_polarizer, r.band_keys, r.look = "flash.to_world", None, True, server.Look()
     r.flash = {"size_world": (0.1, 0.1), "distance_m": 0.2}
-    r.aim_emitter_weights, r._camera_only = lambda eye: None, lambda ps: None
+    r.aim_emitter_weights, r._camera_only = lambda eye: None, lambda ps, camera: None
     r._write_assist = lambda p, w: wrote.append(w["flash.to_world"])
     pose = lambda x: np.array([[1, 0, 0, x], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]], float)
     look = server.Look(shutter=tuple(tuple(pose(x).ravel()) for x in (0.0, 1.0, 2.0, 3.0)))

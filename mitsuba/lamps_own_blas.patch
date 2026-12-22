@@ -1,0 +1,22 @@
+--- a/src/render/scene_ir.cpp
++++ b/src/render/scene_ir.cpp
+@@ -51,7 +51,8 @@
+     // shapes to the leading BLASes, Instances to the flattening pass below.
+     // A shape that follows the camera (opticalnav's flash, "camera_assist*") gets
+     // BLASes of its own: in the scene's mesh BLAS, every move rebuilt all of it
+-    // (28 ms a frame for 26 M triangles).
++    // (28 ms a frame for 26 M triangles). So does a robot's lamp (its links are
++    // instances, the lamp's rectangle is not): 10 ms a frame of a driving robot.
+     std::vector<ShapeIR> top_noninst, top_moving, inst_shapes;
+     top_noninst.reserve(shapes.size());
+     inst_shapes.reserve(shapes.size());
+@@ -63,7 +64,8 @@
+         g.data_slot = slot++;
+         if (g.kind == ShapeIR::Kind::Instance)
+             inst_shapes.push_back(std::move(g));
+-        else if (shapes[i]->id().rfind("camera_assist", 0) == 0)
++        else if (shapes[i]->id().rfind("camera_assist", 0) == 0 ||
++                 shapes[i]->id().rfind("body_", 0) == 0)
+             top_moving.push_back(std::move(g));
+         else
+             top_noninst.push_back(std::move(g));

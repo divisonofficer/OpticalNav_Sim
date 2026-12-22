@@ -797,6 +797,15 @@ TEMPORAL_STREAMS = 8
 # Off by default: the albedo table compiles every BSDF of the scene once more, on the first load (liquorS, cold kernel
 # cache: first view 480 s with it, 211 s without; a 640 x 480 view then 2.3 s against 2.6 s). OPTICALNAV_FAR_ALBEDO=1.
 FAR_ALBEDO = os.environ.get("OPTICALNAV_FAR_ALBEDO", "0") != "0"
+# Paths that end at a table of the lights' light (path_nocaustics light_cache, lightcache.py; needs FAR_ALBEDO): a view's
+# "light_cache": N ends each path at the first rough surface after N rough bounces. Approximate, for a camera that drives: off unless a
+# view asks. Built into the unpolarized (mode rgb) integrators alone.
+LIGHT_CACHE = FAR_ALBEDO and os.environ.get("OPTICALNAV_LIGHT_CACHE", "1") != "0"
+# A moving camera's exposure in one render, each ray at a moment of its own (path_nocaustics camera_move), where it took one render per pose:
+# a robot's frame of 2 x 8 spp cost 7 ms of the CPU and 7 of the GPU more than 1 x 16 (GYEONGGI14_03). Unpolarized frames without the pass cap
+# (a denoised picture has none); the others keep their poses. 0: poses everywhere.
+CAMERA_MOVE = os.environ.get("OPTICALNAV_CAMERA_MOVE", "1") != "0"
+NO_MOVE = (0.0,) * 15
 FAR_ALBEDO_M = tuple(float(v) for v in os.environ.get("OPTICALNAV_FAR_ALBEDO_M", "1,10").split(","))
 # a scene of more triangles than this records passes of 16 samples whatever --freeze-spp says (Renderer.scene_freeze_spp)
 # (a coarse guard: triangles say little about memory, GYEONGGI14_02's 27.8 M took 10 GB less than PH66's 30.5 M); what decides
@@ -2558,6 +2567,7 @@ class Look:
     glass_nee: bool = True           # light samples through thin glass (GLASS_NEE): off for this view when False
     secondary_lod: bool = True       # fewer noise octaves after the first vertex (SECONDARY_LOD): exact when False
     far_albedo: bool = True          # far surfaces' indirect light by albedo (FAR_ALBEDO): exact when False
+    light_cache: int = 0             # a path ends at a table of the lights' light after this many rough bounces (LIGHT_CACHE); 0: traced on
     far_albedo_m: tuple = ()         # its band (near, far) in metres; () the server's FAR_ALBEDO_M
     light_scale: tuple = ()          # ((light id, factor), ...): single lights dimmed, brightened or off (0), e.g. clicked
     sun: float = 1.0                 # the scene's sun lamps (directional emitters) times this: 0 at night (lighting scenarios)
@@ -2875,6 +2885,23 @@ def integrator_spec(xml: Path) -> dict:
     axis = re.search(r'name="reference_axis" x="([-\d.e]+)" y="([-\d.e]+)" z="([-\d.e]+)"', head)
     return {"max_depth": int(depth.group(1)) if depth else 6,
             "reference_axis": tuple(float(a) for a in axis.groups()) if axis else None}
+
+
+def camera_move(c2w, poses: list):
+    """path_nocaustics' ``rt_move`` for a camera at ``c2w`` whose exposure had ``poses`` (the middles of equal shares of it, in time order;
+    camera_to_world): the camera's centre, its place and turn at the opening relative to ``c2w``, and how both went on until the closing,
+    at an even pace. None when the poses are not on such a path (over 5 mm or a milliradian off: half a pixel) or turn over 0.2 rad."""
+    from scipy.spatial.transform import Rotation
+    c2w, n = np.asarray(c2w, np.float64).reshape(4, 4), len(poses)
+    x = np.array([np.concatenate([m[:3, 3] - c2w[:3, 3], Rotation.from_matrix(m[:3, :3] @ c2w[:3, :3].T).as_rotvec()])
+                  for m in (np.asarray(p, np.float64).reshape(4, 4) for p in poses)])
+    at = (np.arange(n) + 0.5) / n
+    slope = (x[-1] - x[0]) / (at[-1] - at[0])
+    start = x.mean(0) - 0.5 * slope
+    off = np.abs(x - (start + at[:, None] * slope)).max(0)
+    if off[:3].max() > 5e-3 or off[3:].max() > 1e-3 or max(np.linalg.norm(start[3:]), np.linalg.norm((start + slope)[3:])) > 0.2:
+        return None
+    return tuple(float(v) for v in np.concatenate([c2w[:3, 3], start[:3], slope[:3], start[3:], slope[3:]]))
 
 
 class Resident:
@@ -3273,6 +3300,10 @@ class Resident:
             values["rt_far_on"] = int(bool(getattr(self, "far_albedo", True)))
             values["rt_far_near"] = float(near)
             values["rt_far_far"] = float(max(far, near + 1e-3))
+        cached = LIGHT_CACHE and not phasor and self.unpolarized and self.rgbn and name in ("split", "passive", "own")
+        if cached:
+            values["rt_cache"] = int(getattr(self, "light_cache_n", 0))
+        moves = self._moves_in_one(name)
         it = self.integrators.get(key)
         if it is None:
             inner = {"type": "path_nocaustics", "runtime_settings": True, "max_depth": spec["max_depth"],
@@ -3288,6 +3319,10 @@ class Resident:
                 inner["secondary_lod"] = True
             if FAR_ALBEDO and not phasor:
                 inner["far_albedo"] = True
+            if cached:
+                inner["light_cache"] = True
+            if moves:
+                inner["camera_move"] = True
             if phasor:
                 inner["phasor_freqs"] = ",".join(repr(float(f)) for f in phasor)
                 inner["phasor_lane"] = 3 if self.rgbn else -1
@@ -3329,6 +3364,8 @@ class Resident:
                 ka = next(k for k in pa.keys() if k.endswith("albedo_tab"))
                 pa[ka] = self._albedo
                 pa.update()
+            if cached:
+                self._give_light_cache(it)
             if self.hidden or Resident.shadow_rays:
                 self._give_hidden_tab(it, self.hidden,
                                       HIDDEN_SPEC_PREFIX if self.hidden == HIDDEN_LIGHT_PREFIX and Resident.hidden_specular else "")
@@ -3341,7 +3378,104 @@ class Resident:
                     p[k] = dr.opaque(mi.Float if short in ("rt_sky_nir", "rt_far_near", "rt_far_far", "rt_portal", "rt_gate_lo", "rt_gate_hi", "rt_clamp_indirect", "rt_glass_split") else mi.UInt32, values[short])
             p.update()
             self._runtime_written[key] = dict(values)
+        move = tuple(getattr(self, "camera_move", NO_MOVE))
+        written = self.__dict__.setdefault("_move_written", {})
+        if moves and written.get(key, NO_MOVE) != move:
+            # no update(): the integrator's parameters_changed reads its light grid's box back from the GPU, which waits for every frame
+            # still on it (14 to 29 ms of a turning robot's frame); it has nothing to do with this input
+            p = mi.traverse(it)
+            p[next(k for k in p.keys() if k.endswith("rt_move"))] = mi.Float(np.array(move, np.float32))
+            written[key] = move
         return it
+
+    def _moves_in_one(self, name: str) -> bool:
+        """Whether this pass's integrator can blur a moving camera in one render (CAMERA_MOVE)."""
+        return CAMERA_MOVE and RUNTIME_SETTINGS and self.unpolarized and self.rgbn and name in ("split", "passive", "own", "flash") \
+            and not getattr(self, "phasor", ())
+
+    def _light_cache(self):
+        """The scene's LightCache, made at first use (its table empty until _fill_light_cache)."""
+        if getattr(self, "light_cache", None) is None:
+            from .lightcache import LightCache
+            bb = self.scene.bbox()
+            lo, hi = np.array(bb.min, np.float64).ravel(), np.array(bb.max, np.float64).ravel()
+            if self.light_grid:   # around the lights, not a ground plane's kilometre
+                m = np.array(self.light_grid["grid_meta"], np.float64)
+                lo, hi = m[:3], m[:3] + m[3] * m[4:7]
+            if getattr(self, "_albedo", None) is None:
+                self._albedo = self.mi.Float(self._albedo_cached().ravel())
+            self.light_cache = LightCache(self.mi, self.scene, lo, hi, self._albedo, avoid=(ASSIST_PREFIX, body_models.BODY_PREFIX))
+        return self.light_cache
+
+    def _give_light_cache(self, integrator) -> None:
+        cache = self._light_cache()
+        p = self.mi.traverse(integrator)
+        keys = {k.rsplit(".", 1)[-1]: k for k in p.keys()}
+        if "cache_tab" not in keys:
+            raise RuntimeError("OPTICALNAV_LIGHT_CACHE=1, but this Mitsuba build's path_nocaustics has no light cache "
+                               "(mitsuba/path_nocaustics.cpp, build it again)")
+        p[keys["cache_meta"]], p[keys["cache_tab"]] = cache.meta, cache.tab
+        p.update()
+
+    def _fill_light_cache(self, look: Look, sky) -> None:
+        """The light cache for this look's lights, when they are not the ones it was filled for: from the same random numbers each
+        time, so a picture does not depend on what was shown before."""
+        cache = self._light_cache()
+        key = (dc_replace(look, flash_rgb=False, flash_nir=False, flash_scale=1.0, flash_pdf=0.0, flash_offset=(), max_depth=0, rr_depth=0,
+                                   caustics=False, split=False, ris=0, glass_split=0.0, cap_passes=False, secondary_lod=True, light_cache=0,
+                                   far_albedo=True, far_albedo_m=(), max_radiance=0.0, gate=(), phasor=(), portal=0.0, shutter=(), blurs=False), sky)
+        if cache.key == key:
+            return
+        mi = self.mi
+        if getattr(self, "_cache_filler", None) is None:
+            inner = {"type": "path_nocaustics", "runtime_settings": True, "max_depth": 10, "rr_depth": 2, "caustics": False, "unpolarized": True,
+                     "far_albedo": True, "light_cache": True, "cache_fill": True, "assist": ASSIST_PREFIX, "assist_mode": "exclude"}
+            if RIS_CANDIDATES:
+                inner["ris"] = RIS_CANDIDATES
+            if SECONDARY_LOD:
+                inner["secondary_lod"] = True
+            if self.hidden:
+                inner["hidden"] = self.hidden
+                if self.hidden == HIDDEN_LIGHT_PREFIX and Resident.hidden_specular:
+                    inner["hidden_specular"] = HIDDEN_SPEC_PREFIX
+            if Resident.shadow_rays:
+                inner.update(shadow_loop=True, shadow_pass=SHADOW_PASS_PREFIX, hidden_shadow=HIDDEN_SHADOW_PREFIX)
+            it = mi.load_dict(inner)
+            self._give_light_grid(it)
+            if getattr(self, "_albedo", None) is None:
+                self._albedo = mi.Float(self._albedo_cached().ravel())
+            p = mi.traverse(it)
+            p["albedo_tab"], p["rt_far_near"], p["rt_far_far"] = self._albedo, mi.Float(0.0), mi.Float(0.001)
+            p.update()
+            if self.hidden or Resident.shadow_rays:
+                self._give_hidden_tab(it, self.hidden,
+                                      HIDDEN_SPEC_PREFIX if self.hidden == HIDDEN_LIGHT_PREFIX and Resident.hidden_specular else "")
+            self._cache_filler = it
+        it = self._cache_filler
+        self._give_light_grid(it)   # its light weights as they are now
+        p = mi.traverse(it)
+        p["rt_sky_nir"] = mi.Float(float(1.0 if sky is None else sky))
+        p.update()
+        # without the robot: its lamps' light would stay in the table where they were at this moment (a wall 35 % too bright after half a
+        # turn). A lamp of its own still lights what a path meets before it ends at the table.
+        there = {sid: np.frombuffer(m, np.float64).reshape(4, 4).copy() for sid, m in self.body_pose.items()}
+        if there:
+            self.park_bodies()
+        try:
+            seconds = cache.fill(it)
+        finally:
+            if there:
+                self.set_bodies(there)
+        cache.key = key
+        for name, integrator in self.integrators.items():
+            if any(k.rsplit(".", 1)[-1] == "cache_tab" for k in mi.traverse(integrator).keys()):
+                self._give_light_cache(integrator)
+        print(f"[resident] light cache: {self.sides_text(cache)} filled in {1000 * seconds:.0f} ms", flush=True)
+
+    @staticmethod
+    def sides_text(cache) -> str:
+        return (f"{' x '.join(str(int(v)) for v in cache.dims)} cells of {cache.cell:.2f} m ({cache.sides * 16 / 2**20:.1f} MB), "
+                f"{cache.samples} samples, {100 * cache.known:.0f} % of the cells met")
 
     def _albedo_cached(self) -> np.ndarray:
         """albedo_table (see ``_albedo_table_cached``), its NIR lane scaled by OPTICALNAV_FAR_N_GAIN (an experiment, default 1)."""
@@ -3566,7 +3700,7 @@ class Resident:
             # (field::operator=, dr::slice): it waited for every pass still on the GPU, so a frame's camera write
             # never overlapped the previous frame's rendering (GPU 61 ms + CPU 58 ms per 16 spp pass, in series).
             # Rays are made from the value alone (sample_ray), so the image is the same (5e-4 on a test scene).
-            self._camera_only(ps)
+            self._camera_only(ps, camera)
         t2 = time.perf_counter()
         if not (not follow and self.parked and look == self.look):
             # a Look change writes through the whole scene's parameters; a frame that only moves the flash
@@ -3598,6 +3732,7 @@ class Resident:
                 self._write_look(p, look)
                 p.update()
                 self._evaluate_transforms(p)
+        self.settle_scene()   # links moved, and no flash written above
         self.fov, self.size, self.pose = float(hfov_deg), (int(width), int(height)), pose
         return {"traverse_s": t1 - t0, "update_s": t2 - t1, "scene_update_s": time.perf_counter() - t2}
 
@@ -3607,8 +3742,9 @@ class Resident:
         structure, which waited for every pass on the GPU: eight poses, eight waits."""
         origin, target, up = frames.lookat(c2w)
         ps = self.mi.traverse(self.sensor)
-        ps["to_world"] = self.mi.ScalarTransform4f.look_at(origin=origin, target=target, up=up)
-        self._camera_only(ps)
+        camera = self.mi.ScalarTransform4f.look_at(origin=origin, target=target, up=up)
+        ps["to_world"] = camera
+        self._camera_only(ps, camera)
 
     def _pixel_dirs(self, width: int, height: int, hfov_deg: float) -> None:
         """Cache the unit camera-space directions through each pixel's centre (self._depth_dirs) and their depth per
@@ -3985,30 +4121,49 @@ class Resident:
             ps["to_world"] = mi.ScalarTransform4f(m.tolist())
             ps.update()
             dr.make_opaque(ps["to_world"])  # evaluated, as _evaluate_transforms would
-        self.scene.parameters_changed([])
+        self._scene_due = True
+        self.settle_scene()   # with the links set_bodies moved, if any
 
-    def set_bodies(self, poses: dict) -> float:
+    def set_bodies(self, poses: dict, settle: bool = True) -> float:
         """Place the bodies' links: instance id -> object-to-world 4x4. A changed instance is written through its own
         parameters and evaluated (as the flash is, see _write_assist), then the scene rebuilds its top-level
-        structure alone: the links' meshes are in shapegroups, built once. Returns the seconds it took."""
+        structure alone: the links' meshes are in shapegroups, built once. ``settle`` False leaves that to the camera's
+        write that follows (_set_camera), which moves the flash too: one build a frame, not two (a scene with 736,000
+        copies of plants builds it over all of them). Returns the seconds it took."""
         import drjit as dr
 
-        t0, mi, moved = time.perf_counter(), self.mi, False
+        t0, mi, moved, placed = time.perf_counter(), self.mi, False, []
         for sid, m in poses.items():
             if sid not in self.body_shapes:
                 raise ValueError(f"no body link {sid!r} in this scene")
             m = np.ascontiguousarray(m, dtype=np.float64).reshape(4, 4)
             if self.body_pose.get(sid) == m.tobytes():
                 continue
-            ps = mi.traverse(self.body_shapes[sid])
-            ps["to_world"] = mi.ScalarTransform4f(m.tolist())
-            ps.update()
-            dr.make_opaque(ps["to_world"])
+            shape = self.body_shapes[sid]
+            ps, at = mi.traverse(shape), mi.ScalarTransform4f(m.tolist())
+            if self._takes_placed(sid):
+                ps["to_world_host"] = at
+                shape.parameters_changed(["placed"])
+                placed.append((ps["to_world"], at))
+            else:   # (a lamp's rectangle)
+                ps["to_world"] = at
+                ps.update()
+                dr.make_opaque(ps["to_world"])
             self.body_pose[sid], moved = m.tobytes(), True
+        if placed:   # all links' numbers in one upload (parameters_changed(["to_world"]) would evaluate them one by one)
+            self._transforms_together(placed)
         if moved:
-            self.scene.parameters_changed([])
+            self._scene_due = True
             self.geometry_epoch += 1
+        if settle:
+            self.settle_scene()
         return time.perf_counter() - t0
+
+    def settle_scene(self) -> None:
+        """The scene's top-level structure built anew if links moved since it was (set_bodies with ``settle`` False)."""
+        if getattr(self, "_scene_due", False):
+            self._scene_due = False
+            self.scene.parameters_changed([])
 
     # simulator frame (x = X, y = -Z, z = Y of the scene files) <- Mitsuba's (Y up): a physics pose change into the scene's
     SIM_FROM_MI = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
@@ -4099,11 +4254,44 @@ class Resident:
         lamp[1, 3] = -1000.0
         self.set_bodies({sid: (lamp if "__light" in sid else far) for sid in self.body_shapes})
 
-    def _camera_only(self, ps) -> None:
-        """A sensor's new to_world, evaluated in place, without the sensor's parameters_changed (see _set_camera)."""
+    def _camera_only(self, ps, camera) -> None:
+        """A sensor's new to_world ``camera``, evaluated in place, without the sensor's parameters_changed (see _set_camera)."""
+        self._transforms_together([(ps["to_world"], camera)])
+
+    def _transforms_together(self, pairs: list) -> None:
+        """Evaluated values for the transforms just written, (the scene's own transform object, the ScalarTransform4f written) each: one
+        upload and one kernel for all. dr.make_opaque sends each of a transform's 32 numbers as a command of its own; a robot's 17
+        links and four camera poses were some 700 a frame, and with two frames under way the driver's queue was full: the render thread
+        waited in it for the GPU, 14 to 18 ms of every frame (GYEONGGI14_03 with a Ranger Mini, 2026-12-22)."""
         import drjit as dr
 
-        dr.make_opaque(ps["to_world"])
+        mi = self.mi
+        host = np.concatenate([np.concatenate([np.array(at.matrix, np.float32).ravel(), np.array(at.inverse_transpose, np.float32).ravel()])
+                               for _, at in pairs])
+        if getattr(self, "_zero", None) is None:
+            self._zero = dr.opaque(mi.UInt32, 0)   # (an index known while tracing is read out at once, one command each again)
+        table = mi.Float(host)
+        values = [dr.gather(mi.Float, table, self._zero + k) for k in range(len(host))]
+        dr.eval(values)
+        k = 0
+        for there, _ in pairs:
+            for m in (there.matrix, there.inverse_transpose):
+                for i in range(4):
+                    for j in range(4):
+                        m[i, j] = values[k]
+                        k += 1
+
+    def _takes_placed(self, sid: str) -> bool:
+        """Whether this body shape is an instance whose plugin knows parameters_changed(["placed"]) (mitsuba/instance_placed.patch); a
+        lamp's rectangle is none. Asked once a shape."""
+        known = self.__dict__.setdefault("_placed_known", {})
+        if sid not in known:
+            text = str(self.body_shapes[sid])
+            known[sid] = "placed = accepted" in text
+            if text.startswith("Instance[") and not known[sid] and not getattr(self, "_placed_told", False):
+                self._placed_told = True
+                print("[resident] this Mitsuba build's instances take no placed transforms: a robot's links are written one by one", flush=True)
+        return known[sid]
 
     def _evaluate_transforms(self, p) -> None:
         """Evaluate every shape and environment transform in place. A transform written from the host (a
@@ -4315,6 +4503,9 @@ class Resident:
         both = look.band == 2 or self.rgbn
         dual = self.dual_sensor(c2w, width, height, hfov_deg, per_call) if both and not self.rgbn else None
         sky = dict(look.nir).get("daylight", self.sky_nir) if both else None
+        self.light_cache_n = int(look.light_cache) if LIGHT_CACHE and self.rgbn and look.unpolarized and not look.phasor else 0
+        if self.light_cache_n:
+            self._fill_light_cache(look, sky)
         if not self.freeze:
             # passes of at most SPP_CHUNK samples, averaged by sample count
             its = self.pass_integrators(pass_name, sky)
@@ -4330,6 +4521,12 @@ class Resident:
 
         spp, repeats = int(spp), 1
         shutter = [np.asarray(m, np.float64).reshape(4, 4) for m in look.shutter]
+        self.camera_move, in_one = NO_MOVE, self._moves_in_one("split" if pass_name == "active" and self.split else pass_name) \
+            and dual is None and not look.cap_passes
+        if in_one and len(shutter) > 1:
+            move = camera_move(c2w, shutter)
+            if move is not None:
+                self.camera_move, shutter = move, []
         if len(shutter) > 1:   # motion blur: the samples split evenly over the camera's poses of the exposure
             spp //= len(shutter)
         if self.freeze_spp and spp > self.freeze_spp and spp % self.freeze_spp == 0:
@@ -4358,7 +4555,7 @@ class Resident:
             # A camera that blurs splits a moving frame's pass over two poses (hw.motion.steps), at half the samples: that
             # recording is made now too, not at the robot's first turn
             counts = [spp]
-            if (look.blurs or len(shutter) > 1) and self.freeze_spp:
+            if ((look.blurs and not in_one) or len(shutter) > 1) and self.freeze_spp:
                 counts += [n for n in (self.freeze_spp, self.freeze_spp // 2)
                            if n >= 8 and n != spp and self._key(n, width, height, pass_name, dual, sky) not in self.frozen]
             # one wait to the viewer: each pass's recording, then settling (progress.FREEZE.job: "step k of n")
@@ -6206,6 +6403,11 @@ class Renderer:
                 raise ValueError('"transient" needs a flash that lights the near-infrared band ("flash_band": "nir")')
             far_albedo = False
         far_albedo_m = tuple(float(v) for v in (view.get("far_albedo_m") or ()))[:2]
+        light_cache = int(view.get("light_cache") or 0)   # paths end at the light cache after this many rough bounces (LIGHT_CACHE)
+        if not 0 <= light_cache <= 16:
+            raise ValueError("light_cache is 0 (off) .. 16 rough bounces")
+        if light_cache and (phasor or mode != "rgb"):
+            raise ValueError('"light_cache" is for unpolarized views ("mode": "rgb") without "phasor" or "transient"')
         if not 0 <= ris <= 64:
             raise ValueError("ris must be 0 (the server's default) .. 64")
         if not 0 <= rr_depth <= 64:
@@ -6317,7 +6519,7 @@ class Renderer:
                 mirrors, lamps, flash_scale, flash_pdf, flash_offset, max_depth, caustics, split, nir_range, rr_depth,
                 renderer, raster_aa, placed, moved, solid_filter, light_scale, ris, glass_nee, secondary_lod,
                 far_albedo, far_albedo_m, sun, shutter, blurs, portal, phasor, transient, nir_materials_on, max_radiance,
-                clamp_indirect, cap_passes, glass_split, polar_paths)
+                clamp_indirect, cap_passes, glass_split, light_cache, polar_paths)
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None,
@@ -6339,7 +6541,7 @@ class Renderer:
                                                                         solid_filter, light_scale, ris, glass_nee,
                                                                         secondary_lod, far_albedo, far_albedo_m,
                                                                         sun, shutter, blurs, portal, phasor, transient, nir_materials_on, max_radiance,
-                                                                        clamp_indirect, cap_passes, glass_split, polar_paths) = key
+                                                                        clamp_indirect, cap_passes, glass_split, light_cache, polar_paths) = key
         if renderer == "cycles":  # a Blender process, not a Mitsuba scene: nothing of the path tracer is loaded for it
             return self._cycles_start(key, cams, started - submitted)
         if only_resident and not any(k[0] == scan for k in self.cache):
@@ -6364,7 +6566,8 @@ class Renderer:
             resident = self._resident(rkey, variant)
             if placed:
                 resident.set_bodies({sid: np.frombuffer(m, dtype=np.float64).reshape(4, 4)
-                                     for _, _, _, poses in placed for sid, m in poses})
+                                     for _, _, _, poses in placed for sid, m in poses},
+                                    settle=len(cams) != 1 or renderer in ("raster", "solid", "depth", "lidar"))
             elif parked:
                 resident.park_bodies()
             resident.set_objects({oid: np.frombuffer(m, dtype=np.float64).reshape(4, 4) for oid, m in moved},
@@ -6390,13 +6593,13 @@ class Renderer:
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, cap_passes=cap_passes, glass_split=glass_split, polar_paths=polar_paths, glass_nee=glass_nee, secondary_lod=secondary_lod,
-                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)}
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, light_cache=light_cache, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)}
             else:  # one band per render
                 looks = {b: Look(hidden, lights, env, env_scale, env_rot, band=b, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, cap_passes=cap_passes, glass_split=glass_split, polar_paths=polar_paths, glass_nee=glass_nee, secondary_lod=secondary_lod,
-                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, light_cache=light_cache, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)
                          for b in {"rgb": (0,), "nir": (1,), "both": (0, 1)}[bands]}
             if renderer in ("raster", "solid"):  # the rasterized preview (raster.py): drawn here, one image a view
                 return self._raster_start(key, resident, cams, next(iter(looks.values())), follow, started - submitted,

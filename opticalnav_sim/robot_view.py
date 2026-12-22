@@ -59,11 +59,13 @@ SENSOR_DENOISE_MIN_SPP = int(os.environ.get("OPTICALNAV_SENSOR_DENOISE_MIN_SPP",
 # A moving camera's frame on the page: every surface after the first one seen reflects by its albedo alone. GYEONGGI14_03, 64 spp denoised: 332 ->
 # 165 ms, error against 2048 spp the same (RGB 16.3 against 15.9 of 255, NIR 11.0 both; four views), NIR 3 % darker (12 % in one of the four). At
 # rest, in recordings and through the render API the materials stay exact. OPTICALNAV_ROBOT_MOVING_EXACT=1: exact here too.
-MOVING_LOOK = {} if os.environ.get("OPTICALNAV_ROBOT_MOVING_EXACT", "0") != "0" else {"far_albedo": True, "far_albedo_m": [0.0, 0.001]}
+# light_cache 2: after two rough bounces a path takes the lamps' light from a table (lightcache.py); RGB 2 to 8 % brighter (four
+# views, 14,400 spp), in places a quarter; NIR within 4 %; a quarter of the frame time less (docs/render_speed_512.md).
+MOVING_LOOK = {} if os.environ.get("OPTICALNAV_ROBOT_MOVING_EXACT", "0") != "0" else {"far_albedo": True, "far_albedo_m": [0.0, 0.001], "light_cache": 2}
 MEASURE_WORKERS = max(1, int(os.environ.get("OPTICALNAV_ROBOT_MEASURE_WORKERS", "6")))
-# renders of one sensor under way at once while the robot moves (the reading of the frame before runs beside them, see _measure). More than
-# one brings little: turning on GYEONGGI14_03, 16 spp, 1 / 2 / 3: 12.7 / 13.0 / 14.9 frames a second, but 83 / 157 / 207 ms old (2026-12-22)
-SENSOR_PIPELINE = max(1, int(os.environ.get("OPTICALNAV_SENSOR_PIPELINE", "1")))
+# renders of one sensor under way at once while the robot moves (the reading of the frame before runs beside them, see _measure). A whole turn
+# on GYEONGGI14_03, 16 spp, 1 / 2 / 3: 15.4 / 22.5 / 18.7 frames a second, 62 / 91 / 156 ms old (2026-12-22; 3: 24.8 in another run)
+SENSOR_PIPELINE = max(1, int(os.environ.get("OPTICALNAV_SENSOR_PIPELINE", "2")))
 DEFAULT_CONFIG = "ranger_mini"
 # what a sensor's view takes from the editor's: the scene as it is lit and dressed there (and so the same resident
 # scene on the render server: another variant or lighting would not load a second one, but these keep one picture)

@@ -177,6 +177,16 @@ public:
            exact share falling linearly (no seam). On PH56 the vertices after the first were three quarters of the GPU
            time for about a sixth of the light. Biased: far surfaces' indirect light loses gloss and pattern. */
         m_far_albedo = props.get<bool>("far_albedo", false);
+        /* light_cache (with far_albedo and runtime_settings): a path that has left ``rt_cache`` rough surfaces ends at the next
+           one and takes the lights' light there from a table (light_cache below) instead of tracing on; 0: off, every path
+           traced. The camera's flash is not in the table (it moves): its own light sample at that surface with
+           rt_cache_flash. cache_fill: the integrator that fills it (each ray's first surface taken as white and diffuse, its own
+           emission left out: the result is that surface's irradiance / pi). */
+        m_cache = props.get<bool>("light_cache", false);
+        m_cache_fill = props.get<bool>("cache_fill", false);
+        /* camera_move (with runtime_settings and unpolarized): each ray leaves the camera where it was at a moment of its own
+           within the exposure (moved below), so one render has the motion blur that took one render per pose. */
+        m_camera_move = props.get<bool>("camera_move", false);
         m_glass_eta = props.get<ScalarFloat>("glass_eta", 1.5f);
         /* portal: at a vertex without a delta lobe, that share of the next directions aimed at the windows instead of
            drawn from the BSDF (one-sample MIS of the two; unbiased). portal_tab (the server's): per window pane a quad,
@@ -218,6 +228,10 @@ public:
             m_rt_glass = dr::opaque<UInt32>(m_glass_nee ? 1u : 0u);
             m_rt_lod = dr::opaque<UInt32>(m_secondary_lod ? 1u : 0u);
             m_rt_far_on = dr::opaque<UInt32>(m_far_albedo ? 1u : 0u);
+            m_rt_cache = dr::opaque<UInt32>(0u);
+            m_rt_cache_flash = dr::opaque<UInt32>(1u);
+            m_rt_move = dr::zeros<Float>(15);
+            dr::make_opaque(m_rt_move);
             m_rt_far_near = dr::opaque<Float>(1.f);
             m_rt_far_far = dr::opaque<Float>(10.f);
             m_rt_gate_lo = dr::opaque<Float>(0.f);
@@ -398,6 +412,14 @@ public:
             cb->put("rt_far_near", m_rt_far_near, ParamFlags::NonDifferentiable);
             cb->put("rt_far_far", m_rt_far_far, ParamFlags::NonDifferentiable);
             cb->put("rt_portal", m_rt_portal, ParamFlags::NonDifferentiable);
+            if (m_camera_move)
+                cb->put("rt_move", m_rt_move, ParamFlags::NonDifferentiable);
+            if (m_cache) {
+                cb->put("rt_cache", m_rt_cache, ParamFlags::NonDifferentiable);
+                cb->put("rt_cache_flash", m_rt_cache_flash, ParamFlags::NonDifferentiable);
+                cb->put("cache_meta", m_cache_meta, ParamFlags::NonDifferentiable);
+                cb->put("cache_tab", m_cache_tab, ParamFlags::NonDifferentiable);
+            }
             if (!m_phasor_w.empty()) {   // a time window on the phasor sums: paths of length [lo, hi) m only (transient bins)
                 cb->put("rt_gate_lo", m_rt_gate_lo, ParamFlags::NonDifferentiable);
                 cb->put("rt_gate_hi", m_rt_gate_hi, ParamFlags::NonDifferentiable);
@@ -438,7 +460,7 @@ public:
         }
         if constexpr (is_polarized_v<Spectrum>) {
             if (m_unpolarized) {
-                auto [value, valid] = sample_impl<UnpolarizedSpectrum>(scene, sampler, ray_, medium, aovs, active);
+                auto [value, valid] = sample_impl<UnpolarizedSpectrum>(scene, sampler, moved(ray_), medium, aovs, active);
                 return { mueller::depolarizer(value), valid };
             }
             if (m_phasor_w.empty() && m_max_radiance <= 0.f) {
@@ -490,6 +512,40 @@ public:
             }
         }
         return sample_impl<Spectrum>(scene, sampler, ray_, medium, aovs, active);
+    }
+
+    /* camera_move: the camera's rigid motion during the exposure, ``rt_move`` [its centre; where that was at the opening, less the
+       centre; how far it went until the closing; the turn at the opening (a rotation vector, in the world); the turn since], at a
+       moment of the ray's own: a hash of the ray, so the sampler's numbers are the ones of a still frame. A few degrees at most:
+       the rotation to third order. All zero: the ray as it was. */
+    RayDifferential3f moved(const RayDifferential3f &ray) const {
+        RayDifferential3f out(ray);
+        if constexpr (dr::is_jit_v<Float>) {
+            if (m_camera_move) {
+                auto v = [&](uint32_t i) {
+                    return Vector3f(dr::gather<Float>(m_rt_move, UInt32(3u * i)), dr::gather<Float>(m_rt_move, UInt32(3u * i + 1u)),
+                                    dr::gather<Float>(m_rt_move, UInt32(3u * i + 2u)));
+                };
+                Float u = sample_tea_32(dr::reinterpret_array<UInt32>(ray.d.x()) ^ (dr::reinterpret_array<UInt32>(ray.d.z()) * 0x9e3779b9u),
+                                        dr::reinterpret_array<UInt32>(ray.d.y())).first * dr::rcp(Float(4294967296.f));
+                Point3f centre(v(0));
+                Vector3f shift = v(1) + u * v(2), w = v(3) + u * v(4);
+                Float t2 = dr::dot(w, w), a = 1.f - t2 / 6.f, b = .5f - t2 / 24.f;
+                auto turned = [&](const Vector3f &d) {
+                    Vector3f c = dr::cross(w, d);
+                    return d + a * c + b * dr::cross(w, c);
+                };
+                out.o = ray.o + shift + (turned(ray.o - centre) - (ray.o - centre));
+                out.d = turned(ray.d);
+                if (ray.has_differentials) {
+                    out.o_x = ray.o_x + (out.o - ray.o);
+                    out.o_y = ray.o_y + (out.o - ray.o);
+                    out.d_x = turned(ray.d_x);
+                    out.d_y = turned(ray.d_y);
+                }
+            }
+        }
+        return out;
     }
 
     /// runtime_settings: one branch of the polarization switch (a named type: dr::if_stmt on lambdas did not compile)
@@ -615,6 +671,33 @@ public:
             pdf += dr::select(hit, w[k] * inv_total * t * t / (area * dr::abs(cos_n)), 0.f);
         }
         return pdf;
+    }
+
+    /* The light cache: the box ``cache_meta`` [lo x, lo y, lo z, cell, nx, ny, nz] in cells, each with six sides (the normal's
+       largest axis and its sign), each side the irradiance / pi (R, G, B, N) of the surfaces that face it: ``cache_tab``, x
+       fastest. A surface looks half a cell out along its normal, into the room it faces and not into its wall. The second
+       value: inside the box (outside nothing is known and the path goes on). */
+    std::pair<UnpolarizedSpectrum, Mask> light_cache(const Point3f &p, const Vector3f &n, Mask active) const {
+        UnpolarizedSpectrum e(0.f);
+        if constexpr (!dr::is_jit_v<Float>) {
+            (void) p; (void) n; (void) active;
+            return { e, Mask(false) };
+        } else {
+            auto meta = [&](uint32_t i) { return dr::gather<Float>(m_cache_meta, UInt32(i), active); };
+            Float cell = meta(3);
+            Vector3f q = (p + n * (.5f * cell) - Point3f(meta(0), meta(1), meta(2))) / cell;
+            Vector3f dims(meta(4), meta(5), meta(6));
+            Mask in = active && dr::all(q >= 0.f && q < dims);
+            Vector3u i(dr::floor2int<UInt32>(dr::clip(q.x(), 0.f, dims.x() - 1.f)), dr::floor2int<UInt32>(dr::clip(q.y(), 0.f, dims.y() - 1.f)),
+                       dr::floor2int<UInt32>(dr::clip(q.z(), 0.f, dims.z() - 1.f)));
+            Vector3f a = dr::abs(n);
+            UInt32 axis = dr::select(a.x() >= a.y() && a.x() >= a.z(), UInt32(0u), dr::select(a.y() >= a.z(), UInt32(1u), UInt32(2u)));
+            Float along = dr::select(axis == 0u, n.x(), dr::select(axis == 1u, n.y(), n.z()));
+            UInt32 slot = (((i.z() * UInt32(dims.y()) + i.y()) * UInt32(dims.x()) + i.x()) * 6u + axis * 2u + dr::select(along < 0.f, UInt32(1u), UInt32(0u))) * 4u;
+            for (size_t c = 0; c < dr::size_v<UnpolarizedSpectrum>; ++c)
+                e[c] = dr::gather<Float>(m_cache_tab, slot + (uint32_t) std::min<size_t>(c, 3), in);
+            return { e, in };
+        }
     }
 
     /// far_albedo: the hit shape's albedo from albedo_tab (0.5 grey where the table has none)
@@ -1020,6 +1103,7 @@ public:
             Bool prev_bsdf_delta;
             Bool prev_nondiffuse;
             Bool rough_seen;
+            UInt32 rough_n;     // light_cache: the rough surfaces left so far
             Bool prev_caustic;
             Bool glass_chain;   // glass_nee: glass transmissions only since the last rough bounce
             Bool settled;       // polar_first: a vertex that takes polarization away has been passed
@@ -1033,7 +1117,7 @@ public:
 
             DRJIT_STRUCT(LoopState, ray, pi, throughput, result, eta, depth, \
                 valid_ray, prev_si, prev_bsdf_pdf, prev_bsdf_delta,
-                prev_nondiffuse, rough_seen, prev_caustic, glass_chain, settled, primary_dist, fair, dist, pos, ph, active, sampler)
+                prev_nondiffuse, rough_seen, rough_n, prev_caustic, glass_chain, settled, primary_dist, fair, dist, pos, ph, active, sampler)
         } ls = {
             ray,
             pi,
@@ -1047,6 +1131,7 @@ public:
             prev_bsdf_delta,
             /* prev_nondiffuse = */ Bool(false),
             /* rough_seen   = */ Bool(false),
+            /* rough_n      = */ UInt32(0u),
             /* prev_caustic = */ Bool(false),
             /* glass_chain  = */ Bool(false),
             /* settled      = */ Bool(false),
@@ -1069,6 +1154,7 @@ public:
                 ls.rough_seen = from->rough_seen;            ls.prev_caustic = from->prev_caustic;
                 ls.glass_chain = from->glass_chain;          ls.primary_dist = from->primary_dist;
                 ls.fair = from->fair;
+                ls.rough_n = dr::select(from->rough_seen, UInt32(1u), UInt32(0u));
             }
         }
 
@@ -1171,6 +1257,8 @@ public:
                 if (m_glass_nee)
                     hit_active &= !(ls.glass_chain && (m_runtime ? Mask(m_rt_glass != 0u) : Mask(true)));
                 // the environment: daylight's near-infrared share in the near-infrared lane (RGBN) or slot
+                if (m_cache_fill)
+                    hit_active &= ls.depth > 0u;
                 Float ph0 = m_phasor_w.empty() ? Float(0.f) : phasor_scalar(ls.result);
                 ls.result += clamp_indirect(seen_light<Gathered>(
                     ls.throughput,
@@ -1196,6 +1284,7 @@ public:
             // vertices; its lanes call no BSDF (a null pointer)
             Mask approx = false;
             UnpolarizedSpectrum albedo(0.f);
+            Mask cached = false;   // light_cache: the path ends here, the lights' light taken from the table
             if (m_far_albedo) {
                 // the path's first rough vertex is what the pixel shows (through glass or a mirror too): its distance
                 // along the path (summed over the glass and mirror segments before it) chooses, and it is exact
@@ -1210,14 +1299,33 @@ public:
                 UInt32 fl = bsdf->flags(approx);
                 approx &= has_flag(fl, BSDFFlags::DiffuseReflection) && !has_flag(fl, BSDFFlags::Transmission) &&
                           !has_flag(fl, BSDFFlags::Delta) && !has_flag(fl, BSDFFlags::Null);   // Null: a cut-out (grating)
+                if (m_cache_fill)
+                    approx |= ls.depth == 0u && si.is_valid();
+                UnpolarizedSpectrum cache_e(0.f);
+                bool cache_on = dr::is_jit_v<Float> && m_cache && !m_cache_fill && dr::width(m_cache_tab) >= 24;
+                if (cache_on) {
+                    // any surface with a rough lobe; glass and cut-outs are gone through (what is behind them counts anew)
+                    cached = active_next && (m_rt_cache != 0u) && (ls.rough_n >= m_rt_cache);
+                    UInt32 fc = bsdf->flags(cached);
+                    cached &= has_flag(fc, BSDFFlags::Smooth) && !has_flag(fc, BSDFFlags::DeltaTransmission) && !has_flag(fc, BSDFFlags::Null);
+                    auto [e, in] = light_cache(si.p, Vector3f(si.sh_frame.n) * dr::mulsign(Float(1.f), Frame3f::cos_theta(si.wi)), cached);
+                    cached &= in;
+                    approx |= cached;
+                    cache_e = e;
+                }
                 albedo = shape_albedo(si.shape, approx);
+                if (cache_on)
+                    ls.result[cached] = ls.result + clamp_indirect(seen_light<Gathered>(
+                        ls.throughput, unpolarized_as<S>(albedo * cache_e), dr::zeros<Gathered>()), Mask(true));
+                if (m_cache_fill)
+                    dr::masked(albedo, ls.depth == 0u) = UnpolarizedSpectrum(1.f);
                 bsdf = dr::select(approx, BSDFPtr(nullptr), bsdf);
             }
 
             // ---------------------- Emitter sampling ----------------------
 
             // Perform emitter sampling?
-            Mask active_em = active_next && (approx || has_flag(bsdf->flags(), BSDFFlags::Smooth));
+            Mask active_em = active_next && !cached && (approx || has_flag(bsdf->flags(), BSDFFlags::Smooth));
 
             DirectionSample3f ds = dr::zeros<DirectionSample3f>();
             S em_weight = dr::zeros<S>();
@@ -1400,7 +1508,8 @@ public:
                 // as 'only' samples it: the assist emitter alone, its own pdf, its shadow ray, and the flash rule
                 // (no light through a near-specular lobe after a rough bounce, whatever 'caustics' says)
                 // (far_albedo's vertices have no BSDF: left out here, the flash lost nine tenths of its light on the second surface)
-                Mask active_f = active_next && (approx || has_flag(bsdf->flags(), BSDFFlags::Smooth));
+                Mask active_f = active_next && (approx || has_flag(bsdf->flags(), BSDFFlags::Smooth)) &&
+                                (!cached || (m_cache ? Mask(m_rt_cache_flash != 0u) : Mask(true)));
                 auto [ds_f, em_f_m] = assist_emitter->sample_direction(si, ls.sampler->next_2d(), active_f);
                 S em_f = lift<S>(em_f_m);
                 active_f &= (ds_f.pdf != 0.f);
@@ -1427,7 +1536,8 @@ public:
                         dr::masked(val_f, approx) = unpolarized_as<S>(albedo * (cos_f * dr::InvPi<Float>));
                     }
                     active_f &= !(ls.rough_seen && (pdf_f > m_specular_pdf_threshold));
-                    Float mis_f = dr::select(ds_f.delta, 1.f, mis_weight(ds_f.pdf, pdf_f));
+                    Float mis_f = dr::select(ds_f.delta || cached, 1.f,   // (cached: no bounce goes on to meet the flash)
+                                             mis_weight(ds_f.pdf, pdf_f));
                     ls.result[active_f] = seen_light<Gathered>(through(ls.throughput, val_f), em_f * mis_f, ls.result);
                 }
             }
@@ -1490,6 +1600,7 @@ public:
                 (pdf_class > m_specular_pdf_threshold);
             dr::masked(ls.prev_caustic, moved) = near_specular && ls.rough_seen;
             ls.rough_seen |= moved && !near_specular;
+            dr::masked(ls.rough_n, moved && !near_specular) = ls.rough_n + 1u;
             if constexpr (is_polarized_v<S>) {
                 if (to) {   // polar_first: how much of the polarization that comes in goes on to the camera
                     Float passed = 0.f;
@@ -1519,7 +1630,7 @@ public:
                no-op in non-differentiable variants. */
             dr::masked(ls.throughput, rr_active) = ls.throughput * dr::rcp(dr::detach(rr_prob));
 
-            ls.active = active_next && (!rr_active || rr_continue) &&
+            ls.active = active_next && !cached && (!rr_active || rr_continue) &&
                         (throughput_max != 0.f);
 
             bool merged = (!hidden_shapes.empty() || m_assist_mode != AssistMode::All);
@@ -1733,6 +1844,10 @@ public:
     bool m_secondary_lod = false;
     UInt32 m_rt_lod;
     bool m_far_albedo = false;
+    bool m_cache = false, m_cache_fill = false, m_camera_move = false;
+    Float m_rt_move;
+    UInt32 m_rt_cache, m_rt_cache_flash;
+    Float m_cache_meta, m_cache_tab;
     UInt32 m_rt_far_on;
     Float m_rt_far_near, m_rt_far_far;
     ScalarFloat m_portal = 0.f;
@@ -1808,7 +1923,8 @@ public:
     MI_DECLARE_CLASS(PathNoCausticsIntegrator)
     MI_TRAVERSE_CB(Base, m_grid_meta, m_grid_pdf, m_grid_prob, m_grid_alias, m_grid_lut, m_hidden_tab, m_rt_max_depth,
                    m_rt_rr_depth, m_rt_caustics, m_rt_unpolarized, m_rt_sky_nir, m_rt_clamp, m_rt_split, m_rt_ris, m_rt_glass, m_rt_lod,
-                   m_rt_far_on, m_rt_far_near, m_rt_far_far, m_albedo_tab, m_rt_portal, m_portal_tab, m_rt_gate_lo, m_rt_gate_hi)
+                   m_rt_far_on, m_rt_far_near, m_rt_far_far, m_albedo_tab, m_rt_portal, m_portal_tab, m_rt_gate_lo, m_rt_gate_hi,
+                   m_rt_cache, m_rt_cache_flash, m_cache_meta, m_cache_tab, m_rt_move)
 };
 
 MI_EXPORT_PLUGIN(PathNoCausticsIntegrator)

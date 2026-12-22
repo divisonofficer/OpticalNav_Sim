@@ -1,0 +1,41 @@
+--- a/src/shapes/instance.cpp
++++ b/src/shapes/instance.cpp
+@@ -82,12 +82,22 @@
+ 
+     void traverse(TraversalCallback *cb) override {
+         cb->put("to_world", m_to_world, ParamFlags::NonDifferentiable);
++        cb->put("to_world_host", m_to_world_host, ParamFlags::NonDifferentiable);
+     }
+ 
+     void parameters_changed(const std::vector<std::string> &keys) override {
+         if (keys.empty() || string::contains(keys, "to_world")) {
+             m_to_world = m_to_world.value().update();
+             mark_dirty();
++        } else if (string::contains(keys, "placed")) {
++            /* The caller wrote to_world_host, and writes to_world's evaluated
++               values itself after this: a robot's links, all in one upload. One
++               by one, the 32 numbers of each went to the device as commands of
++               their own, and with frames under way the driver's queue filled up
++               and waited. The host's copy is what the scene's structure and the
++               table of transforms are built from. */
++            m_to_world = m_to_world_host;
++            mark_dirty();
+         }
+         Base::parameters_changed();
+     }
+@@ -258,6 +268,7 @@
+             oss << "Instance[" << std::endl
+                 << "  shapegroup = " << string::indent(m_shapegroup) << std::endl
+                 << "  to_world = " << string::indent(m_to_world, 13) << "," << std::endl
++                << "  placed = accepted" << std::endl   // (parameters_changed knows the key "placed")
+                 << "]";
+         return oss.str();
+     }
+@@ -283,6 +294,7 @@
+     MI_DECLARE_CLASS(Instance)
+ private:
+    ref<ShapeGroup_> m_shapegroup;
++   ScalarAffineTransform4f m_to_world_host;   // parameters_changed("placed")
+ 
+    // opticalnav: not the shapegroup (the scene traverses every one, Scene::m_shapegroups): a frozen function's input reached
+    // again by another path is copied, and every instance copied its group's textures once more (PH56's 114 pushed objects
