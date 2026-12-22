@@ -568,6 +568,46 @@ class PushWorld:
         return cls(built.objects, built.statics, footprint_xy, robot_height, built.floor_z, built.floor_mu, settings,
                    built.info)
 
+    @classmethod
+    def from_scene_apart(cls, scene_dir, footprint_xy, robot_height: float, alive=None) -> "PushWorld | None":
+        """from_scene in a process of its own, or None when ``alive()`` said no meanwhile (the process is ended).
+
+        The build is Python and small numpy for a minute and more: on a thread beside a driving robot it kept the interpreter
+        from the renders (GYEONGGI14_03, 53 s: 16 to 19 stalls of over 100 ms in 15 s, 21 to 24 frames a second instead of 26.5). A plain
+        child, not multiprocessing's spawn, which would import the render server's main module again. Built here if that fails."""
+        import os
+        import pickle
+        import subprocess
+        import sys
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="opticalnav-push-") as tmp:
+            job, done = Path(tmp) / "job.pkl", Path(tmp) / "world.pkl"
+            job.write_bytes(pickle.dumps((str(scene_dir), np.asarray(footprint_xy, np.float64), float(robot_height))))
+            root = str(Path(__file__).resolve().parents[2])
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONPATH=os.pathsep.join(filter(None, (root, os.environ.get("PYTHONPATH")))))
+            child = None
+            try:
+                child = subprocess.Popen([sys.executable, "-c", "from opticalnav_sim.hw.physics import _build_apart; import sys; _build_apart(*sys.argv[1:])",
+                                          str(job), str(done)], env=env, stdin=subprocess.DEVNULL)
+                while True:
+                    try:
+                        code = child.wait(0.25)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if alive is not None and not alive():
+                            return None
+                if code != 0:
+                    raise RuntimeError(f"the build's process ended with {code}")
+                return pickle.loads(done.read_bytes())
+            except (OSError, RuntimeError, pickle.PickleError) as exc:
+                print(f"[physics] built in this process ({type(exc).__name__}: {exc})", flush=True)
+            finally:
+                if child is not None and child.poll() is None:
+                    child.kill()
+                    child.wait()
+        return cls.from_scene(scene_dir, footprint_xy, robot_height)
+
     # --- the model ------------------------------------------------------------------------------------------------
     def _xml(self, prism, statics, floor_z, floor_mu) -> str:
         s = self.settings
@@ -852,3 +892,19 @@ class PushWorld:
         if not self.sleeps or not len(self.objects):
             return len(self.objects)
         return int(np.count_nonzero(np.asarray(self.data.body_awake)[self._body] > 0))
+
+
+def _build_apart(job: str, done: str) -> None:
+    """The child of PushWorld.from_scene_apart: ends with its parent, and gives way to it on the processors."""
+    import ctypes
+    import os
+    import pickle
+    import signal
+
+    try:
+        ctypes.CDLL("libc.so.6").prctl(1, signal.SIGKILL)   # PR_SET_PDEATHSIG (of the thread that started it: it waits for this one)
+    except (OSError, AttributeError):
+        pass
+    os.nice(5)
+    world = PushWorld.from_scene(*pickle.loads(Path(job).read_bytes()))
+    Path(done).write_bytes(pickle.dumps(world, 5))

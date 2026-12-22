@@ -171,3 +171,23 @@ def test_a_held_object_goes_where_it_is_held_and_falls_when_let_go(scene):
         world.step(far, 0.05)
     now = world.world_poses()["crate"]
     assert abs(now[2, 3] - start[2, 3]) < 0.01 and abs(now[0, 3] - up[0, 3]) < 0.05   # on the floor, where it was let go
+
+
+def test_a_world_built_in_a_process_of_its_own_is_the_same_and_steps(scene):
+    here, apart = physics.PushWorld.from_scene(scene, FOOT, 0.4), physics.PushWorld.from_scene_apart(scene, FOOT, 0.4)
+    a, b = here.world_poses(), apart.world_poses()
+    assert a.keys() == b.keys() and len(a) and all(np.array_equal(a[k], b[k]) for k in a)
+    assert apart.model.ngeom == here.model.ngeom and apart.info["held"] == here.info["held"]
+
+
+def test_a_build_ends_when_its_robot_is_taken_away(scene, capfd):
+    import time
+    t = time.monotonic()
+    assert physics.PushWorld.from_scene_apart(scene, FOOT, 0.4, alive=lambda: False) is None
+    assert time.monotonic() - t < 5 and "built in this process" not in capfd.readouterr().out
+
+
+def test_a_failed_child_builds_here(scene, monkeypatch, capfd):
+    monkeypatch.setattr("sys.executable", "/bin/false")
+    world = physics.PushWorld.from_scene_apart(scene, FOOT, 0.4)
+    assert len(world.world_poses()) and "built in this process" in capfd.readouterr().out

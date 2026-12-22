@@ -555,13 +555,15 @@ class RobotSession:
             with self.lock:
                 if self.run_id == run:
                     self.blockers = blockers
-            # One build at a time, and none for a robot already taken away: a build cannot be stopped once under way, and spawns a
-            # few seconds apart (a script checking start points) started one each. GYEONGGI14_02: 110-130 s and 2.8 GB a build, six
+            # One build at a time, and none for a robot already taken away (its build is ended): spawns a few seconds apart (a script
+            # checking start points) started one each, when a build could not be stopped. GYEONGGI14_02: 110-130 s and 2.8 GB a build, six
             # spawns in 3 minutes put the server at 12.7 GB and the memory guard ended it (2026-12-18).
             with _PHYSICS_BUILD:
                 if not self._alive(run):
                     return
-                push = PushWorld.from_scene(folder, np.asarray(spec.footprint())[:, :2], height)
+                push = PushWorld.from_scene_apart(folder, np.asarray(spec.footprint())[:, :2], height, lambda: self._alive(run))
+            if push is None:   # the robot was taken away meanwhile
+                return
         except Exception as exc:  # noqa: BLE001 - the robot drives without it
             print(f"[physics] {type(exc).__name__}: {exc}", flush=True)
             return
