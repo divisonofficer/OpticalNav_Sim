@@ -105,6 +105,8 @@ SCENARIOS: dict[str, Scenario] = {s.name: s for s in (
              note="night, only the decorative lights (string lights, candles, washes) and screens"),
     Scenario("dim", {"main": 0.25, "task": 0.5, "decor": 1, "fill": 0.25}, 0.0,
              note="night, everything dimmed"),
+    Scenario("after_hours", {"main": 0, "task": 0, "decor": 0.3, "fill": 0, "display": 1, "sign": 1}, 0.0,
+             emergency=0.15, emergency_level=0.3, note="closed for the night: a few general lights dimmed, shelf lights low"),
     Scenario("outage_night", {"main": 0, "task": 0, "decor": 0, "fill": 0, "display": 0, "daylight": 0, "sign": 1},
              0.0, emergency=0.15, note="power cut at night: exit signs and a few emergency lights"),
     Scenario("outage_day", {"main": 0, "task": 0, "decor": 0, "fill": 0, "display": 0, "sign": 1}, 1.0,

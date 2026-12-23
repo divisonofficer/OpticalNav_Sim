@@ -763,15 +763,12 @@ CROP_TO_RECORDED = os.environ.get("OPTICALNAV_CROP_TO_RECORDED", "1") != "0"
 # light samples by resampled importance (path_nocaustics ris, with RUNTIME_SETTINGS): this many candidates from the light
 # grid, one kept by the light it would bring, one shadow ray. Unbiased; PH56's 16 spp noise is nine tenths direct light.
 # A view's "ris" overrides it (1: the plain grid sample, the same statistics as before). 0: the code left out.
-# light samples through thin glass (path_nocaustics glass_nee, with RUNTIME_SETTINGS): a window no longer blocks the light
-# of the room behind it; the refraction paths that light came by alone are left out (no double count). Test room seen
-# through a 1 cm pane, 16 spp: relative MSE 8.88 -> 0.175, the same mean (1.0005 both against 32768 spp of the exact
-# paths) and the same polarization (S1/S0 0.1247). Thin-pane approximation (the pane's shift ignored). Off by default:
-# on PH56 it brings in the shops' light through their windows (the 1024 spp mean 6% higher: light the refraction paths
-# almost never find) but the 16 spp noise goes up 4-8x, the light grid picking rooms' lights that walls hide from most
-# of the street (a visibility-aware grid would be the cure). OPTICALNAV_GLASS_NEE=1 compiles it in; a view's
-# "glass_nee" then switches it per view (default off: a view asks for it, as "quality": "reference" does).
-GLASS_NEE = os.environ.get("OPTICALNAV_GLASS_NEE", "0") != "0"
+# light samples through thin glass (path_nocaustics glass_nee, with RUNTIME_SETTINGS): lamps, hidden lamps and the sun light
+# what is behind a pane, in every channel alike, weighed by MIS against the refraction paths (tests/test_glass_nee.py). Thin-pane
+# approximation (the pane's shift ignored). On since 2026-12-23: without it hidden lamps and the sun gave no light through glass
+# (GYEONGGI14_03: behind glass 1.3 to 1.9 times too dark). It costs 9-10 ms a frame where panes are in view; on PH56 an earlier version
+# had 4-8x the noise at 16 spp (not measured again). A view's "glass_nee": false leaves it out, OPTICALNAV_GLASS_NEE=0 the code.
+GLASS_NEE = os.environ.get("OPTICALNAV_GLASS_NEE", "1") != "0"
 # window portals (path_nocaustics portal): a view's "portal": 0..0.9 aims that share of a diffuse bounce's next directions at the
 # scene's glass panes (a quad each, build_portal_tab), mixed with the BSDF's by one-sample MIS. OPTICALNAV_PORTAL=1 compiles it in
 # (a frozen recording then holds the pane loops); a view's "portal" 0 (the default) leaves the picture as it was.
@@ -780,7 +777,7 @@ PORTAL_MAX_PANES = int(os.environ.get("OPTICALNAV_PORTAL_PANES", "64"))
 PORTAL_MIN_AREA_M2 = 0.3
 # A view's "quality": "reference" (opt-in, for demos and ground truth): the defaults below for every key the view leaves
 # out (what it gives wins), and at least REFERENCE_MIN_SPP samples. All are runtime settings (rt_ inputs): switching is
-# no new kernel. glass_nee takes effect only on a server started with OPTICALNAV_GLASS_NEE=1 (compiled in).
+# no new kernel. glass_nee: not on a server started with OPTICALNAV_GLASS_NEE=0.
 QUALITY_REFERENCE = {"caustics": True, "glass_nee": True, "far_albedo": False, "secondary_lod": False,
                      "max_depth": 12, "rr_depth": 10, "cap_passes": False}
 REFERENCE_MIN_SPP = 1024
@@ -3472,6 +3469,8 @@ class Resident:
                 inner["ris"] = RIS_CANDIDATES
             if SECONDARY_LOD:
                 inner["secondary_lod"] = True
+            if GLASS_NEE:
+                inner["glass_nee"] = True   # the table's light goes through glass as the paths' does
             if self.hidden:
                 inner["hidden"] = self.hidden
                 if self.hidden == HIDDEN_LIGHT_PREFIX and Resident.hidden_specular:
@@ -3493,6 +3492,8 @@ class Resident:
         self._give_light_grid(it)   # its light weights as they are now
         p = mi.traverse(it)
         p["rt_sky_nir"] = mi.Float(float(1.0 if sky is None else sky))
+        if GLASS_NEE:
+            p["rt_glass"] = mi.UInt32(int(bool(look.glass_nee)))
         p.update()
         # without the robot: its lamps' light would stay in the table where they were at this moment (a wall 35 % too bright after half a
         # turn). A lamp of its own still lights what a path meets before it ends at the table.
@@ -6397,9 +6398,7 @@ class Renderer:
         glass_split = float(view.get("glass_split", GLASS_SPLIT))   # the chance a camera path takes a pane's reflection; 0: Fresnel's own
         if not 0.0 <= glass_split <= 0.9:
             raise ValueError("glass_split is 0..0.9")
-        # light samples through thin glass (GLASS_NEE): off unless a view asks ("quality": "reference" does), even on a server
-        # started with OPTICALNAV_GLASS_NEE=1 (on for every view it added 4-8x noise at 16 spp on PH56)
-        glass_nee = bool(view.get("glass_nee", False))
+        glass_nee = bool(view.get("glass_nee", True))   # light samples through thin glass (GLASS_NEE)
         # fireflies capped by comparing the replays (fireflies.py); not for the denoiser by default: a capped dot is low enough for despeckle
         # to miss and bright enough for the denoiser to keep, a worm on the wall (GYEONGGI14_02, 64 spp near-infrared: rms 13.6, 10.9 without)
         cap_passes = bool(view.get("cap_passes", CAP_PASSES and not denoise))

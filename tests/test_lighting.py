@@ -85,3 +85,15 @@ def test_equal_lights_keep_their_own_radiance_parameters():
     assert len(values) == 2 and values[0] != values[1]
     a, b = ([float(v) for v in x.split()] for x in values)
     assert all(abs(q / p - 1.0) < 1e-5 for p, q in zip(a, b))
+
+
+def test_after_hours_leaves_a_few_dimmed_lights_and_no_daylight():
+    from opticalnav_sim import lighting
+    roles = {**{f"ceiling_{i}": "main" for i in range(12)}, "pendant": "task", "shelf": "decor", "exit": "sign"}
+    out = lighting.resolve("after_hours", roles, {k: {"geometry": {"center": [i, 0], "size_m": [1, 0, 1]}, "emitter_radiance": [5, 5, 5]}
+                                                  for i, k in enumerate(roles)})
+    scale = out["light_scale"]
+    assert out["daylight"] == 0 and scale["pendant"] == 0 and scale["shelf"] == 0.3 and "exit" not in scale
+    on = [k for k in roles if roles[k] == "main" and scale[k] > 0]
+    assert 1 <= len(on) <= 3 and all(scale[k] == 0.3 for k in on)
+    assert "after_hours" not in lighting.DEFAULT_MIX      # seeded draws stay as they were
