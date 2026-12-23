@@ -92,6 +92,7 @@ class Scenario:
     emergency: float = 0.0
     emergency_level: float = 0.12
     note: str = ""
+    sun: float | None = None   # the sun's own level (None: the daylight's): 0 with some daylight is dusk, sky light alone
 
 
 SCENARIOS: dict[str, Scenario] = {s.name: s for s in (
@@ -107,6 +108,9 @@ SCENARIOS: dict[str, Scenario] = {s.name: s for s in (
              note="night, everything dimmed"),
     Scenario("after_hours", {"main": 0, "task": 0, "decor": 0.3, "fill": 0, "display": 1, "sign": 1}, 0.0,
              emergency=0.15, emergency_level=0.3, note="closed for the night: a few general lights dimmed, shelf lights low"),
+    Scenario("dim_evening", {"main": 0, "task": 0.0003, "decor": 0.0015, "fill": 0, "display": 0, "sign": 1}, 0.01, sun=0.0,
+             note="dusk after closing: the last sky light and lamps that only glow; a colour camera at its longest exposure and "
+                  "highest gain still loses the furniture"),
     Scenario("outage_night", {"main": 0, "task": 0, "decor": 0, "fill": 0, "display": 0, "daylight": 0, "sign": 1},
              0.0, emergency=0.15, note="power cut at night: exit signs and a few emergency lights"),
     Scenario("outage_day", {"main": 0, "task": 0, "decor": 0, "fill": 0, "display": 0, "sign": 1}, 1.0,
@@ -166,7 +170,8 @@ def resolve(scenario: str | dict | None, roles: dict[str, str], notes: dict[str,
     "jitter": ..., "off": [...], "emergency": [...]}``.
 
     ``scenario``: a name of SCENARIOS, "random" (drawn from DEFAULT_MIX by ``seed``), or a dict
-    ``{"name": ..., "seed": ..., "jitter": 0..1, "failures": 0..1, "levels": {role: level}, "daylight": level}``.
+    ``{"name": ..., "seed": ..., "jitter": 0..1, "failures": 0..1, "levels": {role: level}, "daylight": level,
+    "sun": level}`` (the sun follows the daylight unless it or the scenario says otherwise).
     ``jitter`` multiplies each light by a factor drawn in [1 - jitter, 1 + jitter]; ``failures`` is each lit light's
     chance to be dead (a burnt-out bulb). With a seed both are reproducible; without one ("name" only) nothing is random.
     """
@@ -194,6 +199,10 @@ def resolve(scenario: str | dict | None, roles: dict[str, str], notes: dict[str,
         raise ValueError("jitter and failures are 0..1, daylight >= 0")
     if rng is not None and daylight > 0 and "daylight" not in spec:
         daylight *= math.exp(rng.uniform(-0.7, 0.7))   # brighter or duller day (x 0.5 .. 2)
+    sun = spec.get("sun", sc.sun)
+    sun = daylight if sun is None else float(sun)
+    if not sun >= 0.0:
+        raise ValueError("sun >= 0")
     # emergency lights among the general lights; a scene without any (all pendants and spots) takes them from the task lights
     pool = [l for l, r in roles.items() if r == "main"] or [l for l, r in roles.items() if r == "task"]
     emergency = _emergency_pick(sorted(pool), notes, sc.emergency)
@@ -210,8 +219,8 @@ def resolve(scenario: str | dict | None, roles: dict[str, str], notes: dict[str,
             else:
                 f *= rng.uniform(1.0 - jitter, 1.0 + jitter)
         if abs(f - 1.0) > 1e-6:
-            scale[lid] = round(f, 4)
-    return {"scenario": name, "seed": seed, "light_scale": scale, "daylight": round(daylight, 4), "jitter": jitter,
+            scale[lid] = round(f, 4 if f >= 0.01 else 7)   # (dim_evening's lamps are at 0.0003)
+    return {"scenario": name, "seed": seed, "light_scale": scale, "daylight": round(daylight, 4), "sun": round(sun, 4), "jitter": jitter,
             "failures": failures, "off": off, "emergency": sorted(emergency), "levels": levels, "note": sc.note}
 
 

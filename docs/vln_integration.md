@@ -92,11 +92,13 @@ img = out["radiance"]                        # float, H x W x 3, 선형 RGB
 | `evening_ambient` | 주조명 꺼짐, 펜던트 60%, 장식 100%, 하늘 3% |
 | `decor_only` | 밤, 장식조명과 화면만 |
 | `dim` | 밤, 주조명 25%, 작업등 50%, 장식 100%, 보조광 25% |
+| `after_hours` | 퇴근 후: 주조명 일부만 30%, 장식 30%, 하늘과 태양 꺼짐 |
+| `dim_evening` | 아주 어두운 저녁: 해 없음, 하늘 1%, 펜던트 0.03%, 장식 0.15%, 주조명 꺼짐. JAI RGB는 최대 노출과 게인에서도 가구가 묻히고 플래시 NIR은 보임. 실제로 은은하게 켠 카페보다 훨씬 어두움 |
 | `outage_night` | 밤 정전: 유도등과 비상등(주조명 중 강한 것의 15%, 12% 밝기)만 |
 | `outage_day` | 낮 정전: 하늘, 태양, 유도등만 |
 | `{"name": "random", "seed": N}` | 시드로 위 시나리오 중 하나를 고르고(normal 30%, night 15%, day_lights_off·evening_ambient 12%, dim 10%, 나머지 7%), 조명별 밝기 흔들기(±25%), 전구 고장(5%), 낮 밝기 변화를 줍니다. 같은 시드는 같은 결과 |
 
-- `{"name": "night", "seed": N, "jitter": 0.2, "failures": 0.1, "levels": {"decor": 0}, "daylight": 0.3}`처럼 세부를 바꿀 수 있습니다. view의 `light_scale`(조명 id별 배율)이 시나리오보다 우선합니다.
+- `{"name": "night", "seed": N, "jitter": 0.2, "failures": 0.1, "levels": {"decor": 0}, "daylight": 0.3}`처럼 세부를 바꿀 수 있습니다. 태양은 `daylight`를 따라가고, `"sun": 0`처럼 따로 정할 수도 있습니다. view의 `light_scale`(조명 id별 배율)이 시나리오보다 우선합니다.
 - `POST /v1/lighting {"scan"}`은 장면의 역할별 조명 수와 시나리오 목록, `{"scan", "scenario"}`는 그 장면에서 실제로 바뀌는 값(`light_scale`, `daylight`, `emergency`)을 돌려줍니다. 클라이언트: `RenderClient.lighting(scan, scenario)`.
 - 시나리오를 바꿔도 커널 재녹화가 없습니다(GYEONGGI14_02, 640x480 128 spp: 시나리오 전환 직후 한 장 0.24초, normal과 같음). 광원 샘플링 표만 다시 만듭니다(0.01초).
 - **조명 실험에는 `"camera": true`와 `"denoise": true`를 함께 쓰세요.** 기본 `rgb`(미리보기)는 프레임마다 상위 0.5% 밝기를 흰색에 맞춥니다. 그래서 dim이나 outage_night도 normal과 평균 밝기가 거의 같고 잡음도 없어, 조명 차이가 지워집니다.

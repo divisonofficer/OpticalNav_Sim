@@ -6594,7 +6594,7 @@ class Renderer:
             merged.update(dict(light_scale))
             light_scale = tuple(sorted((k, float(v)) for k, v in merged.items() if float(v) != 1.0))
             env_scale *= float(res["daylight"])
-            sun = float(res["daylight"])
+            sun = float(res["sun"])
         look = (lights, env_map, env_scale, env_rot % 360.0, bands, flash_band, tuple(sorted(nir.items())), lighting,
                 mirrors, lamps, flash_scale, flash_pdf, flash_offset, max_depth, caustics, split, nir_range, rr_depth,
                 renderer, raster_aa, placed, moved, solid_filter, light_scale, ris, glass_nee, secondary_lod,

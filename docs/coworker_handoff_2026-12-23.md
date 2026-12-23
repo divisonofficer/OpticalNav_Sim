@@ -150,7 +150,7 @@ nir_linear = out["nir_linear"]   # float32 0..1      ISP의 감마 전, 블랙�
 
 ### 조명 바꾸기
 
-view에 `"scenario"`를 넣습니다: `normal`, `night`, `evening_ambient`, `dim`, `after_hours`(퇴근 후), `outage_night`(밤 정전), `outage_day`. 준비 시간 없이 바로 바뀝니다. 자세한 것은 [vln_integration.md](vln_integration.md) 3.1절에 있습니다.
+view에 `"scenario"`를 넣습니다: `normal`, `night`, `evening_ambient`, `dim`, `after_hours`(퇴근 후), `dim_evening`(RGB로는 가구가 잘 안 보이는 아주 어두운 저녁), `outage_night`(밤 정전), `outage_day`. 준비 시간 없이 바로 바뀝니다. 자세한 것은 [vln_integration.md](vln_integration.md) 3.1절에 있습니다.
 
 ## 4. 옛 결과와 비교할 때
 

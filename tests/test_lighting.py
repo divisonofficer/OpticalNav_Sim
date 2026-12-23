@@ -87,6 +87,21 @@ def test_equal_lights_keep_their_own_radiance_parameters():
     assert all(abs(q / p - 1.0) < 1e-5 for p, q in zip(a, b))
 
 
+def test_dim_evening_has_sky_light_without_the_sun():
+    from opticalnav_sim import lighting
+
+    roles = {"panel": "main", "pendant": "task", "strip": "decor"}
+    out = lighting.resolve("dim_evening", roles)
+    assert out["daylight"] == 0.01 and out["sun"] == 0.0 and out["light_scale"] == {"panel": 0.0, "pendant": 0.0003, "strip": 0.0015}
+    assert "dim_evening" not in lighting.DEFAULT_MIX      # seeded draws stay as they were
+    for name in lighting.SCENARIOS:      # every other scenario: the sun goes with the sky, as before
+        r = lighting.resolve(name, roles)
+        assert name == "dim_evening" or r["sun"] == r["daylight"]
+    r = lighting.resolve({"name": "normal", "daylight": 0.3, "seed": 1}, roles)
+    assert r["sun"] == r["daylight"] == 0.3
+    assert lighting.resolve({"name": "dim_evening", "sun": 0.01}, roles)["sun"] == 0.01
+
+
 def test_after_hours_leaves_a_few_dimmed_lights_and_no_daylight():
     from opticalnav_sim import lighting
     roles = {**{f"ceiling_{i}": "main" for i in range(12)}, "pendant": "task", "shelf": "decor", "exit": "sign"}
