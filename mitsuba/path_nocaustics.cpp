@@ -590,6 +590,23 @@ public:
         }
     }
 
+    /// glass_nee: what an interface's specular_transmittance takes from the light: the dielectric's own transmission sample
+    /// straight on, over the Fresnel share and radiance scale it holds besides (known from the direction it bends to)
+    UnpolarizedSpectrum glass_tint(const SurfaceInteraction3f &hsi, const BSDFPtr &bsdf, Mask active) const {
+        SurfaceInteraction3f si(hsi);
+        // 30 degrees off the normal on the air side or the glass side: far from total reflection, and the bend tells eta
+        si.wi = Vector3f(.5f, 0.f, dr::copysign(Float(.8660254f), Frame3f::cos_theta(hsi.wi)));
+        BSDFContext ctx;
+        ctx.type_mask = +BSDFFlags::DeltaTransmission;
+        auto [bs, w] = bsdf->sample(ctx, si, Float(.5f), Point2f(.5f), active);
+        Float sin_t = dr::norm(Vector2f(bs.wo.x(), bs.wo.y())), eta = .5f / dr::maximum(sin_t, 1e-4f);   // n_t / n_i
+        Float ct = dr::safe_sqrt(1.f - sin_t * sin_t), ci = .8660254f;
+        Float rs = (ci - eta * ct) / (ci + eta * ct), rp = (eta * ci - ct) / (eta * ci + ct);
+        Float rest = (1.f - .5f * (rs * rs + rp * rp)) / (eta * eta);
+        UnpolarizedSpectrum tint = unpolarized_spectrum(w) / dr::maximum(rest, 1e-4f);
+        return dr::select(active && bs.pdf > 0.f, dr::clamp(tint, 0.f, 1.f), UnpolarizedSpectrum(1.f));
+    }
+
     /// far_albedo: an unpolarized value as a path of type ``S`` carries it (a depolarizer in polarized variants)
     template <typename S> S unpolarized_as(const UnpolarizedSpectrum &v) const {
         if constexpr (is_polarized_v<Spectrum> && std::is_same_v<S, Spectrum>)
@@ -1035,6 +1052,9 @@ public:
            (blocked, transmission from the light to the shading point, went through glass). A symbolic loop: traced once. */
         auto glass_shadow = [&](const SurfaceInteraction3f &si, const DirectionSample3f &ds, Mask active) {
             Mask glass_on = !m_glass_nee ? Mask(false) : m_runtime ? Mask(m_rt_glass != 0u) : Mask(true);
+            // a directional light keeps being stopped by glass: no BSDF sample finds it there either, so letting it in would
+            // add light (sunlight behind panes), where the lamps' light only changes hands
+            glass_on &= !ds.delta;
             Ray3f sray = si.spawn_ray_to(ds.p);
             S T(1.f);
             Mask blocked = false, through = false, done = !active;
@@ -1061,7 +1081,8 @@ public:
                     Mask glass = hit && !hid && !nul && glass_on && has_flag(fl, BSDFFlags::DeltaTransmission) &&
                                  !has_flag(fl, BSDFFlags::Smooth);
                     Mask stop = hit && !hid && !glass && (!nul || opaque);
-                    dr::masked(T, glass) = T * glass_transmission<S>(hsi, sray.d);
+                    if (m_glass_nee)
+                        dr::masked(T, glass) = T * glass_transmission<S>(hsi, sray.d) * unpolarized_as<S>(glass_tint(hsi, hb, glass));
                     through |= glass;
                     blocked |= stop;
                     done |= !hit || stop;
