@@ -61,7 +61,8 @@ SENSOR_DENOISE_MIN_SPP = int(os.environ.get("OPTICALNAV_SENSOR_DENOISE_MIN_SPP",
 # rest, in recordings and through the render API the materials stay exact. OPTICALNAV_ROBOT_MOVING_EXACT=1: exact here too.
 # light_cache 2: after two rough bounces a path takes the lamps' light from a table (lightcache.py); RGB 2 to 8 % brighter (four
 # views, 14,400 spp), in places a quarter; NIR within 4 %; a quarter of the frame time less (docs/render_speed_512.md).
-MOVING_LOOK = {} if os.environ.get("OPTICALNAV_ROBOT_MOVING_EXACT", "0") != "0" else {"far_albedo": True, "far_albedo_m": [0.0, 0.001], "light_cache": 2}
+# rough_mean: procedural roughness by its mean over the surface, where the scene has them (server.roughness_means_text).
+MOVING_LOOK = {} if os.environ.get("OPTICALNAV_ROBOT_MOVING_EXACT", "0") != "0" else {"far_albedo": True, "far_albedo_m": [0.0, 0.001], "light_cache": 2, "rough_mean": True}
 MEASURE_WORKERS = max(1, int(os.environ.get("OPTICALNAV_ROBOT_MEASURE_WORKERS", "6")))
 # renders of one sensor under way at once while the robot moves (the reading of the frame before runs beside them, see _measure). A whole turn
 # on GYEONGGI14_03, 16 spp, 1 / 2 / 3: 15.4 / 22.5 / 18.7 frames a second, 62 / 91 / 156 ms old (2026-12-22; 3: 24.8 in another run)

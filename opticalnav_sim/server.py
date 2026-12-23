@@ -26,6 +26,7 @@ import argparse
 import contextlib
 import gc
 import hmac
+import hashlib
 import io
 import json
 import collections
@@ -862,6 +863,36 @@ def _program_preview(m) -> str:
     if ref:
         return f'<ref name="{name}" id="{ref.group(1)}" />'
     return f'<rgb name="{name}" value="{col.group(1) if col else "0.5 0.5 0.5"}" />'
+
+
+def roughness_key(program: str, ramps: str = "") -> str:
+    """A procedural program's name in roughness_means.json: its text's hash."""
+    return hashlib.sha1(f"{program}|{ramps}".encode()).hexdigest()[:16]
+
+
+def roughness_means_text(text: str, folder: Path) -> tuple[str, int]:
+    """Every roughness (``alpha``) program whose mean over its surfaces is in the scene's roughness_means.json
+    (tools/roughness_means.py; a few KB beside base.xml, which stays as it is) gets that value: a
+    view's "rough_mean" renders with a recording of its own that holds the means and none of those programs (Resident._traced).
+    Returns (text, programs)."""
+    try:
+        means = json.loads((folder / "roughness_means.json").read_text())["means"]
+    except (OSError, ValueError, KeyError):
+        return text, 0
+    n = 0
+
+    def one(m):
+        nonlocal n
+        if m.group(1) != "alpha":
+            return m.group(0)
+        program, ramps = _PROGRAM_VALUE.search(m.group(2)), re.search(r'name="ramps" value="([^"]*)"', m.group(2))
+        mean = means.get(roughness_key(program.group(1), ramps.group(1) if ramps else "")) if program else None
+        if mean is None:
+            return m.group(0)
+        n += 1
+        return (f'<texture name="alpha" type="cyclestex">{m.group(2)}'
+                f'<float name="flat_value" value="{max(float(mean), 0.01):.5f}" /></texture>')
+    return _CYCLESTEX.sub(one, text), n
 
 
 def procedural_off_text(text: str) -> str:
@@ -2567,6 +2598,7 @@ class Look:
     glass_nee: bool = True           # light samples through thin glass (GLASS_NEE): off for this view when False
     secondary_lod: bool = True       # fewer noise octaves after the first vertex (SECONDARY_LOD): exact when False
     far_albedo: bool = True          # far surfaces' indirect light by albedo (FAR_ALBEDO): exact when False
+    rough_mean: bool = False         # roughness programs by their mean values (roughness_means_text): a moving camera's
     light_cache: int = 0             # a path ends at a table of the lights' light after this many rough bounces (LIGHT_CACHE); 0: traced on
     far_albedo_m: tuple = ()         # its band (near, far) in metres; () the server's FAR_ALBEDO_M
     light_scale: tuple = ()          # ((light id, factor), ...): single lights dimmed, brightened or off (0), e.g. clicked
@@ -2922,6 +2954,7 @@ class Resident:
     recording, so later changes replay the same recording."""
 
     hidden_specular = False  # the plugin knows ``hidden_specular`` (set by the server at start)
+    flat_programs = False    # the plugin cyclestex knows ``flat_value`` (set by the server at start)
     shadow_rays = False      # the plugin knows ``shadow_loop`` (SHADOW_LOOP; set by the server at start)
 
     def __init__(self, mi, xml: Path, mode: str, flash: dict | None = None, freeze: bool = False,
@@ -2934,6 +2967,11 @@ class Resident:
         self.rgbn = "_rgbn" in mi.variant()
         started = time.monotonic()
         text = lit_scene_text(xml, flash_xml) if flash_xml is not None else xml.read_text()
+        self.flat_roughness = 0   # roughness programs with a mean value
+        if Resident.flat_programs:
+            text, self.flat_roughness = roughness_means_text(text, xml.parent)
+            if self.flat_roughness:
+                print(f"[resident] {self.flat_roughness} roughness programs with a mean value (a view's \"rough_mean\")", flush=True)
         text = noise_octaves_text(flatten_blends_text(text) if FLATTEN_BLENDS else text)
         if bodies:  # robots and their equipment (bodies.scene_xml): instances a view places (set_bodies)
             end = text.rindex("</scene>")
@@ -3582,6 +3620,8 @@ class Resident:
             tail += ("unpolarized",)
         if getattr(self, "polar_paths", "full") != "full":
             tail += ("polar_paths", self.polar_paths)
+        if getattr(self, "rough_mean", False):
+            tail += ("rough_mean",)
         if getattr(self, "phasor", ()) and pass_name == "flash":   # its own integrator, its own film channels
             tail += ("phasor", tuple(self.phasor))
         return (int(spp), int(width), int(height), pass_name) + tail
@@ -3591,6 +3631,15 @@ class Resident:
         call (one frozen replay a frame instead of two: Dr.Jit walks the scene's inputs once per replay)."""
         names = (("split",) if self.split else ("passive", "flash")) if pass_name == "active" else (pass_name,)
         return tuple(self.integrator(n, sky) for n in names)
+
+    def _traced(self, flat: bool, *args):
+        """render_passes, traced with roughness programs by their means (``flat``) or run (cyclestex ``flat_value``). Each recording
+        carries its own ``flat``: one that is made again (_absorb) keeps its form whatever the view shown now asks."""
+        os.environ["OPTICALNAV_CTEX_FLAT"] = "1" if flat else "0"
+        try:
+            return self.render_passes(*args)
+        finally:
+            os.environ["OPTICALNAV_CTEX_FLAT"] = "0"
 
     def render_passes(self, scene, sensor, integrators: tuple, spp: int, seed):
         """The sum of one render per integrator (same sensor, spp and seed). A two-pass frame is linear in
@@ -4488,6 +4537,7 @@ class Resident:
         self.clamp_indirect = float(look.clamp_indirect)  # likewise
         self.glass_split = float(look.glass_split)        # likewise
         self.polar_paths = "full" if self.unpolarized else look.polar_paths   # a constant of the traced code: a recording of its own
+        self.rough_mean = bool(look.rough_mean and self.unpolarized and getattr(self, "flat_roughness", 0))   # likewise
         self.mosaic_film = None                                               # (width, spp) of a pass, for a mosaic's integrator
         self.glass_nee = bool(look.glass_nee)  # light samples through glass (likewise)
         self.secondary_lod = bool(look.secondary_lod)  # fewer noise octaves after the first vertex (likewise)
@@ -4512,7 +4562,7 @@ class Resident:
             total, done, acc, i = int(spp), 0, None, 0
             while done < total:
                 n = min(SPP_CHUNK[self.mode], total - done)
-                img = np.array(self.render_passes(self.scene, dual if dual is not None else self.sensor, its, n,
+                img = np.array(self._traced(getattr(self, "rough_mean", False), self.scene, dual if dual is not None else self.sensor, its, n,
                                                   (int(seed) + 104729 * i) & 0xFFFFFFFF), dtype=np.float64) * n
                 acc = img if acc is None else acc + img
                 done, i = done + n, i + 1
@@ -4790,6 +4840,7 @@ class Resident:
         key = self._key(spp, width, height, pass_name, dual, sky)
         if key in self.frozen:
             return
+        flat = bool(getattr(self, "rough_mean", False))
         print(f"[freeze] new recording: {self.name} {key}", flush=True)
         rss_before = host_rss_gb()
         mi, its = self.mi, self.pass_integrators(pass_name, sky)
@@ -4798,26 +4849,26 @@ class Resident:
         with ACTIVITY.doing(f"recording {spp} spp {width}x{height}" + ("" if pass_name == "own" else f" {pass_name}")):
             # the integrators are inputs too: their light grid (light_grid) is arrays a recording must not capture
             if dual is not None:  # scene and dual sensor are inputs: slot poses change between frames
-                frozen = static_cache(dr.freeze(lambda scene, sn, it_, sd, n=spp: self.render_passes(scene, sn, it_, n, sd),
+                frozen = static_cache(dr.freeze(lambda scene, sn, it_, sd, n=spp, flat=flat: self._traced(flat, scene, sn, it_, n, sd),
                                                 backend=dr.JitBackend.CUDA, auto_opaque=False,
                                                 warn_after=FREEZE_WARN_AFTER))
                 self.frozen_args[key] = (self.scene, dual, its)
                 self._settle(frozen, self.scene, dual, its)
             elif self.sensor_input:
                 scene = self.scene
-                frozen = dr.freeze(lambda sn, it_, sd, n=spp: self.render_passes(scene, sn, it_, n, sd),
+                frozen = dr.freeze(lambda sn, it_, sd, n=spp, flat=flat: self._traced(flat, scene, sn, it_, n, sd),
                                    backend=dr.JitBackend.CUDA, auto_opaque=False, warn_after=FREEZE_WARN_AFTER)
                 self.frozen_args[key] = (self.sensor, its)
                 self._settle(frozen, self.sensor, its)
             elif STATIC_CACHE and hasattr(getattr(dr.freeze(lambda: None), "frozen", None), "static_cache"):
                 # the scene's sensor as an argument too: the film the render writes sits on it (static_cache)
-                frozen = static_cache(dr.freeze(lambda scene, sn, it_, sd, n=spp: self.render_passes(scene, sn, it_, n, sd),
+                frozen = static_cache(dr.freeze(lambda scene, sn, it_, sd, n=spp, flat=flat: self._traced(flat, scene, sn, it_, n, sd),
                                                 backend=dr.JitBackend.CUDA, auto_opaque=False,
                                                 warn_after=FREEZE_WARN_AFTER))
                 self.frozen_args[key] = (self.scene, self.sensor, its)
                 self._settle(frozen, self.scene, self.sensor, its)
             else:
-                frozen = dr.freeze(lambda scene, it_, sd, n=spp: self.render_passes(scene, None, it_, n, sd),
+                frozen = dr.freeze(lambda scene, it_, sd, n=spp, flat=flat: self._traced(flat, scene, None, it_, n, sd),
                                    backend=dr.JitBackend.CUDA, auto_opaque=False, warn_after=FREEZE_WARN_AFTER)
                 self.frozen_args[key] = (self.scene, its)
                 self._settle(frozen, self.scene, its)
@@ -5253,6 +5304,7 @@ class Renderer:
         # path_nocaustics's "hidden": the room softboxes stay out of the camera's view (an older plugin: they show)
         self.has_hidden = self.has_nocaustics and self._has_plugin({"type": "path_nocaustics", "hidden": FILL_PREFIX})
         # an older plugin lacks ``hidden_specular``: such lights then show in reflections and through glass
+        Resident.flat_programs = self._has_plugin({"type": "cyclestex", "program": "const 1", "flat_value": 0.5})
         Resident.hidden_specular = self.has_hidden and self._has_plugin(
             {"type": "path_nocaustics", "hidden": HIDDEN_LIGHT_PREFIX, "hidden_specular": HIDDEN_SPEC_PREFIX})
         Resident.shadow_rays = SHADOW_LOOP and self.has_nocaustics and self._has_plugin(
@@ -6403,6 +6455,9 @@ class Renderer:
                 raise ValueError('"transient" needs a flash that lights the near-infrared band ("flash_band": "nir")')
             far_albedo = False
         far_albedo_m = tuple(float(v) for v in (view.get("far_albedo_m") or ()))[:2]
+        rough_mean = bool(view.get("rough_mean", False))   # procedural roughness by its mean (roughness_means_text): unpolarized views only
+        if rough_mean and mode != "rgb":
+            raise ValueError('"rough_mean" is for unpolarized views ("mode": "rgb"): polarization keeps the materials as they are')
         light_cache = int(view.get("light_cache") or 0)   # paths end at the light cache after this many rough bounces (LIGHT_CACHE)
         if not 0 <= light_cache <= 16:
             raise ValueError("light_cache is 0 (off) .. 16 rough bounces")
@@ -6519,7 +6574,7 @@ class Renderer:
                 mirrors, lamps, flash_scale, flash_pdf, flash_offset, max_depth, caustics, split, nir_range, rr_depth,
                 renderer, raster_aa, placed, moved, solid_filter, light_scale, ris, glass_nee, secondary_lod,
                 far_albedo, far_albedo_m, sun, shutter, blurs, portal, phasor, transient, nir_materials_on, max_radiance,
-                clamp_indirect, cap_passes, glass_split, light_cache, polar_paths)
+                clamp_indirect, cap_passes, glass_split, light_cache, polar_paths, rough_mean)
         return (scan, variant, mode, width, height, hfov, spp, seed, denoise, look), c2w
 
     def _start(self, key: tuple, cams: list, submitted: float, depth: bool = False, hfovs: list | None = None,
@@ -6541,7 +6596,7 @@ class Renderer:
                                                                         solid_filter, light_scale, ris, glass_nee,
                                                                         secondary_lod, far_albedo, far_albedo_m,
                                                                         sun, shutter, blurs, portal, phasor, transient, nir_materials_on, max_radiance,
-                                                                        clamp_indirect, cap_passes, glass_split, light_cache, polar_paths) = key
+                                                                        clamp_indirect, cap_passes, glass_split, light_cache, polar_paths, rough_mean) = key
         if renderer == "cycles":  # a Blender process, not a Mitsuba scene: nothing of the path tracer is loaded for it
             return self._cycles_start(key, cams, started - submitted)
         if only_resident and not any(k[0] == scan for k in self.cache):
@@ -6593,13 +6648,13 @@ class Renderer:
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, cap_passes=cap_passes, glass_split=glass_split, polar_paths=polar_paths, glass_nee=glass_nee, secondary_lod=secondary_lod,
-                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, light_cache=light_cache, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)}
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, light_cache=light_cache, rough_mean=rough_mean, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)}
             else:  # one band per render
                 looks = {b: Look(hidden, lights, env, env_scale, env_rot, band=b, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
                                flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, cap_passes=cap_passes, glass_split=glass_split, polar_paths=polar_paths, glass_nee=glass_nee, secondary_lod=secondary_lod,
-                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, light_cache=light_cache, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)
+                               far_albedo=far_albedo, far_albedo_m=far_albedo_m, light_cache=light_cache, rough_mean=rough_mean, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)
                          for b in {"rgb": (0,), "nir": (1,), "both": (0, 1)}[bands]}
             if renderer in ("raster", "solid"):  # the rasterized preview (raster.py): drawn here, one image a view
                 return self._raster_start(key, resident, cams, next(iter(looks.values())), follow, started - submitted,

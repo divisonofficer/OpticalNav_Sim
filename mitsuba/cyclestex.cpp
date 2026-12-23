@@ -36,6 +36,11 @@ Dr.Jit arithmetic inside the render kernel (no interpreter at render time).
  * - ramps
    - |string|
    - Colour ramp tables, 256 RGBA entries each (Cycles' RAMP_TABLE_SIZE), numbers separated by spaces.
+ * - flat_value
+   - |float|
+   - A float socket's (a roughness's) quick form: a render traced while the environment has OPTICALNAV_CTEX_FLAT=1 looks this
+     value up and holds no code of the program. A frozen recording keeps the form it was traced in. (A switch read at render
+     time left the programs in the kernel and most of their cost with them.) (Default: absent, the program always)
  * - preview
    - |texture|
    - What a viewer without this plugin shows (the raster preview reads ``preview.data``): the material's main image
@@ -81,6 +86,8 @@ public:
         for (int k = 0; k < MaxImages; ++k)
             m_img[k] = props.get_texture<Texture>("img" + std::to_string(k), 0.f);
         m_preview = props.get_texture<Texture>("preview", .5f);
+        m_has_flat = props.has_property("flat_value");
+        m_flat_value = dr::opaque<Float>(props.get<ScalarFloat>("flat_value", .5f));   // data, not code: one callable for all
         m_bump_strength = props.get<ScalarFloat>("bump_strength", 1.f);
         m_bump_distance = props.get<ScalarFloat>("bump_distance", 1.f);
         // OPTICALNAV_CTEX_BUMP=0: a height's gradient is 0 (no relief), to measure what the three runs of a bump cost
@@ -760,7 +767,14 @@ public:
 
     Float eval_1(const SurfaceInteraction3f &si, Mask active) const override {
         MI_MASKED_FUNCTION(ProfilerPhase::TextureEvaluate, active);
+        if (m_has_flat && flat_trace())
+            return m_flat_value;
         return run(si, active).x();   // a float socket's program ends broadcast (the converter adds gray / avg)
+    }
+    /// Read while a render is traced: that recording then holds no program behind a roughness with a flat value at all
+    static bool flat_trace() {
+        const char *e = std::getenv("OPTICALNAV_CTEX_FLAT");
+        return e && std::strcmp(e, "1") == 0;
     }
 
     /// The height's gradient over (u, v) for Mitsuba's ``bumpmap``: the program again 1 cm along dp_du and along dp_dv
@@ -807,6 +821,8 @@ protected:
     std::vector<Ins> m_prog;
     ref<Texture> m_img[MaxImages];
     ref<Texture> m_preview;
+    bool m_has_flat = false;
+    Float m_flat_value;
     FloatStorage m_ramps;
     int m_n_ramps = 0;
     ScalarFloat m_mean = .5f;
@@ -830,6 +846,8 @@ protected:
                 drjit::traverse_1_fn_ro(m_img[k], payload, fn);
         if (!scene_level(m_preview.get()))
             drjit::traverse_1_fn_ro(m_preview, payload, fn);
+        if (m_has_flat)
+            drjit::traverse_1_fn_ro(m_flat_value, payload, fn);
         drjit::traverse_1_fn_ro(m_ramps, payload, fn);
     }
 
@@ -842,6 +860,8 @@ protected:
                 drjit::traverse_1_fn_rw(m_img[k], payload, fn);
         if (!scene_level(m_preview.get()))
             drjit::traverse_1_fn_rw(m_preview, payload, fn);
+        if (m_has_flat)
+            drjit::traverse_1_fn_rw(m_flat_value, payload, fn);
         drjit::traverse_1_fn_rw(m_ramps, payload, fn);
     }
 };
