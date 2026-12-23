@@ -160,8 +160,8 @@ public:
         m_ris = props.get<uint32_t>("ris", 0);
         /* glass_nee: light samples go on through thin glass (a smooth dielectric: delta transmission and nothing else) as
            a straight line, times each interface's Fresnel transmission (a Mueller matrix in polarized variants, IOR
-           glass_eta), instead of being blocked; and a BSDF-sampled path that reaches a light through such glass alone
-           after its last rough bounce is no longer counted (the light sample has it). Window panes: a street lit by
+           glass_eta), instead of being blocked, the sun's and hidden lights' too (no other sample brings those); a BSDF-sampled
+           path through such glass alone is weighed against them (MIS). Window panes: a street lit by
            the rooms behind them came only through refraction paths a BSDF sample rarely finds (PH56's lit windows).
            Thin-pane approximation: the pane's sideways shift and total internal reflection are ignored. With
            runtime_settings, rt_glass (0: off, as before) switches it per frame. */
@@ -1052,9 +1052,6 @@ public:
            (blocked, transmission from the light to the shading point, went through glass). A symbolic loop: traced once. */
         auto glass_shadow = [&](const SurfaceInteraction3f &si, const DirectionSample3f &ds, Mask active) {
             Mask glass_on = !m_glass_nee ? Mask(false) : m_runtime ? Mask(m_rt_glass != 0u) : Mask(true);
-            // a directional light keeps being stopped by glass: no BSDF sample finds it there either, so letting it in would
-            // add light (sunlight behind panes), where the lamps' light only changes hands
-            glass_on &= !ds.delta;
             Ray3f sray = si.spawn_ray_to(ds.p);
             S T(1.f);
             Mask blocked = false, through = false, done = !active;
@@ -1274,9 +1271,6 @@ public:
                     hit_active &= (m_rt_caustics != 0u) || !ls.prev_caustic;
                 else if (!m_caustics)
                     hit_active &= !ls.prev_caustic;
-                // glass_nee: light reached through glass alone after a rough bounce is the light samples' now
-                if (m_glass_nee)
-                    hit_active &= !(ls.glass_chain && (m_runtime ? Mask(m_rt_glass != 0u) : Mask(true)));
                 // the environment: daylight's near-infrared share in the near-infrared lane (RGBN) or slot
                 if (m_cache_fill)
                     hit_active &= ls.depth > 0u;
@@ -1351,7 +1345,6 @@ public:
             DirectionSample3f ds = dr::zeros<DirectionSample3f>();
             S em_weight = dr::zeros<S>();
             Vector3f wo = dr::zeros<Vector3f>();
-            Mask glass_through = false;   // glass_nee: this light sample went through glass (no BSDF sample competes)
 
             if (dr::any_or<true>(active_em)) {
                 // Sample the emitter
@@ -1388,7 +1381,6 @@ public:
                             dr::masked(em_weight, sampled) = T * em_weight;
                             dr::masked(em_weight, occluded) = 0.f;
                             dr::masked(ds.pdf, occluded) = 0.f;
-                            glass_through = sampled && through && !occluded;
                         }
                     } else if (!hidden_shapes.empty() || !pass_shapes.empty()) {
                         Mask sampled = active_em && (ds.pdf != 0.f);
@@ -1513,7 +1505,7 @@ public:
 
                 // Compute the MIS weight
                 Float mis_em =
-                    dr::select(ds.delta || glass_through, 1.f, mis_weight(ds.pdf, bsdf_pdf_mis));
+                    dr::select(ds.delta, 1.f, mis_weight(ds.pdf, bsdf_pdf_mis));
 
                 // Accumulate, being careful with polarization (see spec_fma)
                 Float ph1 = m_phasor_w.empty() ? Float(0.f) : phasor_scalar(ls.result);
@@ -1604,6 +1596,10 @@ public:
                 Mask glass_t = has_flag(bsdf_sample.sampled_type, BSDFFlags::DeltaTransmission) &&
                                has_flag(fl, BSDFFlags::DeltaTransmission) && !has_flag(fl, BSDFFlags::Smooth);
                 dr::masked(ls.glass_chain, moved) = glass_t && (ls.glass_chain || !ls.prev_bsdf_delta);
+                /* Straight on through glass after a rough vertex, as through a null surface: that vertex's pdf and state stand, so
+                   a light behind is weighed (MIS) against the light sample that crosses the same glass, and a hidden_specular light
+                   is met as from the vertex itself. The light samples alone left white dots on glossy metal behind panes. */
+                moved &= !(glass_t && !ls.prev_bsdf_delta && (m_runtime ? Mask(m_rt_glass != 0u) : Mask(true)));
             }
 
             // Information about the current vertex needed by the next iteration
