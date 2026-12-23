@@ -1176,17 +1176,32 @@ def strip_unreferenced(text: str, keep=()) -> tuple[str, int]:
         removed |= dead
 
 
+def shared_temp_file(name: str, write) -> Path:
+    """A small file every server on this host uses, at one path (it is named in the scene XML). ``write(path)`` fills a
+    file of this process, which then takes the name in one step: another server never reads it half written."""
+    import tempfile
+
+    path = Path(tempfile.gettempdir()) / name
+    fd, part = tempfile.mkstemp(prefix=path.stem + "_", suffix=path.suffix, dir=path.parent)
+    os.close(fd)
+    try:
+        write(Path(part))
+        os.chmod(part, 0o644)
+        os.replace(part, path)
+    except BaseException:
+        Path(part).unlink(missing_ok=True)
+        raise
+    return path
+
+
 def unit_rectangle_ply() -> Path:
     """Mitsuba's ``rectangle`` as a two-triangle PLY mesh (the same vertices, uvs and emitting side)."""
     if not _UNIT_RECT:
-        import tempfile
-
-        path = Path(tempfile.gettempdir()) / "opticalnav_unit_rectangle.ply"
-        path.write_text("ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\n"
-                        "property float z\nproperty float u\nproperty float v\nelement face 2\n"
-                        "property list uchar int vertex_indices\nend_header\n"
-                        "-1 -1 0 0 0\n1 -1 0 1 0\n1 1 0 1 1\n-1 1 0 0 1\n3 0 1 2\n3 2 3 0\n")
-        _UNIT_RECT.append(path)
+        text = ("ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\n"
+                "property float z\nproperty float u\nproperty float v\nelement face 2\n"
+                "property list uchar int vertex_indices\nend_header\n"
+                "-1 -1 0 0 0\n1 -1 0 1 0\n1 1 0 1 1\n-1 1 0 0 1\n3 0 1 2\n3 2 3 0\n")
+        _UNIT_RECT.append(shared_temp_file("opticalnav_unit_rectangle.ply", lambda p: p.write_text(text)))
     return _UNIT_RECT[0]
 
 
@@ -1194,17 +1209,14 @@ def unit_disk_ply(segments: int = 32) -> Path:
     """A unit disk in z = 0 facing +z, as a PLY fan (a pendant's glowing opening; moved by its vertices like
     the rectangle lights, so lighting modes never re-record)."""
     if not _UNIT_DISK:
-        import tempfile
-
-        path = Path(tempfile.gettempdir()) / f"opticalnav_unit_disk_{segments}.ply"
         rim = [(math.cos(2 * math.pi * i / segments), math.sin(2 * math.pi * i / segments)) for i in range(segments)]
         verts = ["0 0 0 0.5 0.5"] + [f"{x:.6f} {y:.6f} 0 {0.5 + 0.5 * x:.6f} {0.5 + 0.5 * y:.6f}" for x, y in rim]
         faces = [f"3 0 {i + 1} {(i + 1) % segments + 1}" for i in range(segments)]  # counter-clockwise from +z
-        path.write_text("ply\nformat ascii 1.0\n" f"element vertex {len(verts)}\n"
-                        "property float x\nproperty float y\nproperty float z\nproperty float u\nproperty float v\n"
-                        f"element face {segments}\nproperty list uchar int vertex_indices\nend_header\n"
-                        + "\n".join(verts + faces) + "\n")
-        _UNIT_DISK.append(path)
+        text = ("ply\nformat ascii 1.0\n" f"element vertex {len(verts)}\n"
+                "property float x\nproperty float y\nproperty float z\nproperty float u\nproperty float v\n"
+                f"element face {segments}\nproperty list uchar int vertex_indices\nend_header\n"
+                + "\n".join(verts + faces) + "\n")
+        _UNIT_DISK.append(shared_temp_file(f"opticalnav_unit_disk_{segments}.ply", lambda p: p.write_text(text)))
     return _UNIT_DISK[0]
 
 
@@ -2556,11 +2568,8 @@ _BLANK_ENV: list[Path] = []
 def blank_env_file(mi) -> Path:
     """An ENV_RES image file to create envmap emitters from (their pixels are written after loading)."""
     if not _BLANK_ENV:
-        import tempfile
-
-        path = Path(tempfile.gettempdir()) / f"opticalnav_env_{ENV_RES[0]}x{ENV_RES[1]}.exr"
-        mi.Bitmap(np.ones((ENV_RES[1], ENV_RES[0], 3), np.float32)).write(str(path))
-        _BLANK_ENV.append(path)
+        blank = mi.Bitmap(np.ones((ENV_RES[1], ENV_RES[0], 3), np.float32))
+        _BLANK_ENV.append(shared_temp_file(f"opticalnav_env_{ENV_RES[0]}x{ENV_RES[1]}.exr", lambda p: blank.write(str(p))))
     return _BLANK_ENV[0]
 ENV_ID = "environment"
 ENV_EMITTER = re.compile(r'<emitter type="(constant|envmap)"\s*>(.*?)</emitter>', re.S)

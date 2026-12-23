@@ -1512,6 +1512,26 @@ def test_one_server_with_shader_reordering_per_gpu(tmp_path):
     assert server.ser_lock("0", tmp_path) is not None
 
 
+def test_shared_temp_file_is_never_seen_half_written(tmp_path, monkeypatch):
+    """Servers started together write the same temp files: a reader gets a whole file, at the same path every time."""
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    path = server.shared_temp_file("shared.ply", lambda p: p.write_text("old"))
+    assert path == tmp_path / "shared.ply" and path.stat().st_mode & 0o777 == 0o644
+
+    def slow(p):
+        assert p.suffix == ".ply" and p != path
+        p.write_text("n")
+        assert path.read_text() == "old"
+        p.write_text("new")
+
+    assert server.shared_temp_file("shared.ply", slow) == path and path.read_text() == "new"
+    with pytest.raises(OSError):
+        server.shared_temp_file("shared.ply", lambda p: (_ for _ in ()).throw(OSError("disk full")))
+    assert path.read_text() == "new" and [f.name for f in tmp_path.iterdir()] == ["shared.ply"]
+
+
 def test_despeckle_lowers_lone_fireflies_and_keeps_bright_regions():
     """Before the denoiser: a pixel far above all its neighbours goes down to them; a bright patch stays."""
     from opticalnav_sim.server import despeckle
