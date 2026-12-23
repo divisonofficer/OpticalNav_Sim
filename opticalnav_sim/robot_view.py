@@ -59,10 +59,12 @@ SENSOR_DENOISE_MIN_SPP = int(os.environ.get("OPTICALNAV_SENSOR_DENOISE_MIN_SPP",
 # A moving camera's frame on the page: every surface after the first one seen reflects by its albedo alone. GYEONGGI14_03, 64 spp denoised: 332 ->
 # 165 ms, error against 2048 spp the same (RGB 16.3 against 15.9 of 255, NIR 11.0 both; four views), NIR 3 % darker (12 % in one of the four). At
 # rest, in recordings and through the render API the materials stay exact. OPTICALNAV_ROBOT_MOVING_EXACT=1: exact here too.
-# light_cache 2: after two rough bounces a path takes the lamps' light from a table (lightcache.py); RGB 2 to 8 % brighter (four
-# views, 14,400 spp), in places a quarter; NIR within 4 %; a quarter of the frame time less (docs/render_speed_512.md).
+# light_cache 1: from the first rough bounce on a path takes the lamps' light from a table (lightcache.py, 0.5 m cells) in place of tracing
+# on. Against 2 (after two bounces, until 2026-12-23) on GYEONGGI14_03 at 16 spp: glass views 46-49 -> 36-40 ms, indoors 27 -> 21, the
+# white pattern on the steel tanks nearly gone; dark metal brighter and smoother than the reference, NIR indoors 6 % darker
+# (docs/render_speed_512.md).
 # rough_mean: procedural roughness by its mean over the surface, where the scene has them (server.roughness_means_text).
-MOVING_LOOK = {} if os.environ.get("OPTICALNAV_ROBOT_MOVING_EXACT", "0") != "0" else {"far_albedo": True, "far_albedo_m": [0.0, 0.001], "light_cache": 2, "rough_mean": True}
+MOVING_LOOK = {} if os.environ.get("OPTICALNAV_ROBOT_MOVING_EXACT", "0") != "0" else {"far_albedo": True, "far_albedo_m": [0.0, 0.001], "light_cache": 1, "rough_mean": True}
 MEASURE_WORKERS = max(1, int(os.environ.get("OPTICALNAV_ROBOT_MEASURE_WORKERS", "6")))
 # renders of one sensor under way at once while the robot moves (the reading of the frame before runs beside them, see _measure). A whole turn
 # on GYEONGGI14_03, 16 spp, 1 / 2 / 3: 15.4 / 22.5 / 18.7 frames a second, 62 / 91 / 156 ms old (2026-12-22; 3: 24.8 in another run)
