@@ -136,3 +136,24 @@ def test_a_mosaic_is_denoised_angle_by_angle(gpu, bands):
                 guide = albedo[cut] if band == 0 else np.repeat(nir_albedo[cut][..., None], 3, 2)
                 old = server.Renderer._denoise(r, "rgb", light, (guide, normals[cut], np.eye(4)), gain=gain)
                 np.testing.assert_allclose(image[cut], old if band == 0 else (old @ server.LUMA)[..., None], rtol=1e-3, atol=1e-4)
+
+
+def test_the_guides_show_what_is_behind_a_pane(gpu):
+    """Stopped at the glass, everything behind it had the albedo 0 and the pane's normal."""
+    mi = gpu
+    T = mi.ScalarTransform4f
+    wall = {"type": "rectangle", "to_world": T().translate([0, 0, -3]).rotate([0, 1, 0], 30).scale(4),
+            "bsdf": {"type": "diffuse", "reflectance": {"type": "rgb", "value": [0.6, 0.3, 0.1]}}}
+    pane = {"type": "cube", "to_world": T().scale([5, 5, 0.01]), "bsdf": {"type": "dielectric"}}
+
+    def guides(through, **more):
+        r = server.Resident.__new__(server.Resident)
+        r.mi, r.scene = mi, mi.load_dict({"type": "scene", "wall": wall, **more})
+        c2w = np.eye(4)
+        c2w[2, 3] = 2.0
+        return [np.array(x) for x in r.guide_images(c2w, 16, 12, 40.0, through)]
+
+    bare, seen, first = guides(False), guides(True, pane=pane), guides(False, pane=pane)
+    for a, b in zip(bare, seen):
+        np.testing.assert_allclose(b, a, atol=1e-3)
+    assert bare[0].max() > 0.5 and first[0].max() == 0.0

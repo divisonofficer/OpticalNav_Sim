@@ -817,6 +817,8 @@ SECONDARY_LOD = os.environ.get("OPTICALNAV_SECONDARY_LOD", "0") != "0"   # off: 
 # Resident.guide_images) for the OptiX denoiser, which then tells texture and edges from noise the same way in every
 # frame (without them a 16 spp frame's texture came out smeared differently from frame to frame).
 DENOISE_GUIDES = os.environ.get("OPTICALNAV_DENOISE_GUIDES", "1") != "0"
+# the guides show what is behind smooth glass, not the pane (guide_images through; the "aov" outputs keep the first surface)
+GUIDES_THROUGH_GLASS = os.environ.get("OPTICALNAV_GUIDES_THROUGH_GLASS", "1") != "0"
 # A single unpolarized RGBN view denoised without leaving the GPU (Renderer._denoise_gpu): the film, its fireflies and the guides went to the
 # host and back for each band, 12.8 of a 4 spp frame's 46 ms at 512 x 384 against 3.9 on the GPU, the same pictures. 0: as before.
 DENOISE_GPU = os.environ.get("OPTICALNAV_DENOISE_GPU", "1") != "0"
@@ -3892,21 +3894,36 @@ class Resident:
         dr.schedule(inst, mat)
         return inst, mat
 
-    def guide_images(self, c2w: np.ndarray, width: int, height: int, hfov_deg: float):
+    def guide_images(self, c2w: np.ndarray, width: int, height: int, hfov_deg: float, through: bool = False):
         """Queue the denoiser's guides for the camera ``c2w``: (albedo, normals), each a flat H*W*3 Dr.Jit array: the
         diffuse reflectance of the BSDF the ray through each pixel's centre meets first (its procedural textures too)
         and that surface's shading normal in world space (0 where the ray leaves the scene). A frozen function (the
         BSDF call is traced once; the camera goes in as opaque values). An RGBN variant adds a third: the near-infrared lane's
-        reflectance (H*W), the near-infrared image's own guide (a leaf is dark in red and bright there)."""
+        reflectance (H*W), the near-infrared image's own guide (a leaf is dark in red and bright there).
+
+        ``through``: the ray goes straight on through smooth glass (six surfaces at most) to what the pixel shows. Stopped at
+        the pane, all behind it had the albedo 0 and the pane's normal: no edges for the denoiser to keep."""
         import drjit as dr
         mi = self.mi
         self._pixel_dirs(width, height, hfov_deg)
-        key = (int(width), int(height))
+        key = (int(width), int(height), bool(through))
         frozen = self.__dict__.setdefault("_guide_frozen", {})
         if key not in frozen:
             def guides(scene, cx, cy, cz, r, o):
                 d = mi.Vector3f(*(r[i][0] * cx + r[i][1] * cy + r[i][2] * cz for i in range(3)))
-                si = scene.ray_intersect(mi.Ray3f(mi.Point3f(*o), d), ray_flags=mi.RayFlags.All, coherent=True)
+                ray = mi.Ray3f(mi.Point3f(*o), d)
+                if through:
+                    def step(ray, going, n):
+                        si = scene.ray_intersect(ray, ray_flags=mi.RayFlags.Minimal, coherent=True, active=going)
+                        flags = si.bsdf().flags()
+                        pane = (mi.has_flag(flags, mi.BSDFFlags.DeltaTransmission) | mi.has_flag(flags, mi.BSDFFlags.Null)) \
+                            & ~mi.has_flag(flags, mi.BSDFFlags.Smooth)
+                        going = going & si.is_valid() & pane
+                        ray = dr.select(going, si.spawn_ray(d), ray)
+                        return ray, going, n + 1
+                    ray, _, _ = dr.while_loop((ray, dr.full(mi.Bool, True, dr.width(d)), dr.zeros(mi.UInt32, dr.width(d))),
+                                              lambda ray, going, n: going & (n < 6), step, label="guides_through_glass")
+                si = scene.ray_intersect(ray, ray_flags=mi.RayFlags.All, coherent=True)
                 valid = si.is_valid()
                 bsdf = si.bsdf()
                 a = bsdf.eval_diffuse_reflectance(si, valid)
@@ -6698,7 +6715,7 @@ class Renderer:
                     film = resident.intensity_lanes(only[0][0])
                     if len(film.shape) == 3 and film.shape[2] == 4:
                         t_guides = time.perf_counter()
-                        guide = resident.guide_images(cams[0], width, height, hfov)
+                        guide = resident.guide_images(cams[0], width, height, hfov, GUIDES_THROUGH_GLASS)
                         t_clean = time.perf_counter()
                         clean = self._denoise_gpu(film, guide, cams[0], bands)
                         split_ = {**only[0][1], "guides_s": t_clean - t_guides, "clean_s": time.perf_counter() - t_clean}
@@ -6722,7 +6739,7 @@ class Renderer:
                         and len(only) == 1 and len(only[0]) == 2 and hasattr(only[0][0], "array") and hasattr(resident, "guide_images") \
                         and len(only[0][0].shape) == 3 and only[0][0].shape[2] in (19, 20):
                     t_guides = time.perf_counter()
-                    guide = resident.guide_images(cams[0], width, height, hfov)
+                    guide = resident.guide_images(cams[0], width, height, hfov, GUIDES_THROUGH_GLASS)
                     t_clean = time.perf_counter()
                     flat, unpack_stokes = self._denoise_gpu_mosaic(only[0][0], guide, cams[0], bands) if mosaic \
                         else self._denoise_gpu_stokes(only[0][0], guide, cams[0], bands, half)
@@ -6738,7 +6755,7 @@ class Renderer:
                 batch = {b: [resident.render_many(cams, width, height, hfovs or hfov, spp, seed, p, follow, look)
                              for p in passes] for b, look in looks.items()}
             # the denoiser's guides (DENOISE_GUIDES, Resident.guide_images) for a single view, queued behind its passes
-            guides = [resident.guide_images(cams[0], width, height, hfov)] \
+            guides = [resident.guide_images(cams[0], width, height, hfov, GUIDES_THROUGH_GLASS)] \
                 if denoise and not denoised and DENOISE_GUIDES and len(cams) == 1 and hasattr(resident, "guide_images") else None
             if guides is not None:
                 self.dr.eval(*guides[0])
