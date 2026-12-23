@@ -513,6 +513,7 @@ dialog#help::backdrop { background: rgba(5, 8, 10, .62); }
         <label class="f" for="scale" title="DoLP·S1·S2 색 범위"><span>범위</span><input type="range" id="scale" min="0.05" max="1" step="0.05" value="0.2"><span class="v" id="scale-v">0.20</span></label>
         <label class="f" for="ev-rgb" title="RGB 화면의 노출 기준점을 옮깁니다 (1 = 두 배 밝게). 렌더는 다시 하지 않습니다"><span>RGB 노출</span><input type="range" id="ev-rgb" min="-4" max="4" step="0.25" value="0"><span class="v" id="ev-rgb-v">0 EV</span></label>
         <label class="f" for="ev-nir" title="NIR 화면의 노출 기준점을 옮깁니다 (1 = 두 배 밝게). 렌더는 다시 하지 않습니다"><span>NIR 노출</span><input type="range" id="ev-nir" min="-4" max="4" step="0.25" value="0"><span class="v" id="ev-nir-v">0 EV</span></label>
+        <label class="f" for="ev-gamma" title="화면 감마. 2.2가 표준(sRGB)이고, 올리면 어두운 곳과 중간 밝기가 밝아집니다. 흰색과 검정은 그대로입니다. 렌더는 다시 하지 않습니다"><span>감마</span><input type="range" id="ev-gamma" min="1" max="4" step="0.1" value="2.2"><span class="v" id="ev-gamma-v">2.2</span></label>
       </div>
           <div class="fields one" id="ev-nirrange">
         <label class="f" for="nirlow" title="의사 NIR 반사율의 범위. robomituba 식(기본색 c의 dot(max(c, 1−c), 휘도 가중치))은 0.5(중간 회색)~1(검정·흰색)이라 모든 표면이 근적외선을 절반 이상 반사합니다. 그 범위를 [아래, 위]로 옮깁니다. 0.50–1.00이 데이터셋 그대로입니다. 렌더를 다시 기록하지 않습니다."><span>NIR 반사율</span><input type="range" id="nirlow" min="0" max="1" step="0.05" value="0.5" aria-label="NIR 반사율 아래"><input type="range" id="nirhigh" min="0" max="1" step="0.05" value="1" aria-label="NIR 반사율 위"><span class="v" id="nirrange-v">0.50–1.00</span></label>
@@ -1012,7 +1013,7 @@ function subscribe() {
   // the robot's sensors this page shows: the server renders those, and stops when their viewer (or this page) closes
   const sensors = subsShown ? [...new Set(SUBS.filter((x) => x.kind === "sensor" && x.sensor).map((x) => x.sensor))] : [];
   wsSend({ type: "subscribe", panes, sensors, scale: Number($("scale").value),
-           ev: { rgb: Number($("ev-rgb").value), nir: Number($("ev-nir").value) } });
+           ev: { rgb: Number($("ev-rgb").value), nir: Number($("ev-nir").value), gamma: Number($("ev-gamma").value) } });
 }
 const WHAT = { start: "첫 프레임", forward: "이동", move: "이동", turn: "회전", about: "뒤로 돌기", pitch: "고개 돌리기",
   goto: "지도 이동", configure: "설정 변경", fly: "자유 이동", free_off: "그래프로 복귀" };
@@ -1911,6 +1912,18 @@ for (const band of ["rgb", "nir"]) {
   } catch (e) { /* storage blocked: start at 0 */ }
   showEv(band);
   $(`ev-${band}`).addEventListener("input", () => { showEv(band); showImages(); });
+}
+{   // the editor picture's display gamma, kept in this browser
+  const show = () => { $("ev-gamma-v").textContent = Number($("ev-gamma").value).toFixed(1); };
+  try {
+    const saved = Number(localStorage.getItem("opticalnav-gamma"));
+    if (saved >= 1 && saved <= 4) $("ev-gamma").value = saved;
+  } catch (e) { /* storage blocked: 2.2 */ }
+  show();
+  $("ev-gamma").addEventListener("input", () => {
+    show(); showImages();
+    try { localStorage.setItem("opticalnav-gamma", $("ev-gamma").value); } catch (e) { /* not kept */ }
+  });
 }
 $("refit").addEventListener("click", () => {
   if (expCam() !== "editor") return robotExposure({ auto_exposure: true, ev: 0 });   // a robot camera: back to auto, 0 EV

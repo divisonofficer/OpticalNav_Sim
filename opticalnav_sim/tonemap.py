@@ -25,27 +25,37 @@ from .stokes import LUMA, _srgb
 
 EXPOSURE_PERCENTILE = 0.90  # this luminance maps to ~1.0 before roll-off
 WHITE_PERCENTILE = 0.999    # this luminance sits at the roll-off knee
+FILMIC_WHITE_MAX = 4.0      # filmic scales the whole picture by its white: a lamp in view (white 28 to 53) made the room black
+GAMMA = 2.2                 # the display gamma the sRGB curve stands for; another one is applied on top of that curve
 
 
-def reinhard(radiance: np.ndarray, exposure: float, white: float) -> np.ndarray:
+def _display(y: np.ndarray, gamma: float) -> np.ndarray:
+    """Display light 0..1 as 8 bits: the sRGB curve at GAMMA; a higher ``gamma`` lifts the shadows and mid tones, white and black stay."""
+    v = _srgb(y)
+    if gamma != GAMMA:
+        v = np.clip(v, 0.0, 1.0) ** (GAMMA / float(gamma))
+    return np.clip(np.round(v * 255.0), 0, 255).astype(np.uint8)
+
+
+def reinhard(radiance: np.ndarray, exposure: float, white: float, gamma: float = GAMMA) -> np.ndarray:
     """Extended Reinhard per channel, then sRGB: uint8 HxWx3."""
     x = np.clip(np.nan_to_num(np.asarray(radiance, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0),
                 0.0, 1e4) * float(exposure)
     w = max(float(white), 1e-6)
     y = x * (1.0 + x / (w * w)) / (1.0 + x)
-    return np.clip(np.round(_srgb(y) * 255.0), 0, 255).astype(np.uint8)
+    return _display(y, gamma)
 
 
-def filmic(radiance: np.ndarray, exposure: float, white: float) -> np.ndarray:
+def filmic(radiance: np.ndarray, exposure: float, white: float, gamma: float = GAMMA) -> np.ndarray:
     """A filmic S-curve (Narkowicz's fit of the ACES reference rendering transform) per channel, then sRGB:
     uint8 HxWx3. Against ``reinhard`` it keeps more contrast in the mid tones (shadows deeper, wood and cloth
     richer) and rolls the highlights off later and harder, so a window stays a window instead of a white
-    patch. ``white`` is the exposed luminance that lands near paper white, as in reinhard."""
+    patch. ``white`` is the exposed luminance that lands near paper white, as in reinhard, at most FILMIC_WHITE_MAX."""
     x = np.clip(np.nan_to_num(np.asarray(radiance, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0),
                 0.0, 1e4) * float(exposure)
-    x = x * (1.5 / max(float(white), 1e-6))  # ``white`` lands at 1.5 on the curve, 0.93 of paper white
+    x = x * (1.5 / min(max(float(white), 1e-6), FILMIC_WHITE_MAX))  # ``white`` lands at 1.5 on the curve, 0.93 of paper white
     y = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)
-    return np.clip(np.round(_srgb(np.clip(y, 0.0, 1.0)) * 255.0), 0, 255).astype(np.uint8)
+    return _display(np.clip(y, 0.0, 1.0), gamma)
 
 
 CURVES = {"reinhard": reinhard, "filmic": filmic}
@@ -62,22 +72,22 @@ LUT_SIZE = 4096
 _LUTS: dict = {}
 
 
-def fast(name: str, radiance: np.ndarray, exposure: float, white: float) -> np.ndarray:
-    """``curve(name)(radiance, exposure, white)`` from a table: the curve is per channel, so for one (exposure, white)
+def fast(name: str, radiance: np.ndarray, exposure: float, white: float, gamma: float = GAMMA) -> np.ndarray:
+    """``curve(name)(radiance, exposure, white, gamma)`` from a table: the curve is per channel, so for one (exposure, white, gamma)
     it is a function of a channel's radiance alone, sampled once at LUT_SIZE points evenly spaced in sqrt(radiance)
     (fine in the shadows, where sRGB's steps are) up to where it reaches white. Within one 8-bit step of the exact
     curve, at a quarter of its time (a 512 x 384 frame: ~1.1 ms against ~4, the viewer's cost of every frame shown).
     NaN and negative radiance are black, as in the exact curve; +inf is white (the exact curve makes it black)."""
     exact = curve(name)
-    key = (name, float(exposure), float(white))
+    key = (name, float(exposure), float(white), float(gamma))
     entry = _LUTS.get(key)
     if entry is None:
         top = 1.0 / max(float(exposure), 1e-12)   # the radiance at which the output is white: found by doubling
-        while top < 1e4 and int(exact(np.array([top], np.float32), exposure, white)[0]) < 255:
+        while top < 1e4 and int(exact(np.array([top], np.float32), exposure, white, gamma)[0]) < 255:
             top *= 2.0
         top = min(top, 1e4)
         samples = (np.linspace(0.0, 1.0, LUT_SIZE) ** 2 * top).astype(np.float32)
-        entry = (exact(samples, exposure, white), np.float32(top), np.float32((LUT_SIZE - 1) / np.sqrt(top)))
+        entry = (exact(samples, exposure, white, gamma), np.float32(top), np.float32((LUT_SIZE - 1) / np.sqrt(top)))
         if len(_LUTS) > 64:   # exposures the page tried: keep the table small
             _LUTS.clear()
         _LUTS[key] = entry

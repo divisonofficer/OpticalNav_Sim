@@ -932,6 +932,30 @@ def test_tone_curve_table_is_within_one_step_of_the_curve():
             assert fast[0, 0, 0] == 0 and fast[0, 1, 0] == 0   # NaN and negative: black
 
 
+def test_a_lamp_in_view_does_not_darken_the_room():
+    from opticalnav_sim import tonemap
+
+    room = np.random.default_rng(1).uniform(0.02, 0.3, (100, 100, 3)).astype(np.float32)
+    lit = room.copy()
+    lit[:2, :10] = 100.0   # 0.2 % of the picture: a glowing lamp
+    seen = []
+    for img in (room, lit):
+        p = tonemap.global_params([img], stride=1)
+        seen.append(float(tonemap.filmic(img, p["exposure"], p["white"])[10:].mean()))
+    assert seen[1] > 0.6 * seen[0]
+
+
+def test_display_gamma_lifts_the_mid_tones_and_keeps_black_and_white():
+    from opticalnav_sim import tonemap
+
+    ramp = np.repeat(np.linspace(0, 40, 4000, dtype=np.float32)[None, :, None], 3, axis=2)
+    for name in ("filmic", "reinhard"):
+        plain, high = tonemap.fast(name, ramp, 1.0, 4.0), tonemap.fast(name, ramp, 1.0, 4.0, 3.0)
+        assert np.array_equal(plain, tonemap.fast(name, ramp, 1.0, 4.0, tonemap.GAMMA))
+        assert high[0, 0, 0] == 0 and high[0, -1, 0] == 255 and high[0, 20, 0] > plain[0, 20, 0] + 10
+        assert np.abs(high.astype(int) - tonemap.curve(name)(ramp, 1.0, 4.0, 3.0).astype(int)).max() <= 1
+
+
 def test_gray_textures_become_one_channel_except_normal_maps_and_colour(tmp_path):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
     from PIL import Image

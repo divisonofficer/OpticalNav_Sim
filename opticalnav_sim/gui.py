@@ -1896,7 +1896,7 @@ class Session:
         """A pane's JPEG. ``channel``: a band and a view (pane_channel), e.g. ``"g.aolp"``: the image (the colour
         image for ``rgb``, the band's own S0 in grey for ``r``, ``g``, ``b``, the near-infrared image) or that
         band's DoLP, AoLP, S1/S0, S2/S0 (``rgb``: from luminance Stokes, as the dataset defines them). ``ev``:
-        the page's exposure offset per band ({"rgb": stops, "nir": stops}) on top of the scene's tone fit.
+        the page's exposure offset per band ({"rgb": stops, "nir": stops}) on top of the scene's tone fit, and its display "gamma" (tonemap.GAMMA).
         Nothing renders again."""
         frame = self._frame(frame_id)
         key = self._image_key(channel, scale, ev)
@@ -1909,6 +1909,7 @@ class Session:
         """A pane's JPEG of ``frame`` (see image)."""
         band, view = pane_channel(channel)
         ev = ev or {}
+        gamma = min(max(float(ev.get("gamma", tonemap.GAMMA)), 1.0), 4.0)
         if view == "depth":  # the render server's depth through each pixel, every band alike
             if frame.get("depth") is None:
                 return jpeg(np.full(frame["s0_luma"].shape + (3,), 24, np.uint8))
@@ -1917,24 +1918,24 @@ class Session:
             return jpeg(np.full(frame["s0_luma"].shape + (3,), 24, np.uint8))
         if view == "img":
             if band in ("rgb", "nir"):
-                return jpeg(self._tonemapped(frame, band, float(ev.get(band, 0.0))))
+                return jpeg(self._tonemapped(frame, band, float(ev.get(band, 0.0)), gamma))
             grey = np.repeat(frame["s0"][..., "rgb".index(band), None], 3, axis=2)
             tone = self._tone(frame["scan"], frame["variant"], frame["s0"])
-            return jpeg(tonemap.fast(self.tone_curve, grey, tone["exposure"] * 2.0 ** float(ev.get("rgb", 0.0)), tone["white"]))
+            return jpeg(tonemap.fast(self.tone_curve, grey, tone["exposure"] * 2.0 ** float(ev.get("rgb", 0.0)), tone["white"], gamma))
         derived = self._polarization(frame, "luma" if band == "rgb" else band)
         return jpeg(channel_image(dict(frame, derived=derived), view, scale))
 
-    def _tonemapped(self, frame: dict, band: str, ev: float) -> np.ndarray:
+    def _tonemapped(self, frame: dict, band: str, ev: float, gamma: float = tonemap.GAMMA) -> np.ndarray:
         """Extended Reinhard at the band's tone fit (see _tone), its exposure shifted by ``ev`` stops."""
         if frame.get("renderer") == "solid":   # display-referred already: one fixed tone, whatever the scene's light
             radiance = frame["s0"] if band == "rgb" else np.repeat(frame["nir_grey"][..., None], 3, axis=2)
-            return tonemap.fast(self.tone_curve, radiance, SOLID_TONE["exposure"] * 2.0 ** ev, SOLID_TONE["white"])
+            return tonemap.fast(self.tone_curve, radiance, SOLID_TONE["exposure"] * 2.0 ** ev, SOLID_TONE["white"], gamma)
         if band == "rgb":
             radiance, key = frame["s0"], (frame["scan"], frame["variant"])
         else:
             radiance, key = np.repeat(frame["nir_grey"][..., None], 3, axis=2), (frame["scan"], frame["variant"] + "|nir")
         tone = self._tone(key[0], key[1], radiance, own_frame=band == "nir")
-        return tonemap.fast(self.tone_curve, radiance, tone["exposure"] * 2.0 ** ev, tone["white"])
+        return tonemap.fast(self.tone_curve, radiance, tone["exposure"] * 2.0 ** ev, tone["white"], gamma)
 
     AUTO_TONE_STEP = 0.35   # the editor's auto exposure: this share of the way (in stops) to the new frame's tone a frame
 
@@ -2692,7 +2693,8 @@ def make_handler(session: Session, token: str | None = None, robot=None):
                     channel = parts[3][:-4]
                     pane_channel(channel)  # KeyError (404) for an unknown pane
                     body = session.image(int(parts[2]), channel, float(q.get("scale", 0.2)),
-                                         {"rgb": float(q.get("ev_rgb", 0.0)), "nir": float(q.get("ev_nir", 0.0))})
+                                         {"rgb": float(q.get("ev_rgb", 0.0)), "nir": float(q.get("ev_nir", 0.0)),
+                                          "gamma": float(q.get("gamma", tonemap.GAMMA))})
                     return self._send(200, body, "image/jpeg")
                 self._json(404, {"error": f"no route {url.path}"})
             except KeyError as exc:
@@ -2810,7 +2812,7 @@ def make_handler(session: Session, token: str | None = None, robot=None):
                         with session.cv:  # wake the sender to resend this frame's panes
                             sub["panes"] = {str(k): v for k, v in list(dict(msg.get("panes") or sub["panes"]).items())[:MAX_PANES]}
                             sub["scale"] = float(msg.get("scale", sub["scale"]))
-                            sub["ev"] = {k: float(v) for k, v in dict(msg.get("ev") or {}).items() if k in ("rgb", "nir")}
+                            sub["ev"] = {k: float(v) for k, v in dict(msg.get("ev") or {}).items() if k in ("rgb", "nir", "gamma")}
                             if "sensors" in msg:  # the robot's sensors this page shows: rendered while it does
                                 sub["sensors"] = {str(n) for n in list(msg.get("sensors") or [])[:32]}
                             sub["dirty"] = True
