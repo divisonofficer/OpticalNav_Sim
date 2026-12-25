@@ -1789,6 +1789,39 @@ def test_ouster_torch_matches_numpy():
     assert abs(float(np.mean(a["range"][both] - b["range"][both]))) < 0.01
 
 
+def test_ouster_unit_settings():
+    """hw.ouster, a real unit's settings on torch and numpy: beam azimuths, the azimuth window, the profile's 8 mm range
+    steps and the measured noise (by reflectance, scaled by the signal per column)."""
+    from opticalnav_sim.hw import ouster
+    azo = tuple(float(a) for a in np.tile([11.0, 4.0, -3.0, -10.0], 32))
+    spec = ouster.OusterLidar(model="OS0-128", columns=2048, azimuths_deg=azo, azimuth_window_deg=(-120.0, 0.0),
+                              range_step_m=0.008, signal_multiplier=3)
+    assert np.allclose(spec.beam_azimuths()[:4, 0], [-11.0, -4.0, 3.0, 10.0])
+    on = spec.window()
+    assert on.sum() == 683 and on[0] and on[1366] and not on[1365] and not on[1]
+    rho = np.array([0.04, 0.2, 1.0])
+    want = np.maximum(0.008 * (0.1 / rho) ** 0.42, 0.0029)
+    assert np.allclose(spec.precision(np.full(3, 3.0), rho), want)
+    assert ouster.OusterLidar(model="OS0-128").precision(np.array([3.0]), np.array([0.1]))[0] > 0.009   # 1024, x1
+    rays = np.zeros((128, 2048, 7, 6), np.float32)
+    rays[..., 0], rays[..., 3] = 3.0, 3.0
+    rays[..., 2], rays[..., 5] = 1.0, 1.0
+    old, seen = ouster.USE_TORCH, {}
+    try:
+        for r in rho:
+            rays[..., 1] = r
+            for torch_on in (False, True):
+                ouster.USE_TORCH = torch_on
+                m = spec.measure(rays, np.random.default_rng(1), "u")
+                got = m["range"][:, on]
+                assert not m["range"][:, ~on].any() and (got > 0).mean() > 0.99
+                assert np.allclose(np.round(got / 0.008) * 0.008, got, atol=1e-6)
+                seen[torch_on] = float(np.std(got - np.median(got, axis=1, keepdims=True)))
+            assert abs(seen[True] - seen[False]) < 0.1 * seen[False]
+    finally:
+        ouster.USE_TORCH = old
+
+
 def test_placing_a_robot_says_how_far_it_is():
     """The state while a robot is put down: which step of BUILD_STEPS, its percent when it has one; nothing once the first picture is there."""
     from opticalnav_sim import robot_view

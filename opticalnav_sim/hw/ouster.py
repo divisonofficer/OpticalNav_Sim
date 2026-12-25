@@ -43,6 +43,15 @@ Each beam leaves at its own azimuth offset from the column's (the staggering of 
 origin on the optics' circle (``origin_mm``). The data's B x C arrays are as the sensor gives them, staggered
 (``destagger`` lines a row up with the azimuths, as ouster-sdk's does); the picture is destaggered. A whole turn is
 taken at one moment.
+Measured (one OS0-128, firmware 2.2.1, RNG15_RFL8_NIR8, 2048 x 10 Hz, signal_multiplier 3, 19 indoor stops of about
+12 turns each, 2026-12; used with ``measured``, the default; off: the datasheet, as for the other models):
+* range noise: the frame-to-frame spread depends on the reflectance far more than on the range (0.5 to 8 m): 12 mm at
+  4 %, 6 mm at 20 %, 3 mm at 100 % at those settings (the datasheet's span stops at 8 mm). Fitted on the even stops, 3 %
+  off on the odd. At other settings the reflectance is scaled by the signal collected per column (multiplier / 3 x
+  2048 / columns: an estimate);
+* detection: an isolated beam drops out on 0.4 % of those on matched indoor surfaces 0.5 to 6 m away: unchanged.
+Not measured: REFLECTIVITY's response to range and incidence (not separable from the scene's materials with this data),
+bias, SIGNAL and second returns (the profile has neither).
 Sources: Ouster Rev 7 and Rev 6 datasheets (data.ouster.io/downloads/datasheets), the sensor docs (static.ouster.dev),
 ouster-sdk's test metadata; what they do not give is marked "estimate".
 """
@@ -67,7 +76,10 @@ MODELS = {
     "OS0-128": dict(vfov_deg=(45.4, -45.4), beams=128, columns=1024, range_m=(0.5, 100.0), range10_m=35.0, range80_m=75.0,
                     fall=math.log(20.0 / 15.0), precision=((1.0, 0.02), (10.0, 0.01), (15.0, 0.015), (1e9, 0.05)),
                     span=(0.008, 0.04), divergence_deg=0.35, stagger_deg=(10.85, 3.67, -3.40, -10.32), origin_mm=27.116,
-                    body_mm=(85.0, 58.0)),
+                    body_mm=(85.0, 58.0),
+                    # measured (docstring, "Measured"): sigma = a (0.1 / rho)^p, at least c (m), up to ``noise_to`` m, at
+                    # ``noise_ref`` = (signal_multiplier, columns)
+                    noise=(0.0080, 0.42, 0.0029), noise_to=8.0, noise_ref=(3, 2048)),
     "OS1-64": dict(vfov_deg=(21.2, -21.2), beams=64, columns=1024, range_m=(0.5, 200.0), range10_m=90.0, range80_m=170.0,
                    fall=math.log(55.0 / 45.0), precision=((1.0, 0.007), (20.0, 0.01), (50.0, 0.02), (1e9, 0.05)),
                    span=(0.005, 0.03), divergence_deg=0.18, stagger_deg=(4.2, 1.4, -1.4, -4.2), origin_mm=16.721,
@@ -132,6 +144,13 @@ class OusterLidar(Lidar):
     columns: int = 0                  # 0: the model's 1024 (512, 1024 or 2048)
     noise: bool = True
     altitudes_deg: tuple = ()
+    azimuths_deg: tuple = ()          # a real unit's beam_azimuth_angles (metadata, one per beam): a beam leaves at its
+                                      # column's azimuth minus this; empty: the model's stagger_deg
+    azimuth_window_deg: tuple = ()    # (from, to), degrees counter-clockwise from forward: only the columns inside fire
+                                      # (the sensor's azimuth_window setting); empty: the whole turn
+    range_step_m: float = 0.001       # what the sensor's data profile rounds RANGE to (RNG15_RFL8_NIR8: 0.008)
+    measured: bool = True             # a real unit's range noise where MODELS has it (module docstring, "Measured")
+    signal_multiplier: int = 1        # the sensor's signal_multiplier setting (1, 2, 3); only the measured noise uses it
     pulse_m: float = 0.30             # returns closer than this merge into one (estimate)
     second_ratio: float = 0.3         # a second return is kept when at least this share of the first (estimate)
     specular_cone_deg: float = 2.0    # glass or a mirror returns the beam within this of normal incidence (estimate)
@@ -171,6 +190,10 @@ class OusterLidar(Lidar):
         self.gamma = math.log(m["range80_m"] / m["range10_m"]) / math.log(8.0)
         st = np.asarray(m["stagger_deg"], dtype=np.float64)
         self.stagger = st[np.arange(len(alt)) % len(st)]
+        if self.azimuths_deg:
+            if len(self.azimuths_deg) != len(alt):
+                raise ValueError(f"azimuths_deg: one per beam ({len(alt)}), not {len(self.azimuths_deg)}")
+            self.stagger = -np.asarray(self.azimuths_deg, dtype=np.float64)
 
     def visuals(self) -> dict:
         """The housing as far as the beams leave it free: a puck under the lowest beam's cone (the beams start inside
@@ -330,9 +353,15 @@ class OusterLidar(Lidar):
 
         def prec(r, rho):
             base = sigs[torch.searchsorted(edges, r.contiguous(), side="left").clamp(max=len(sigs) - 1)]
-            return (base * torch.sqrt(0.1 / rho.clamp(min=1e-6))).clamp(lo_s, max(hi_s, float(sigs.max())))
-        r1n = torch.round((r1 + bias + normal() * prec(r1, p1)) * 1000.0) / 1000.0
-        r2n = torch.round((r2 + bias + normal() * prec(r2, p2)) * 1000.0) / 1000.0
+            out = (base * torch.sqrt(0.1 / rho.clamp(min=1e-6))).clamp(lo_s, max(hi_s, float(sigs.max())))
+            if self.measured and "noise" in self.spec:
+                a, p, c = self.spec["noise"]
+                fit = (a * (0.1 / (rho * self._signal()).clamp(min=1e-6)) ** p).clamp(c, max(hi_s, float(sigs.max())))
+                out = torch.where(r <= self.spec["noise_to"], fit, out)
+            return out
+        step = self.range_step_m
+        r1n = torch.round((r1 + bias + normal() * prec(r1, p1)) / step) * step
+        r2n = torch.round((r2 + bias + normal() * prec(r2, p2)) / step) * step
         ok1 = d1 & (r1 >= lo) & (r1n <= hi)
         ok2 = d2 & (r2 >= lo) & (r2n <= hi) & ok1
         # 5. channels
@@ -358,7 +387,17 @@ class OusterLidar(Lidar):
         sig = np.array([b[1] for b in bands])
         base = sig[np.minimum(np.searchsorted(edges, r, side="left"), len(sig) - 1)]
         lo, hi = self.spec["span"]
-        return np.clip(base * np.sqrt(0.1 / np.maximum(rho, 1e-6)), lo, max(hi, float(sig.max())))
+        out = np.clip(base * np.sqrt(0.1 / np.maximum(rho, 1e-6)), lo, max(hi, float(sig.max())))
+        if self.measured and "noise" in self.spec:
+            a, p, c = self.spec["noise"]
+            fit = np.clip(a * (0.1 / np.maximum(rho * self._signal(), 1e-6)) ** p, c, max(hi, float(sig.max())))
+            out = np.where(r <= self.spec["noise_to"], fit, out)
+        return out
+
+    def _signal(self) -> float:
+        """The signal per column against the measured noise's settings (``noise_ref``)."""
+        multiplier, columns = self.spec["noise_ref"]
+        return (self.signal_multiplier / multiplier) * (columns / self.samples)
 
     def r90(self, rho):
         """The range a return of reflectance ``rho`` is still seen 90 % of the time at (module docstring, 2): the
@@ -387,9 +426,26 @@ class OusterLidar(Lidar):
     def measure(self, rays: np.ndarray, rng: np.random.Generator | None, unit: str = "") -> dict:
         """What the sensor reports from the footprint rays (B x C x K x 6, Resident.LIDAR_CHANNELS); ``rng`` None: the
         ideal sensor (the footprint's centre, no noise, every return). ``unit`` names the sensor: its beams' offsets."""
-        lo, hi = self.range_m
         if rng is not None and self._torch() is not None:   # the same, on the GPU (or torch's CPU threads, the GIL let go)
-            return self._measure_torch(rays, rng, unit)
+            return self._in_window(self._measure_torch(rays, rng, unit))
+        return self._in_window(self._measure_numpy(rays, rng, unit))
+
+    def window(self) -> np.ndarray:
+        """C booleans: the columns that fire (``azimuth_window_deg``)."""
+        col = np.arange(self.samples) * (360.0 / self.samples)
+        if not self.azimuth_window_deg:
+            return np.ones(self.samples, bool)
+        a, b = self.azimuth_window_deg
+        return (col - a) % 360.0 <= ((b - a) % 360.0 or 360.0) + 1e-9
+
+    def _in_window(self, m: dict) -> dict:
+        if not self.azimuth_window_deg:
+            return m
+        on = self.window()[None, :]
+        return {k: np.where(on, v, np.zeros((), v.dtype)) for k, v in m.items()}
+
+    def _measure_numpy(self, rays, rng, unit: str) -> dict:
+        lo, hi = self.range_m
         if not isinstance(rays, np.ndarray):   # a tensor from _gather (torch)
             rays = rays.cpu().numpy()
         rng_m, ret, cos, first_m, first_kind, first_cos = (rays[..., i].astype(np.float64) for i in range(6))
@@ -439,8 +495,9 @@ class OusterLidar(Lidar):
         # 4. range noise, each beam's offset, the millimetre
         beam = np.random.default_rng(zlib.crc32(f"{self.model}/{unit}".encode()))
         bias = beam.normal(0.0, self.bias_m, (s1.shape[0], 1))
-        r1n = np.round((r1 + bias + rng.normal(0.0, 1.0, r1.shape) * self.precision(r1, p1)) * 1000.0) / 1000.0
-        r2n = np.round((r2 + bias + rng.normal(0.0, 1.0, r2.shape) * self.precision(r2, p2)) * 1000.0) / 1000.0
+        step = self.range_step_m
+        r1n = np.round((r1 + bias + rng.normal(0.0, 1.0, r1.shape) * self.precision(r1, p1)) / step) * step
+        r2n = np.round((r2 + bias + rng.normal(0.0, 1.0, r2.shape) * self.precision(r2, p2)) / step) * step
         ok1 = d1 & (r1 >= lo) & (r1n <= hi)
         ok2 = d2 & (r2 >= lo) & (r2n <= hi) & ok1
         # 5. channels: photons (Poisson) and the reflectance the sensor makes of them
