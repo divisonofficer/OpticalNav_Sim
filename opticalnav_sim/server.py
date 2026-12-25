@@ -546,6 +546,49 @@ def dot_gain_gpu(mi, seen: list, looks: int = 1):
     return dr.select((kept > 0.0) & dr.isfinite(kept), dr.minimum(1.0 + sum(back[1:], back[0]) / dr.maximum(kept, 1e-20), 2.0), 1.0)
 
 
+# Lamps seen directly: the guided denoiser takes their light away (GYEONGGI14_03, 64 spp: the pixels showing a lamp kept under 60 % of a 4096 spp
+# render, a view's mean 0.81-0.87; the other pixels 0.98-0.99). Two kinds of pixel keep the denoiser's input: those showing an emitter (whatever
+# its brightness), and those brighter than KEEP_LEVEL (linear radiance; a shade's trim next to its bulb is no emitter and lost as much). A
+# polarized view decides by S0, once for its four angles. OPTICALNAV_DENOISE_KEEP_LAMPS=0: neither. KEEP_LEVEL 0: emitters alone.
+KEEP_LAMPS = os.environ.get("OPTICALNAV_DENOISE_KEEP_LAMPS", "1") != "0"
+KEEP_LEVEL = float(os.environ.get("OPTICALNAV_DENOISE_KEEP_LEVEL", "10"))
+
+
+class Guides(tuple):
+    """Resident.guide_images' (albedo, normals[, near-infrared albedo]), and ``lamps``: flat H*W, 1 where the pixel shows an emitter."""
+    def __new__(cls, maps, lamps=None):
+        self = super().__new__(cls, maps)
+        self.lamps = lamps
+        return self
+
+
+def keep_mask(light: np.ndarray, lamps: np.ndarray | None) -> np.ndarray:
+    """The pixels (HxW) that keep the denoiser's input: ``lamps``, and those of ``light`` (HxWx3, that input) over KEEP_LEVEL."""
+    bright = light.mean(axis=-1) > KEEP_LEVEL if KEEP_LEVEL else np.zeros(light.shape[:2], bool)
+    return bright if lamps is None else bright | lamps
+
+
+def keep_mask_gpu(mi, light, lamps):
+    """keep_mask on the GPU: ``light`` flat H W 3, ``lamps`` flat H W (1 where a lamp) or None; returns flat H W bool."""
+    import drjit as dr
+    n = dr.width(light) // 3
+    hot = dr.zeros(mi.Bool, n) if lamps is None else lamps > 0.5
+    if KEEP_LEVEL:
+        i = dr.arange(mi.UInt32, n) * 3
+        hot |= (dr.gather(mi.Float, light, i) + dr.gather(mi.Float, light, i + 1) + dr.gather(mi.Float, light, i + 2)) / 3 > KEEP_LEVEL
+    return hot
+
+
+def keep_lamps_gpu(mi, flats: list, outs: list, lamps, light=None) -> list:
+    """The denoiser's H x W x 3 tensors ``outs`` with their inputs ``flats`` (H W 3) on keep_mask_gpu's pixels of ``light`` (flat
+    H W 3; None: the one input itself)."""
+    import drjit as dr
+    if not KEEP_LAMPS:
+        return outs
+    hot = dr.repeat(keep_mask_gpu(mi, flats[0] if light is None else light, lamps), 3)
+    return [mi.TensorXf(dr.select(hot, flat, out.array), out.shape) for flat, out in zip(flats, outs)]
+
+
 def trim_host_memory() -> None:
     """Hand freed host memory back to the system. Compiling a render's kernels leaves gigabytes in the C library's
     arenas (a 75-mesh outdoor scene: 16.4 GB resident after its first frame, 3.3 GB after a trim), and the next scene's
@@ -3915,24 +3958,40 @@ class Resident:
         import drjit as dr
         mi = self.mi
         self._pixel_dirs(width, height, hfov_deg)
-        key = (int(width), int(height), bool(through))
+        hides = bool(getattr(self, "hidden", None))
+        if hides:   # the lights the camera sees through (softboxes, a .blend's hidden lamps): the guides do too
+            self._unseen_build()
+        key = (int(width), int(height), bool(through), hides)
         frozen = self.__dict__.setdefault("_guide_frozen", {})
         if key not in frozen:
-            def guides(scene, cx, cy, cz, r, o):
-                d = mi.Vector3f(*(r[i][0] * cx + r[i][1] * cy + r[i][2] * cz for i in range(3)))
-                ray = mi.Ray3f(mi.Point3f(*o), d)
-                if through:
-                    def step(ray, going, n):
-                        si = scene.ray_intersect(ray, ray_flags=mi.RayFlags.Minimal, coherent=True, active=going)
-                        flags = si.bsdf().flags()
-                        pane = (mi.has_flag(flags, mi.BSDFFlags.DeltaTransmission) | mi.has_flag(flags, mi.BSDFFlags.Null)) \
-                            & ~mi.has_flag(flags, mi.BSDFFlags.Smooth)
-                        going = going & si.is_valid() & pane
-                        ray = dr.select(going, si.spawn_ray(d), ray)
-                        return ray, going, n + 1
-                    ray, _, _ = dr.while_loop((ray, dr.full(mi.Bool, True, dr.width(d)), dr.zeros(mi.UInt32, dr.width(d))),
-                                              lambda ray, going, n: going & (n < 6), step, label="guides_through_glass")
-                si = scene.ray_intersect(ray, ray_flags=mi.RayFlags.All, coherent=True)
+            def guides(scene, cx, cy, cz, r, o, unseen, pixel):
+                def reach(x, y):
+                    d = mi.Vector3f(*(r[i][0] * x + r[i][1] * y + r[i][2] * cz for i in range(3)))
+                    ray = mi.Ray3f(mi.Point3f(*o), d)
+                    if through or unseen is not None:
+                        def step(ray, going, n):
+                            si = scene.ray_intersect(ray, ray_flags=mi.RayFlags.Minimal, coherent=True, active=going)
+                            pane = dr.zeros(mi.Bool, dr.width(d))
+                            if through:
+                                flags = si.bsdf().flags()
+                                pane = (mi.has_flag(flags, mi.BSDFFlags.DeltaTransmission) | mi.has_flag(flags, mi.BSDFFlags.Null)) \
+                                    & ~mi.has_flag(flags, mi.BSDFFlags.Smooth)
+                            if unseen is not None:   # (_unseen, the table an argument of the frozen function)
+                                idx = dr.reinterpret_array(mi.UInt32, si.shape)
+                                pane |= dr.gather(mi.Bool, unseen, dr.minimum(idx, dr.width(unseen) - 1)) & (idx < dr.width(unseen))
+                            going = going & si.is_valid() & pane
+                            ray = dr.select(going, si.spawn_ray(d), ray)
+                            return ray, going, n + 1
+                        ray, _, _ = dr.while_loop((ray, dr.full(mi.Bool, True, dr.width(d)), dr.zeros(mi.UInt32, dr.width(d))),
+                                                  lambda ray, going, n: going & (n < 6), step, label="guides_through_glass")
+                    return ray
+                si = scene.ray_intersect(reach(cx, cy), ray_flags=mi.RayFlags.All, coherent=True)
+                # a lamp's rim covers part of a pixel its centre's ray misses: four more rays, towards the corners
+                lamp = si.is_valid() & si.shape.is_emitter()
+                for ox, oy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+                    step_ = 0.375 * pixel * dr.abs(cz)
+                    at = scene.ray_intersect(reach(cx + ox * step_, cy + oy * step_), ray_flags=mi.RayFlags.Minimal, coherent=True)
+                    lamp |= at.is_valid() & at.shape.is_emitter()
                 valid = si.is_valid()
                 bsdf = si.bsdf()
                 a = bsdf.eval_diffuse_reflectance(si, valid)
@@ -3942,24 +4001,26 @@ class Resident:
                 # rough conductor) is clipped to white
                 albedo = [dr.select(valid, dr.clip(a[k], 0.0, 1.0), 0.0) for k in range(4 if len(a) > 3 else 3)]
                 # interleaved H*W*3 as the denoiser's tensors want them (in the recording: traced every frame it took a few ms)
-                count = dr.width(d)
+                count = dr.width(cx)
                 flat_a, flat_n = dr.zeros(mi.Float, 3 * count), dr.zeros(mi.Float, 3 * count)
                 idx = dr.arange(mi.UInt32, count) * 3
                 for k in range(3):
                     dr.scatter(flat_a, albedo[k], idx + k)
                     dr.scatter(flat_n, dr.select(valid, n[k], 0.0), idx + k)
-                return (flat_a, flat_n, *albedo[3:])
+                lamps = dr.select(lamp, mi.Float(1.0), 0.0)
+                return (flat_a, flat_n, *albedo[3:], lamps)
             frozen[key] = static_cache(dr.freeze(guides, backend=dr.JitBackend.CUDA, auto_opaque=False,
                                                  warn_after=FREEZE_WARN_AFTER))
         m = np.asarray(c2w, dtype=np.float64)
         r = [[dr.opaque(mi.Float, float(m[i, j])) for j in range(3)] for i in range(3)]
         o = [dr.opaque(mi.Float, float(m[i, 3])) for i in range(3)]
         n_before = getattr(frozen[key], "n_recordings", 0)
-        out = frozen[key](self.scene, *self._depth_dirs, r, o)
+        out = frozen[key](self.scene, *self._depth_dirs, r, o, self._unseen_table if hides else None,
+                          dr.opaque(mi.Float, 2.0 * math.tan(math.radians(float(hfov_deg)) / 2) / int(width)))
         if getattr(frozen[key], "n_recordings", 0) > n_before:
             trim_jit_tables("denoiser guides")
         dr.schedule(*out)
-        return tuple(out)
+        return Guides(out[:-1], out[-1])
 
     LIDAR_BOUNCES = 3        # a LiDAR ray follows mirrors and glass this many surfaces deep (lidar_image)
     LIDAR_GLASS_T = 0.92     # what one glass surface lets through (Fresnel at normal incidence, n = 1.5)
@@ -5926,12 +5987,13 @@ class Renderer:
             return Resident(*args, **kwargs)
 
     def _denoise(self, mode: str, img: np.ndarray, guide: tuple | None = None, upscale: bool = False,
-                 gain: float | None = None) -> np.ndarray:
+                 gain: float | None = None, keep: bool = True) -> np.ndarray:
         """OptiX AI denoiser on one non-negative HxWx3 radiance image (runs on the mode's worker), lone fireflies
         brought down to their neighbours first (despeckle): the denoiser keeps an isolated bright pixel as a feature.
         ``guide``: (albedo HxWx3, world normals HxWx3, camera-to-world 4x4) of the view (Resident.guide_images).
         ``upscale``: OptiX's 2x upscaling model (2H x 2W out; Mitsuba with mitsuba/mitsuba_optix_upscale_denoiser.patch).
-        ``gain``: the dots' light given back (dot_gain); None: this picture's own."""
+        ``gain``: the dots' light given back (dot_gain); None: this picture's own.
+        ``keep``: lamps and bright pixels keep the input (keep_mask); False: the caller does it (_denoise_stokes)."""
         mi = self.mi
         raw = np.clip(np.nan_to_num(img), 0.0, None)
         img = despeckle(raw)
@@ -5952,7 +6014,7 @@ class Renderer:
             if key not in self.denoisers:
                 self.denoisers[key] = mi.OptixDenoiser(input_size=mi.ScalarVector2u(w, h))
             return np.array(self.denoisers[key](noisy))[:, :, :3]
-        albedo, normals, c2w = guide
+        albedo, normals, c2w, *lamps = guide
         key = (mode, w, h, "guides")
         if key not in self.denoisers:
             self.denoisers[key] = mi.OptixDenoiser(input_size=mi.ScalarVector2u(w, h), albedo=True, normals=True)
@@ -5962,7 +6024,10 @@ class Renderer:
         to_sensor = mi.ScalarTransform4f().look_at(origin=eye.tolist(), target=(eye + fwd).tolist(), up=up.tolist()).inverse()
         out = self.denoisers[key](noisy, albedo=mi.TensorXf(np.ascontiguousarray(albedo, np.float32)),
                                   normals=mi.TensorXf(np.ascontiguousarray(normals, np.float32)), to_sensor=to_sensor)
-        return np.array(out)[:, :, :3]
+        out = np.array(out)[:, :, :3]
+        if KEEP_LAMPS and keep:
+            out = np.where(keep_mask(img, lamps[0] if lamps else None)[..., None], img, out)
+        return out
 
     def _denoise_gpu(self, img, guide: tuple, c2w, bands: str):
         """_denoise of an RGBN view still on the GPU: ``img`` an H x W x 4 tensor (R, G, B, near-infrared), ``guide``
@@ -6004,7 +6069,8 @@ class Renderer:
             frozen[fkey] = static_cache(dr.freeze(prepare, backend=dr.JitBackend.CUDA, auto_opaque=False))
         flats, grey = frozen[fkey](img.array, guide[2] if len(guide) > 2 else None)
         clean = Renderer._optix_guided(self, w, h, guide[1], c2w)
-        return {band: clean(flat, grey if band == 1 and len(guide) > 2 else guide[0]) for band, flat in zip(wanted, flats)}
+        return {band: keep_lamps_gpu(mi, [flat], [clean(flat, grey if band == 1 and len(guide) > 2 else guide[0])],
+                                     getattr(guide, "lamps", None))[0] for band, flat in zip(wanted, flats)}
 
     def _optix_guided(self, w: int, h: int, normals, c2w):
         """The guided OptiX denoiser of this size as a call (flat H W 3 image, its flat albedo) -> H x W x 3 tensor, all on the GPU."""
@@ -6087,8 +6153,13 @@ class Renderer:
             frozen[fkey] = freeze(prepare), freeze(combine)
         prepare, combine = frozen[fkey]
         flats, grey = prepare(img.array, guide[2] if len(guide) > 2 else None)
+        lamps = getattr(guide, "lamps", None)   # the four angles keep the same pixels, chosen by S0 (their first two add up to it)
         clean = Renderer._optix_guided(self, w, h, guide[1], c2w)
-        images = [clean(flat, grey if wanted[k // 4] == 1 and len(guide) > 2 else guide[0]).array for k, flat in enumerate(flats)]
+        images = []
+        for b, band in enumerate(wanted):
+            four = flats[4 * b:4 * b + 4]
+            out4 = [clean(flat, grey if band == 1 and len(guide) > 2 else guide[0]) for flat in four]
+            images += [o.array for o in keep_lamps_gpu(mi, four, out4, lamps, four[0] + four[1])]
         out = combine(img.array, *images)
         dr.eval(out)
         sizes = [12 if band == 0 else 4 for band in wanted]
@@ -6125,7 +6196,7 @@ class Renderer:
                     dr.scatter(out, values[k % len(values)], i * 3 + k)
                 return out
 
-            def prepare(flat, albedo, normals, nir_albedo, ratio=4.0):
+            def prepare(flat, albedo, normals, nir_albedo, lamps, ratio=4.0):
                 i, y, x, at = places()
                 seen = []
                 for p in range(4):
@@ -6148,7 +6219,8 @@ class Renderer:
                     images.append(three(i, [v * scales[j] * gains[j % bands_] for v in c]))
                 pick = lambda a, p: three(i, [dr.gather(mi.Float, a, at[p] * 3 + k) for k in range(3)])
                 greys = [three(i, [dr.gather(mi.Float, nir_albedo, at[p])]) if nir_albedo is not None else pick(albedo, p) for p in range(4)]
-                return images, [pick(albedo, p) for p in range(4)], [pick(normals, p) for p in range(4)], greys
+                seen_lamps = [dr.gather(mi.Float, lamps, at[p]) if lamps is not None else None for p in range(4)]
+                return images, [pick(albedo, p) for p in range(4)], [pick(normals, p) for p in range(4)], greys, seen_lamps
 
             def combine(*images):
                 i, _, _, at = places()
@@ -6164,11 +6236,13 @@ class Renderer:
             freeze = lambda f: static_cache(dr.freeze(f, backend=dr.JitBackend.CUDA, auto_opaque=False))
             frozen[fkey] = freeze(prepare), freeze(combine)
         prepare, combine = frozen[fkey]
-        images, albedos, normals, greys = prepare(img.array, guide[0], guide[1], guide[2] if len(guide) > 2 else None)
-        done = []
-        for p in range(4):
-            clean = Renderer._optix_guided(self, hw, hh, normals[p], c2w)
-            done += [clean(images[p * len(wanted) + b], albedos[p] if band == 0 else greys[p]).array for b, band in enumerate(wanted)]
+        images, albedos, normals, greys, lamps = prepare(img.array, guide[0], guide[1], guide[2] if len(guide) > 2 else None, getattr(guide, "lamps", None))
+        cleans = [Renderer._optix_guided(self, hw, hh, normals[p], c2w) for p in range(4)]
+        got4 = [[cleans[p](images[p * len(wanted) + b], albedos[p] if band == 0 else greys[p]) for p in range(4)] for b, band in enumerate(wanted)]
+        for b in range(len(wanted)):   # each angle's picture has its own pixels of a 2 x 2 block: S0 of the block is half the four's sum
+            light = sum((images[q * len(wanted) + b] for q in range(1, 4)), images[b]) / 2
+            got4[b] = [keep_lamps_gpu(mi, [images[p * len(wanted) + b]], [got4[b][p]], lamps[p], light)[0] for p in range(4)]
+        done = [got4[b][p].array for p in range(4) for b in range(len(wanted))]
         out = combine(*done)
         dr.eval(out)
 
@@ -6186,8 +6260,13 @@ class Renderer:
         degrees would see, then recombine (S3 stays as given)."""
         seen = [(s0 + s1) / 2, (s0 - s1) / 2, (s0 + s2) / 2, (s0 - s2) / 2]
         raw = [np.clip(np.nan_to_num(x), 0.0, None) for x in seen]
-        gain = dot_gain([(x, despeckle(x)) for x in raw], looks=4)
-        i0, i90, i45, i135 = (self._denoise(mode, x, guide, gain=gain) for x in seen)
+        kept = [despeckle(x) for x in raw]
+        gain = dot_gain(list(zip(raw, kept)), looks=4)
+        got = [self._denoise(mode, x, guide, gain=gain, keep=False) for x in seen]
+        if guide is not None and KEEP_LAMPS:   # the four angles keep the same pixels, chosen by S0
+            hot = keep_mask((kept[0] + kept[1]) * np.float32(gain), guide[3] if len(guide) > 3 else None)[..., None]
+            got = [np.where(hot, k * np.float32(gain), g) for k, g in zip(kept, got)]
+        i0, i90, i45, i135 = got
         return (i0 + i90 + i45 + i135) / 2, i0 - i90, i45 - i135
 
     @staticmethod
@@ -6808,8 +6887,9 @@ class Renderer:
                         parts[k] = parts.get(k, 0.0) + v
                 guide_maps = None if guides is None else [
                     (np.array(a, dtype=np.float32).reshape(int(height), int(width), 3),
-                     np.array(n, dtype=np.float32).reshape(int(height), int(width), 3), np.asarray(cams[0], np.float64))
-                    for a, n, *_ in guides]
+                     np.array(n, dtype=np.float32).reshape(int(height), int(width), 3), np.asarray(cams[0], np.float64),
+                     None if getattr(g, "lamps", None) is None else np.array(g.lamps).reshape(int(height), int(width)) > 0.5)
+                    for g in guides for a, n in [g[:2]]]
                 # the near-infrared image's: its own reflectance as three equal channels, the same normals
                 nir_guides = None if guides is None else [
                     (np.repeat(np.array(g[2], dtype=np.float32).reshape(int(height), int(width), 1), 3, axis=2) if len(g) > 2 else m[0],

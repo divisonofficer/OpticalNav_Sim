@@ -157,3 +157,77 @@ def test_the_guides_show_what_is_behind_a_pane(gpu):
     for a, b in zip(bare, seen):
         np.testing.assert_allclose(b, a, atol=1e-3)
     assert bare[0].max() > 0.5 and first[0].max() == 0.0
+
+
+@pytest.mark.parametrize("bands", ["both", "rgb", "nir"])
+def test_lamps_seen_directly_keep_their_light(gpu, bands):
+    """The guides mark the pixels showing an emitter, and those keep the denoiser's input, on the GPU as on the host."""
+    import types
+    mi = gpu
+    r = server.Resident.__new__(server.Resident)
+    r.mi, r.scene = mi, mi.load_dict({"type": "scene", "lamp": {"type": "rectangle", "to_world": mi.ScalarTransform4f().translate([0, 0, -1]).scale(0.2),
+                                                               "emitter": {"type": "area", "radiance": {"type": "rgb", "value": 100.0}}}})
+    h, w = 48, 64
+    g = r.guide_images(np.eye(4), w, h, 60.0)
+    lamps = np.array(g.lamps).reshape(h, w) > 0.5
+    assert lamps[h // 2, w // 2] and not lamps[0, 0] and len(g) == 3
+
+    img = np.random.default_rng(3).gamma(4.0, 0.25, (h, w, 4)).astype(np.float32)
+    img[lamps] = 100.0
+    albedo, nir_albedo, normals = np.full((h, w, 3), 0.5, np.float32), np.full((h, w), 0.5, np.float32), np.zeros((h, w, 3), np.float32)
+    normals[..., 1] = 1.0
+    d = types.SimpleNamespace(mi=mi, denoisers={})
+    guide = server.Guides([mi.Float(a.ravel()) for a in (albedo, normals, nir_albedo)], g.lamps)
+    new = server.Renderer._denoise_gpu(d, mi.TensorXf(img), guide, np.eye(4), bands)
+    for band, tensor in new.items():
+        light = img[..., :3] if band == 0 else np.repeat(img[..., 3:], 3, 2)
+        old = server.Renderer._denoise(d, "rgb", light, (albedo, normals, np.eye(4), lamps))
+        np.testing.assert_allclose(np.array(tensor), old, rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(old[lamps], 100.0, rtol=2e-2)    # (despeckle's dot_gain aside)
+
+
+def test_the_guides_pass_the_lights_the_camera_passes(gpu):
+    """A hidden light in front of a wall: no lamp in the mask, and the wall in the guides."""
+    mi = gpu
+    T = mi.ScalarTransform4f
+    wall = {"type": "rectangle", "to_world": T().translate([0, 0, -3]).scale(4), "bsdf": {"type": "diffuse", "reflectance": {"type": "rgb", "value": [0.6, 0.3, 0.1]}}}
+    box = {"type": "rectangle", "id": "light_hidden_a", "to_world": T().translate([0, 0, -1]), "emitter": {"type": "area", "radiance": {"type": "rgb", "value": 5.0}}}
+    r = server.Resident.__new__(server.Resident)
+    r.mi, r.scene = mi, mi.load_dict({"type": "scene", "wall": wall, "light_hidden_a": box})
+    for hidden, lamp in ((None, 1.0), (server.HIDDEN_LIGHT_PREFIX, 0.0)):
+        r.hidden = hidden
+        r.__dict__.pop("_unseen_table", None), r.__dict__.pop("_unseen_shapes", None)
+        g = r.guide_images(np.eye(4), 16, 12, 40.0)
+        assert np.array(g.lamps).mean() == lamp
+        assert np.isclose(np.array(g[0]).max(), 0.0 if hidden is None else 0.6, atol=1e-3)
+
+
+def test_a_lamps_rim_is_in_the_mask(gpu):
+    """A pixel a lamp covers beside its centre: lit in the picture, so in the mask."""
+    mi = gpu
+    half = 11.3 / 32 * np.tan(np.radians(30.0))   # 11.3 pixels either side of the middle of 64: column 11.5's centre misses
+    r = server.Resident.__new__(server.Resident)
+    r.mi, r.scene = mi, mi.load_dict({"type": "scene", "lamp": {"type": "rectangle", "to_world": mi.ScalarTransform4f().translate([0, 0, -1]).scale(float(half)),
+                                                               "emitter": {"type": "area", "radiance": {"type": "rgb", "value": 1.0}}}})
+    lamps = np.array(r.guide_images(np.eye(4), 64, 48, 60.0).lamps).reshape(48, 64) > 0.5
+    assert lamps[24].sum() == 24
+
+
+def test_bright_surfaces_keep_their_light_by_s0(gpu):
+    """A bright patch that is no emitter keeps the input; polarized, S0 decides for all four angles, each under the level."""
+    import types
+    mi = gpu
+    h, w = 48, 64
+    s0 = np.random.default_rng(4).gamma(4.0, 0.25, (h, w, 4)).astype(np.float32)
+    s0[10:20, 10:20] = 15.0
+    film = np.concatenate([s0[..., :3], s0, np.zeros((h, w, 12), np.float32)], 2)
+    albedo, nir_albedo, normals = np.full((h, w, 3), 0.5, np.float32), np.full((h, w), 0.5, np.float32), np.zeros((h, w, 3), np.float32)
+    normals[..., 1] = 1.0
+    d = types.SimpleNamespace(mi=mi, denoisers={})
+    d._denoise = lambda *a, **k: server.Renderer._denoise(d, *a, **k)
+    out, unpack = server.Renderer._denoise_gpu_stokes(d, mi.TensorXf(film), [mi.Float(a.ravel()) for a in (albedo, normals, nir_albedo)], np.eye(4), "rgb")
+    got = unpack(np.array(out))[0]
+    old = server.Renderer._denoise_stokes(d, "rgb", s0[..., :3], np.zeros((h, w, 3), np.float32), np.zeros((h, w, 3), np.float32), (albedo, normals, np.eye(4)))
+    for image in (got[..., :3], old[0]):
+        np.testing.assert_allclose(image[12:18, 12:18], 15.0, rtol=2e-2)
+    np.testing.assert_allclose(got[..., 3:6], 0.0, atol=1e-3)   # no polarization made up by the mask
