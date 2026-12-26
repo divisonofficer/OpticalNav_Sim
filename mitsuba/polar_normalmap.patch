@@ -1,0 +1,108 @@
+--- a/src/bsdfs/bumpmap.cpp
++++ b/src/bsdfs/bumpmap.cpp
+@@ -149,6 +149,10 @@
+                                                   sample1, sample2, active);
+         active &= dr::any(unpolarized_spectrum(weight) != 0.f);
+ 
++        // The nested matrix is in the perturbed frame's Stokes bases: back to si's (the caller rotates from there)
++        if constexpr (is_polarized_v<Spectrum>)
++            weight = to_si_bases(ctx, perturbed_si, weight, bs.wo);
++
+         // Transform sampled 'wo' back to original frame and check orientation
+         Vector3f perturbed_wo = perturbed_si.to_world(bs.wo);
+         active &= Frame3f::cos_theta(bs.wo) *
+@@ -175,6 +179,8 @@
+                   Frame3f::cos_theta(perturbed_wo) > 0.f;
+ 
+         Spectrum value = m_nested_bsdf->eval(ctx, perturbed_si, perturbed_wo, active);
++        if constexpr (is_polarized_v<Spectrum>)
++            value = to_si_bases(ctx, perturbed_si, value, perturbed_wo);
+ 
+         if (m_use_shadowing_function)
+             value *= eval_shadow_terminator(perturbed_si.sh_frame.n, wo);
+@@ -214,6 +220,8 @@
+                   Frame3f::cos_theta(perturbed_wo) > 0.f;
+ 
+         auto [value, pdf] = m_nested_bsdf->eval_pdf(ctx, perturbed_si, perturbed_wo, active);
++        if constexpr (is_polarized_v<Spectrum>)
++            value = to_si_bases(ctx, perturbed_si, value, perturbed_wo);
+ 
+         if (m_use_shadowing_function)
+             value *= eval_shadow_terminator(perturbed_si.sh_frame.n, wo);
+@@ -246,14 +254,27 @@
+         }
+ 
+         // Gram-schmidt orthogonalization to compute local shading frame
+-        result.s = dr::normalize(dr::fnmadd(result.n, dr::dot(result.n, si.dp_du), si.dp_du));
++        Vector3f dp_du_local = si.to_local(si.dp_du);
++        result.s = dr::normalize(dr::fnmadd(result.n, dr::dot(result.n, dp_du_local), dp_du_local));
+         result.t = dr::cross(result.n, result.s);
+ 
+         return result;
+     }
+ 
+     Frame3f sh_frame(const SurfaceInteraction3f &si, Mask active) const override {
+-        return frame(si, active);
++        Frame3f local = frame(si, active), world;
++        world.n = si.to_world(local.n);
++        world.s = si.to_world(local.s);
++        world.t = si.to_world(local.t);
++        return world;
++    }
++
++    /// A Mueller matrix of the nested BSDF, from the Stokes bases of ``perturbed``'s directions to those of the frame its
++    /// sh_frame is expressed in. ``wo``: the outgoing direction in ``perturbed``'s local coordinates.
++    Spectrum to_si_bases(const BSDFContext &ctx, const SurfaceInteraction3f &perturbed, const Spectrum &M,
++                         const Vector3f &wo) const {
++        return ctx.mode == TransportMode::Radiance ? perturbed.to_world_mueller(M, -wo, perturbed.wi)
++                                                   : perturbed.to_world_mueller(M, -perturbed.wi, wo);
+     }
+ 
+     Spectrum eval_diffuse_reflectance(const SurfaceInteraction3f &si,
+--- a/src/bsdfs/normalmap.cpp
++++ b/src/bsdfs/normalmap.cpp
+@@ -143,6 +143,10 @@
+         if (dr::none_or<false>(active))
+             return { bs, 0.f };
+ 
++        // The nested matrix is in the perturbed frame's Stokes bases: back to si's (the caller rotates from there)
++        if constexpr (is_polarized_v<Spectrum>)
++            weight = to_si_bases(ctx, perturbed_si, perturbed_frame_wrt_si, weight, bs.wo);
++
+         // Transform sampled 'wo' back to original frame and check orientation
+         Vector3f perturbed_wo = perturbed_frame_wrt_si.to_world(bs.wo);
+         active &= Frame3f::cos_theta(bs.wo) *
+@@ -169,6 +173,8 @@
+                   Frame3f::cos_theta(perturbed_wo) > 0.f;
+ 
+         Spectrum value = m_nested_bsdf->eval(ctx, perturbed_si, perturbed_wo, active);
++        if constexpr (is_polarized_v<Spectrum>)
++            value = to_si_bases(ctx, perturbed_si, perturbed_frame_wrt_si, value, perturbed_wo);
+ 
+         if (m_use_shadowing_function)
+             value *= eval_shadow_terminator(perturbed_frame_wrt_si.n, wo);
+@@ -208,12 +214,24 @@
+                   Frame3f::cos_theta(perturbed_wo) > 0.f;
+ 
+         auto [value, pdf] = m_nested_bsdf->eval_pdf(ctx, perturbed_si, perturbed_wo, active);
++        if constexpr (is_polarized_v<Spectrum>)
++            value = to_si_bases(ctx, perturbed_si, perturbed_frame_wrt_si, value, perturbed_wo);
+ 
+         if (m_use_shadowing_function)
+             value *= eval_shadow_terminator(perturbed_frame_wrt_si.n, wo);
+         return { value & active, dr::select(active, pdf, 0.f) };
+     }
+ 
++    /// A Mueller matrix of the nested BSDF, from the Stokes bases of the perturbed frame's directions to si's.
++    /// ``wo``: the outgoing direction in the perturbed frame.
++    Spectrum to_si_bases(const BSDFContext &ctx, const SurfaceInteraction3f &perturbed, const Frame3f &frame_wrt_si,
++                         const Spectrum &M, const Vector3f &wo) const {
++        SurfaceInteraction3f relative(perturbed);
++        relative.sh_frame = frame_wrt_si;
++        return ctx.mode == TransportMode::Radiance ? relative.to_world_mueller(M, -wo, perturbed.wi)
++                                                   : relative.to_world_mueller(M, -perturbed.wi, wo);
++    }
++
+     /** \brief Compute the perturbation due to the normal map relative to \c si.sh_frame,
+      * as well as the full \c sh_frame of the perturbation in the world coordinate system.
+      */
