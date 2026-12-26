@@ -106,3 +106,101 @@
      /** \brief Compute the perturbation due to the normal map relative to \c si.sh_frame,
       * as well as the full \c sh_frame of the perturbation in the world coordinate system.
       */
+--- a/src/bsdfs/twosided.cpp
++++ b/src/bsdfs/twosided.cpp
+@@ -1,6 +1,7 @@
+ #include <mitsuba/core/string.h>
+ #include <mitsuba/core/properties.h>
+ #include <mitsuba/render/bsdf.h>
++#include <mitsuba/render/mueller.h>
+ 
+ NAMESPACE_BEGIN(mitsuba)
+ 
+@@ -124,6 +125,8 @@
+         if (m_brdf[0] == m_brdf[1]) {
+             si.wi.z() = dr::abs(si.wi.z());
+             result = m_brdf[0]->sample(ctx, si, sample1, sample2, active);
++            if constexpr (is_polarized_v<Spectrum>)
++                result.second = unmirror(ctx_, si_, result.second, result.first.wo, si_.wi.z() < 0.f);
+             result.first.wo.z() = dr::mulsign(result.first.wo.z(), si_.wi.z());
+         } else {
+             Mask front_side = Frame3f::cos_theta(si.wi) > 0.f && active,
+@@ -140,6 +143,9 @@
+                 si.wi.z() *= -1.f;
+                 dr::masked(result, back_side) =
+                     m_brdf[1]->sample(ctx, si, sample1, sample2, back_side);
++                if constexpr (is_polarized_v<Spectrum>)   // ``wo`` still the mirrored one here
++                    dr::masked(result.second, back_side) =
++                        unmirror(ctx_, si_, result.second, result.first.wo, back_side);
+                 dr::masked(result.first.wo.z(), back_side) *= -1.f;
+             }
+         }
+@@ -160,6 +166,8 @@
+             wo.z() = dr::mulsign(wo.z(), si.wi.z());
+             si.wi.z() = dr::abs(si.wi.z());
+             result = m_brdf[0]->eval(ctx, si, wo, active);
++            if constexpr (is_polarized_v<Spectrum>)
++                result = unmirror(ctx_, si_, result, wo, si_.wi.z() < 0.f);
+         } else {
+             Mask front_side = Frame3f::cos_theta(si.wi) > 0.f && active,
+                  back_side  = Frame3f::cos_theta(si.wi) < 0.f && active;
+@@ -176,6 +184,8 @@
+ 
+                 dr::masked(result, back_side) =
+                     m_brdf[1]->eval(ctx, si, wo, back_side);
++                if constexpr (is_polarized_v<Spectrum>)
++                    dr::masked(result, back_side) = unmirror(ctx_, si_, result, wo, back_side);
+             }
+         }
+ 
+@@ -233,6 +243,8 @@
+             wo.z() = dr::mulsign(wo.z(), si.wi.z());
+             si.wi.z() = dr::abs(si.wi.z());
+             std::tie(value, pdf) = m_brdf[0]->eval_pdf(ctx, si, wo, active);
++            if constexpr (is_polarized_v<Spectrum>)
++                value = unmirror(ctx_, si_, value, wo, si_.wi.z() < 0.f);
+         } else {
+             Mask front_side = Frame3f::cos_theta(si.wi) > 0.f && active,
+                  back_side  = Frame3f::cos_theta(si.wi) < 0.f && active;
+@@ -249,6 +261,8 @@
+ 
+                 auto [back_value, back_pdf] = m_brdf[1]->eval_pdf(ctx, si, wo, back_side);
+ 
++                if constexpr (is_polarized_v<Spectrum>)
++                    back_value = unmirror(ctx_, si_, back_value, wo, back_side);
+                 dr::masked(value, back_side) = back_value;
+                 dr::masked(pdf, back_side) = back_pdf;
+             }
+@@ -257,6 +271,32 @@
+         return { value, pdf };
+     }
+ 
++    /** A back side is the front side mirrored through the surface. The nested Mueller matrix is that of the mirrored
++     * directions: mirroring turns a Stokes frame's handedness (S2, S3 change sign) and moves its reference axis. Back to the
++     * Stokes bases of the real directions, where ``mirrored``. ``wo``: the mirrored outgoing direction. */
++    Spectrum unmirror(const BSDFContext &ctx, const SurfaceInteraction3f &si, const Spectrum &M, const Vector3f &wo_mirrored,
++                      Mask mirrored) const {
++        if constexpr (is_polarized_v<Spectrum>) {
++            auto mirror = [](const Vector3f &v) { return Vector3f(v.x(), v.y(), -v.z()); };
++            Vector3f wo = mirror(wo_mirrored);
++            bool radiance = ctx.mode == TransportMode::Radiance;
++            Vector3f in  = radiance ? Vector3f(-wo) : Vector3f(-si.wi),
++                     out = radiance ? Vector3f(si.wi) : wo;
++            Spectrum F = M;
++            for (size_t i = 0; i < 4; ++i)
++                for (size_t j = 0; j < 4; ++j)
++                    if ((i < 2) != (j < 2))
++                        F(i, j) = -F(i, j);
++            F = mueller::rotate_mueller_basis(F,
++                    in, mirror(mueller::stokes_basis(mirror(in))), mueller::stokes_basis(in),
++                    out, mirror(mueller::stokes_basis(mirror(out))), mueller::stokes_basis(out));
++            return dr::select(mirrored, F, M);
++        } else {
++            DRJIT_MARK_USED(ctx); DRJIT_MARK_USED(si); DRJIT_MARK_USED(wo_mirrored); DRJIT_MARK_USED(mirrored);
++            return M;
++        }
++    }
++
+     Spectrum eval_null_transmission(const SurfaceInteraction3f &si_, Mask active) const override {
+         SurfaceInteraction3f si(si_);
+ 
