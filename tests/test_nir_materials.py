@@ -22,7 +22,7 @@ def test_classes_by_words_material_names_kind_and_colour():
              ("", "tree_small_02_leaves", "", light, "plant"), ("", "", "Rush_reed_0", light, "plant"),
              ("", "", "Honed_limestone-chip_terrazzo_11301", light, "mineral"), ("", "", "SideTable:wood", light, "wood"),
              ("", "merged:r008_charcoal_grey_lounge_fabric", "r008_charcoal_grey_lounge_fabric", dark, "fabric"),
-             ("", "", "r044_black_painted_metal_stool", dark, "paint"), ("walnut_shelf", "", "", light, "wood"),
+             ("", "", "r044_black_painted_metal_stool", dark, "black_plastic"), ("walnut_shelf", "", "", light, "wood"),
              ("", "", "black_plastic_cover", dark, "black_plastic"), ("dining_chair", "", "HSSD_MAT::0ff2", light, "general"),
              ("street_lamp", "", "", light, "general"), ("bookshelf", "", "", light, "general"),   # not "tree", "book"
              ("", "", "BD08_r126_dark_charcoal_showroom_finish", dark, "general"), ("menu_display", "", "", light, "paper")]
@@ -68,3 +68,11 @@ def test_uniforms_are_off_unless_the_view_asks():
     for c in nm.AFFINE:
         assert off[f"nir_cls_{c}_a"] == -1.0 and on[f"nir_cls_{c}_a"] == pytest.approx(nm.TABLE[c]["a"])
     assert off["nir_cls_plant"] == -1.0 and on["nir_cls_plant"] == pytest.approx(nm.TABLE["plant"]["const"])
+
+
+def test_paint_and_cables_named_black_are_black_plastic():
+    of = lambda name, v: nm.classify(name, "", PLASTIC.format(f"{v} {v} {v}"))
+    for name in ("black_paint", "cable_black", "dark_wire"):
+        assert of(name, 0.05) == "black_plastic", name
+    assert of("black_paint", 0.5) == "paint" and of("cable_black", 0.5) == "general"
+    assert of("rack_dark_panel", 0.05) == "general"

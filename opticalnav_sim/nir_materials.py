@@ -101,8 +101,13 @@ def classify(shape_id: str, label: str, bsdf_text: str, material: str = "") -> s
     if "pplastic" not in kinds:
         return None
     words, colour = _words(shape_id, label, material), _colour(bsdf_text)
+    # Paint or a cable named black or dark reads as a black plastic (a rack's black paint and cables fitted 0.05-0.11 at 850 nm;
+    # paint's line gives 0.17, general 0.23). Other black names stay as they were.
+    named_black = colour is not None and colour <= 0.1 and ("black" in words or "dark" in words)
     for cls, keys in _RULES:
         if _has(words, keys):
+            if named_black and cls == "paint":
+                return "black_plastic"
             if cls == "plastic" and colour is not None and colour <= 0.08:
                 return "black_plastic"
             if cls == "paper" and colour is not None and colour >= 0.7:
@@ -110,7 +115,7 @@ def classify(shape_id: str, label: str, bsdf_text: str, material: str = "") -> s
             return cls
     if colour is not None and colour <= 0.08 and _has(words, _PLASTIC_WORDS):
         return "black_plastic"
-    return "general"
+    return "black_plastic" if named_black and {"cable", "cables", "wire", "cord"} & set(words) else "general"
 
 
 _SHAPE = re.compile(r'(\n  <shape type="[a-z_]+" id="([^"]+)">)(.*?)(\n  </shape>)', re.S)

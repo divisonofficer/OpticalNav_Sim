@@ -62,7 +62,7 @@ python3.10 -m opticalnav_sim.server --port 18770 --modes polar,rgb --freeze-spp 
     --max-resident 1 --envmaps <풀어 놓은 envmaps 폴더>
 ```
 
-- `OPTICALNAV_NIR_MATERIALS=1`이 없으면 NIR 반사율이 재질 구분 없이 RGB 색에서만 계산됩니다. 기본값이 꺼짐이라 꼭 넣어야 합니다.
+- NIR 재질 표는 2026-12-26부터 기본 켜짐입니다(`OPTICALNAV_NIR_MATERIALS=0`: 예전처럼 RGB 색에서만 계산).
 - 새 장면의 첫 요청은 몇 분 걸립니다. `timeout`을 길게 주고 `GET /v1/status`로 진행을 보세요.
 - 서버는 장면을 하나만 올려 둡니다. 장면별로 묶어서 돌리고, 한 장면 안에서는 해상도와 spp를 고정하세요. 조합이 바뀔 때마다 준비 시간이 듭니다.
 

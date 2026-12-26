@@ -15,7 +15,7 @@
 |---|---|---|
 | 렌더러 | Mitsuba 3 경로 추적(GPU, OptiX), 직접 만든 적분기 `path_nocaustics`, dr.freeze로 커널 재사용 | [R] Performance, Environment setup |
 | 분광 대역 | RGB와 근적외선(NIR)을 한 번에 렌더(`cuda_rgbn_polarized`) | [R] Conventions "Near-infrared band" |
-| NIR의 성격 | **분광 렌더가 아닙니다.** 기본은 RGB 기본색에서 만든 의사 NIR(`dot(max(c,1−c), luma)`)입니다. 옵션(서버 `OPTICALNAV_NIR_MATERIALS=1` + view `"nir_materials"`)을 켜면 확산(pplastic) 표면이 재질 클래스별로 USGS splib07 시료에 맞춘 식 `NIR = a + b·밝기`를 텍셀마다 씁니다(일부 클래스는 상수). 시뮬 장면 재질을 실제로 측정한 값은 아닙니다. 광원 종류별 NIR 배율은 고정값입니다(LED 0, 백열 0.45, 주광 0.75) | [R] "Near-infrared band"; `data/nir_classes.json`, `tools/build_nir_table.py` |
+| NIR의 성격 | **분광 렌더가 아닙니다.** 기본(2026-12-26부터)은 재질 클래스 표이고, 끄면(서버 `OPTICALNAV_NIR_MATERIALS=0` 또는 view `"nir_materials": false`) RGB 기본색에서 만든 의사 NIR(`dot(max(c,1−c), luma)`)입니다. 표를 쓰면 확산(pplastic) 표면이 재질 클래스별로 USGS splib07 시료에 맞춘 식 `NIR = a + b·밝기`를 텍셀마다 씁니다(일부 클래스는 상수). 시뮬 장면 재질을 실제로 측정한 값은 아닙니다. 광원 종류별 NIR 배율은 고정값입니다(LED 0, 백열 0.45, 주광 0.75) | [R] "Near-infrared band"; `data/nir_classes.json`, `tools/build_nir_table.py` |
 | 편광 | 전체 Stokes S0–S3(RGB 3채널, NIR 1채널). DoLP와 AoLP 파생. 편광 플래시(`active_polar`) 지원 | [R] 개요, API |
 | 깊이 | 서버 view 옵션 `"depth": true`, 렌더러 `"depth"`로 제공. MatterSim API의 `setDepthEnabled`는 오류를 냅니다 | [R] "Depth", API |
 | PBR 채널 | 알베도, 월드 노멀, 인스턴스, 재질 인덱스를 view 옵션 `"aov"`로 출력합니다(float32/int32, 픽셀당 광선 1개). 거칠기, 금속성, BSDF 종류는 솔리드 미리보기의 색 필터와 픽셀 조회(`/v1/pick`)로만 볼 수 있습니다 | `server.py`의 `aov`; [R] "Solid filters" |

@@ -937,7 +937,7 @@ class Session:
             restart = True
         if "nir_materials" in settings:  # MatterSim.setNirMaterials
             if settings["nir_materials"] and not self.server_info.get("nir_materials"):
-                raise ValueError("NIR 재질: 렌더 서버를 OPTICALNAV_NIR_MATERIALS=1로 시작해야 합니다")
+                raise ValueError("NIR 재질: 렌더 서버가 OPTICALNAV_NIR_MATERIALS=0으로 시작됐습니다")
             self.sim.setNirMaterials(bool(settings["nir_materials"]))
             restart = True
         if "camera_offset" in settings:  # [right, up(, forward)] m from the scene's mount (MatterSim.setCameraOffset)
@@ -1030,7 +1030,7 @@ class Session:
                 "flash_scale": sim.flash_scale, "flash_offset": list(sim.flash_offset), "max_depth": sim.max_depth, "rr_depth": sim.rr_depth,
                 "renderer": sim.renderer, "raster_aa": sim.raster_aa, "caustics": sim.caustics, "nir_range": list(sim.nir_range), "active_split": sim.active_split,
                 "mirrors": dict(sim.mirrors) if sim.mirrors is not None else None,
-                "light_scale": dict(getattr(sim, "light_scales", {}).get(scene, {})), **({"nir_materials": True} if sim.nir_materials else {})}
+                "light_scale": dict(getattr(sim, "light_scales", {}).get(scene, {})), **({"nir_materials": sim.nir_materials} if sim.nir_materials is not None else {})}
         if sim.renderer == "solid" and getattr(sim, "solid_filter", None):
             view["solid_filter"] = sim.solid_filter
         if self.robot is not None:
@@ -1560,7 +1560,7 @@ class Session:
                    "lighting": sim.lighting, "lamps": sim.lamps, "flash_scale": sim.flash_scale,
                    "flash_offset": list(sim.flash_offset), "mirrors": sim.mirrors, "light_scales": getattr(sim, "light_scales", {}), "max_depth": sim.max_depth, "rr_depth": sim.rr_depth,
                    "render_mode": sim.renderer, "raster_aa": sim.raster_aa, "solid_filter": getattr(sim, "solid_filter", None), "filter_opacity": getattr(self, "filter_opacity", 0.45),
-                   "show_selection": getattr(self, "show_selection", True), "editor_view": self.editor_view, "caustics": sim.caustics, "nir_materials": sim.nir_materials, "nir_range": list(sim.nir_range), "server_info": self.server_info,
+                   "show_selection": getattr(self, "show_selection", True), "editor_view": self.editor_view, "caustics": sim.caustics, "nir_materials": self._nir_materials(), "nir_range": list(sim.nir_range), "server_info": self.server_info,
                    "active_split": sim.active_split, "polarization": self.polarization, "polar_cameras": self.polar_cameras, "modes": self.modes,
                    "editor_render": self.render_on, "auto_exposure": self.auto_tone, "physics_applying": getattr(self, "physics_applying", None),
                    "has_frame": bool(self.frame_meta), "diverged": self._diverged_locked(), "server_session": self.server_session,
@@ -1653,9 +1653,14 @@ class Session:
                     "env": env.get("map", "original"), "env_scale": env.get("scale", 1.0), "env_rotate_deg": env.get("rotate_deg", 0.0),
                     "polarization": self.polarization, "bands": sim.bands, "flash_band": sim.flash_band, "flash_scale": sim.flash_scale,
                     "flash_offset": list(sim.flash_offset), "max_depth": sim.max_depth, "rr_depth": sim.rr_depth, "caustics": sim.caustics,
-                    "active_split": sim.active_split, "nir_range": list(sim.nir_range), "nir_materials": bool(sim.nir_materials),
+                    "active_split": sim.active_split, "nir_range": list(sim.nir_range), "nir_materials": self._nir_materials(),
                     "resolution": [sim.width, sim.height], "pass_spp": self.pass_spp, "target_spp": self.target_spp, "auto": self.auto}
         return json.loads(json.dumps({"pose": pose, "settings": settings}))
+
+    def _nir_materials(self) -> bool:
+        """What the near-infrared picture shows: the set value, or the render server's default."""
+        on = self.sim.nir_materials
+        return bool(self.server_info.get("nir_materials")) if on is None else on
 
     def _apply_record(self, rec: dict) -> None:
         """The record's variant, camera and settings, set by someone else, shown here: this view is a reader of them. Only what differs is

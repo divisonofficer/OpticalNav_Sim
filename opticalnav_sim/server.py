@@ -741,7 +741,7 @@ def lit_scene_text(xml: Path, flash_xml: Path) -> str:
     return text[:end] + flash + "\n" + text[end:]
 
 
-NIR_MATERIALS = os.environ.get("OPTICALNAV_NIR_MATERIALS", "0") == "1"   # rgb2nir wrappers take a material class's value (nir_materials.py)
+NIR_MATERIALS = os.environ.get("OPTICALNAV_NIR_MATERIALS", "1") != "0"   # rgb2nir wrappers take a material class's value (nir_materials.py); 0: off
 NIR_BAND_ID = "nir_band"
 NIR_SLOTS = ("diffuse_reflectance", "specular_reflectance")  # base colours (pplastic, roughconductor)
 # robomituba's NIR_PASSIVE_SCALE_POLICY (tools/infinigen/adapt_stage2_for_hssd_renderer.py): near-infrared
@@ -1019,7 +1019,7 @@ def nir_scene_text(text: str) -> str:
     the loaded scene renders the visible or the pseudo near-infrared band (robomituba's pseudo_nir_albedo,
     computed per lookup: no second set of textures). A shape whose material falls into a class of
     nir_materials (black plastic, wood, ...) also gets a reference to that class's shared uniform (``override``): -1 there
-    (the default, view field ``nir_materials`` off) leaves the pseudo value, the class's value replaces it."""
+    (view field ``nir_materials`` off) leaves the pseudo value, the class's value replaces it."""
     slots = "|".join(NIR_SLOTS)
     # the shared switch, and the shared range the pseudo near-infrared reflectance is mapped onto (Look.nir_range)
     band = f'<ref name="band" id="{NIR_BAND_ID}" /><ref name="low" id="nir_low" /><ref name="high" id="nir_high" />'
@@ -6501,9 +6501,9 @@ class Renderer:
         max_radiance = float(view.get("max_radiance") or 0.0)   # a cap on one path sample's brightest channel, every band alike
         if not 0.0 <= max_radiance <= 1e9:
             raise ValueError("max_radiance out of range")
-        nir_materials_on = bool(view.get("nir_materials", False))   # material classes' near-infrared reflectance (nir_materials.py)
+        nir_materials_on = bool(view.get("nir_materials", NIR_MATERIALS))   # material classes' near-infrared reflectance (nir_materials.py)
         if nir_materials_on and not NIR_MATERIALS:
-            raise ValueError("nir_materials needs a server started with OPTICALNAV_NIR_MATERIALS=1")
+            raise ValueError("nir_materials needs a server not started with OPTICALNAV_NIR_MATERIALS=0")
         nir_range = tuple(float(v) for v in (view.get("nir_range") or (0.5, 1.0)))
         if len(nir_range) != 2 or not 0.0 <= nir_range[0] <= nir_range[1] <= 1.0:
             raise ValueError("nir_range is [low, high] with 0 <= low <= high <= 1")
