@@ -3,8 +3,9 @@
 glTF reads a missing metallicFactor and roughnessFactor as 1 and 1, and 56 % of HSSD's materials miss them: rugs, leaves and sofas came
 into the packs as rough bare metal (``roughconductor``, alpha 1), wrong in colour, polarization and near-infrared alike. The table
 data/hssd_materials.json (tools/hssd_materials.py) holds what each such material is; ``fix`` rewrites the scene's text by it: a
-non-metal becomes a ``pplastic`` of the same colour and the table's roughness, a real metal only gets its roughness. The packs stay as
-they are. OPTICALNAV_HSSD_FIX=0 turns it off.
+non-metal becomes a ``pplastic`` of the same colour and the table's roughness, a real metal only gets its roughness. A copy that lost its
+HSSD name (a scene's own "S91_bar_stool_...") is known by what the defaults leave: a bare conductor of roughness exactly 1, which no real
+metal here has, under a name that says neither metal nor glass. The packs stay as they are. OPTICALNAV_HSSD_FIX=0 turns it off.
 """
 from __future__ import annotations
 
@@ -18,6 +19,11 @@ ON = os.environ.get("OPTICALNAV_HSSD_FIX", "1") != "0"
 _NAME = re.compile(r"HSSD_MAT::([0-9a-f]{12})[0-9a-f]*::(\d+)")
 _CONDUCTOR = re.compile(r'<bsdf type="roughconductor">((?:(?!<bsdf|</bsdf>).)*)</bsdf>', re.S)
 _DEFAULT_ALPHA = re.compile(r'<float name="alpha" value="(?:1|1\.0+|0\.99[5-9]\d*)" />')
+
+
+# names that keep such a conductor: a metal, a pane, or Infinigen's "ir_..." (its own generator states what it means)
+_KEEP = re.compile(r"^ir_|metal|steel|chrome|alumin|copper|brass|iron|gold|silver|zinc|nickel|bronze|mirror|foil|glass|water", re.I)
+RENAMED_ROUGHNESS = 0.6   # hssd_blender_ir's for a material without evidence
 
 
 @lru_cache(maxsize=1)
@@ -63,9 +69,19 @@ def bsdf(text: str, metallic: int, roughness: float) -> str:
     return _CONDUCTOR.sub(one, text)
 
 
+def _entry(material: str, shape_id: str, body: str):
+    """What to fill in for a shape's or a BSDF's material, or None."""
+    name = material or shape_id
+    if "HSSD_MAT::" in name:
+        return lookup(name)
+    if _KEEP.search(name.removeprefix("group_")) or not any(_DEFAULT_ALPHA.search(c) for c in _CONDUCTOR.findall(body)):
+        return None
+    return [0, RENAMED_ROUGHNESS, None]
+
+
 def fix(text: str) -> tuple[str, int]:
     """A scene's text with its HSSD materials filled in, and how many BSDFs changed."""
-    if not ON or "HSSD_MAT::" not in text:
+    if not ON or "roughconductor" not in text:
         return text, 0
     from . import nir_materials as nm   # it asks this module for classes
     names, count = nm.labels(text), 0
@@ -75,8 +91,8 @@ def fix(text: str) -> tuple[str, int]:
         nonlocal count
         material = names.get(m.group(2), ("", ""))[1]
         for rid in re.findall(r'<ref\b[^>]*\bid="([^"]+)"', m.group(3)):
-            refs.setdefault(rid, material)
-        e = lookup(material)
+            refs.setdefault(rid, material or m.group(2))
+        e = _entry(material, m.group(2), m.group(3))
         if e is None:
             return m.group(0)
         body = bsdf(m.group(3), e[0], e[1])
@@ -85,11 +101,12 @@ def fix(text: str) -> tuple[str, int]:
 
     def definition(m):
         nonlocal count
-        e = lookup(refs.get(m.group(2), ""))
+        whole = m.group(1) + m.group(3)
+        plain = re.sub(r'<bsdf id="[^"]*" type=', "<bsdf type=", whole, count=1)   # an id on the outer BSDF hides a bare conductor
+        e = _entry(refs.get(m.group(2), m.group(2)), "", plain)
         if e is None:
             return m.group(0)
-        whole = m.group(1) + m.group(3)
-        new = bsdf(re.sub(r'<bsdf id="[^"]*" type=', "<bsdf type=", whole, count=1), e[0], e[1])   # an id on the outer BSDF hides a bare conductor
+        new = bsdf(plain, e[0], e[1])
         new = new.replace("<bsdf type=", f'<bsdf id="{m.group(2)}" type=', 1)
         count += new != whole
         return new

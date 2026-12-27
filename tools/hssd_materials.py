@@ -50,8 +50,10 @@ def entry(material: dict, record: dict):
         family = record.get("asset_surface_family") or (rule.split(".")[1] if rule.startswith(("name.", "metadata.")) else None)
         named = rule.startswith("name.") or record.get("family_evidence") == "material_name"
         metallic, rough = int(record["effective_mr"]["metallic"] > 0.5), record["effective_mr"]["roughness"]
-    if family == "glass" or "mirror" in name.lower():
+    if "mirror" in name.lower() or (record["asset_metadata"] or {}).get("wnsynsetkey", "").startswith(("mirror", "wall_mirror")):
         return None
+    if family == "glass":   # a "glass" with a picture on it is a framed print's face
+        return [0, 0.4, "paper"] if "baseColorTexture" in pbr else None
     words = nm._words(re.sub(r"([a-z])([A-Z])", r"\1 \2", name))
     cls = next((c for c, keys in nm._RULES if nm._has([re.sub(r"\d+$", "", w) for w in words], keys)), None) or FAMILY_CLASS.get(family)
     if cls == "plant" and not named and "baseColorTexture" not in pbr:

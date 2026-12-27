@@ -47,3 +47,12 @@ def test_what_states_its_values_stays(monkeypatch):
     assert n == 1 and "roughconductor" in out and 'value="1.000000"' not in out          # a real metal: its roughness only
     monkeypatch.setattr(hm, "ON", False)
     assert hm.fix(scene(RUG, METAL.format(CONST)))[1] == 0
+
+
+def test_a_renamed_copy_is_known_by_the_defaults():
+    for name in ("S91_bar_stool_target_1__part_2", "Shader3"):
+        out, n = hm.fix(scene(name, METAL.format(TEX)))
+        assert n == 1 and "roughconductor" not in out, name
+    for name, alpha in (("brushed_steel", "1.000000"), ("ir_elev_frame", "1.000000"), ("wall_mirror", "1.000000"), ("S91_bar_stool", "0.300000")):
+        text = scene(name, METAL.format(TEX).replace("1.000000", alpha))
+        assert hm.fix(text) == (text, 0), name

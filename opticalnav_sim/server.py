@@ -3050,7 +3050,7 @@ class Resident:
                       "(the least used)", flush=True)
         text, n_hssd = hssd_materials.fix(text)
         if n_hssd:
-            print(f"[resident] {n_hssd} HSSD materials without a metalness or roughness of their own filled in (OPTICALNAV_HSSD_FIX=0: as rough metal)", flush=True)
+            print(f"[resident] {n_hssd} materials (HSSD) without a metalness or roughness of their own filled in (OPTICALNAV_HSSD_FIX=0: as rough metal)", flush=True)
         if nir:  # base colours behind one visible / near-infrared switch (rgb2nir), lights per band (bandscale)
             if NIR_MATERIALS:
                 try:
