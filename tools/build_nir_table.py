@@ -21,6 +21,10 @@ import numpy as np
 
 K = 20
 CONSTANT = ("plant",)
+# Bark: no public sample here. Its level (NIR at its usual colour: L, max - L) is fitted on 10 outdoor viewpoints of a real 850 nm camera
+# against the same scene's render (TWIN_OD01, 5 bark materials), relative to the scene's overall brightness; on 6 other viewpoints it
+# about halved bark's error. The slopes are general's, so that a bark keeps its texture.
+BARK, BARK_COLOUR = 0.435, (0.181, 0.037)
 BLACK_PLASTIC = re.compile(r"^(Plastic|Polystyrene).*black", re.I)
 
 
@@ -96,6 +100,10 @@ def main() -> int:
     out["black_plastic"] = {"n": len(blk), "const": float(np.median(blk)), "hesai": 0.15,
                             "source": f"USGS black plastics, median at {args.nm} nm over {len(blk)} samples; Hesai's table says 15 % for black plastic "
                                       "(wavelength not stated): the two differ, USGS is used"}
+    g = out["general"]
+    out["bark"] = {"n": 5, "a": BARK - g["b"] * BARK_COLOUR[0] - g["c"] * BARK_COLOUR[1], "b": g["b"], "c": g["c"], "sd": 0.1,
+                   "source": "level: a real 850 nm camera outdoors (TWIN_OD01), 5 bark materials over 10 viewpoints; slopes: general's"
+                             + ("" if args.nm == 850 else "; not measured at this wavelength")}
     args.out.write_text(json.dumps(out, indent=1, sort_keys=True) + "\n")
     print(f"{names} -> {args.out}")
     for c, t in out.items():

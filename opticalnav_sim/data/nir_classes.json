@@ -1,4 +1,12 @@
 {
+ "bark": {
+  "a": 0.22297527149571142,
+  "b": 0.8707180033902432,
+  "c": 1.470939726774448,
+  "n": 5,
+  "sd": 0.1,
+  "source": "level: a real 850 nm camera outdoors (TWIN_OD01), 5 bark materials over 10 viewpoints; slopes: general's"
+ },
  "black_plastic": {
   "const": 0.028490281584346626,
   "hesai": 0.15,

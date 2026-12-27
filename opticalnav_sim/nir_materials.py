@@ -60,11 +60,11 @@ def refs(cls: str | None) -> str:
 # this order ("white_painted_steel" is a paint, "walnut_shelf" wood, "tree_small_02_leaves" a plant). What matters most is plant and
 # fabric against the rest: the other classes' lines are close to one another.
 _RULES = (
-    ("wood", ("bark", "trunk")),   # before plant: "tree_small_02_trunk" is no leaf
+    ("bark", ("bark", "trunk", "twig")),   # before plant and wood: "tree_small_02_trunk" is no leaf, and brighter than sawn wood
     ("plant", ("plant", "plants", "tree", "leaf", "leaves", "grass", "foliage", "shrub", "hedge", "bush", "ivy", "moss", "reed", "fern", "greenery", "lawn", "monocot")),
     ("paint", ("paint", "lacquer", "enamel", "coating", "powder_coat", "powdercoat")),
     ("wood", ("wood", "walnut", "oak", "timber", "plywood", "veneer", "maple", "birch", "pine", "bamboo", "parquet", "mdf", "cedar", "teak", "ash", "beech",
-              "twig", "wenge", "zelkova")),
+              "wenge", "zelkova")),
     ("fabric", ("fabric", "cloth", "carpet", "rug", "curtain", "upholster", "textile", "cushion", "sofa", "velvet", "linen", "felt", "wool", "cotton",
                 "boucle", "mohair", "woven", "jute", "pouf")),
     ("mineral", ("concrete", "cement", "plaster", "stucco", "gypsum", "drywall", "limestone", "terrazzo", "stone", "brick", "marble",

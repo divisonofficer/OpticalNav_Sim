@@ -33,7 +33,7 @@ def test_classes_by_words_material_names_kind_and_colour():
 
 
 def test_table_comes_from_the_script_and_says_so():
-    assert set(nm.AFFINE) >= {"general", "wood", "fabric", "plastic", "metal", "mineral", "paint", "paper"}
+    assert set(nm.AFFINE) >= {"general", "bark", "wood", "fabric", "plastic", "metal", "mineral", "paint", "paper"}
     assert set(nm.CONSTANT) == {"plant", "black_plastic"}
     assert all(0.0 <= t["a"] <= 0.6 and 0.0 < t["b"] < 1.8 for c, t in nm.TABLE.items() if c in nm.AFFINE)
     assert all(v.startswith("ESTIMATE") for v in nm.SOURCE.values()) and "Hesai" in nm.TABLE["black_plastic"]["source"]
@@ -95,7 +95,7 @@ def test_an_older_plugin_gets_no_colour_term(monkeypatch):
 def test_the_material_name_goes_before_the_object_name():
     of = lambda obj, mat, v=0.3: nm.classify(obj, obj, PLASTIC.format(f"{v} {v} {v}"), mat)
     assert of("Plywood_box_lounge_chair", "kit_fabric_navy_57162") == "fabric"
-    assert of("mid_shrub_11__part_7", "shader_birch_mat.101") == "wood" and of("court_tree", "tree_small_02_trunk") == "wood"
+    assert of("mid_shrub_11__part_7", "shader_birch_mat.101") == "wood" and of("court_tree", "tree_small_02_trunk") == "bark"
     assert of("mid_shrub_11__part_2", "shader_leaf_new.044") == "plant"
     assert of("CS03_leaf_south_2", "A_neutral_steel_door_paint") == "paint"        # a door's leaf
     assert of("dark_brown_pot", "terracotta_planter") == "mineral"
