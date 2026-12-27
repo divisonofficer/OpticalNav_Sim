@@ -1030,7 +1030,8 @@ class Session:
                 "flash_scale": sim.flash_scale, "flash_offset": list(sim.flash_offset), "max_depth": sim.max_depth, "rr_depth": sim.rr_depth,
                 "renderer": sim.renderer, "raster_aa": sim.raster_aa, "caustics": sim.caustics, "nir_range": list(sim.nir_range), "active_split": sim.active_split,
                 "mirrors": dict(sim.mirrors) if sim.mirrors is not None else None,
-                "light_scale": dict(getattr(sim, "light_scales", {}).get(scene, {})), **({"nir_materials": sim.nir_materials} if sim.nir_materials is not None else {})}
+                "light_scale": dict(getattr(sim, "light_scales", {}).get(scene, {})), **({"nir_materials": sim.nir_materials} if sim.nir_materials is not None else {}),
+                **({"nir_nm": sim.nir_nm} if getattr(sim, "nir_nm", 850) != 850 else {})}
         if sim.renderer == "solid" and getattr(sim, "solid_filter", None):
             view["solid_filter"] = sim.solid_filter
         if self.robot is not None:

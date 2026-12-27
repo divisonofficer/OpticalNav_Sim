@@ -2612,7 +2612,7 @@ class Look:
     light_scale: tuple = ()          # ((light id, factor), ...): single lights dimmed, brightened or off (0), e.g. clicked
     sun: float = 1.0                 # the scene's sun lamps (directional emitters) times this: 0 at night (lighting scenarios)
     max_radiance: float = 0.0        # a path sample's brightest channel is capped at this (0: no cap; path_nocaustics max_radiance): fireflies
-    nir_materials: bool = False      # diffuse surfaces take their material class's near-infrared reflectance (nir_materials.py), not the pseudo one
+    nir_materials: int = 0           # diffuse surfaces take their material class's near-infrared reflectance at this wavelength, 850 or 940 nm (nir_materials.py); 0: the pseudo one
     gate: tuple = ()                 # (lo, hi) m: the phasor sums count paths of this total length only (a transient bin), else ()
     phasor: tuple = ()               # modulation frequencies (Hz): the flash pass's phasors (path_nocaustics phasor_freqs), else ()
     portal: float = 0.0              # share of diffuse bounces aimed at the glass panes (PORTAL); 0 off
@@ -2647,7 +2647,7 @@ class Look:
         power = 1.0 / (self.flash_scale * self.flash_scale)  # a larger flash at the same power
         out.update(flash_rgb=float(self.flash_rgb) * power, flash_nir=float(self.flash_nir) * power,
                    nir_band=float(self.band == 1), nir_low=float(self.nir_range[0]), nir_high=float(self.nir_range[1]))
-        out.update(nir_materials.uniform_values(bool(self.nir_materials)))   # a class's line or constant, or off (nir_materials.py)
+        out.update(nir_materials.uniform_values(self.nir_materials))   # a class's line or constant, or off (nir_materials.py)
         return out
 
 
@@ -6514,6 +6514,10 @@ class Renderer:
         nir_materials_on = bool(view.get("nir_materials", NIR_MATERIALS))   # material classes' near-infrared reflectance (nir_materials.py)
         if nir_materials_on and not NIR_MATERIALS:
             raise ValueError("nir_materials needs a server not started with OPTICALNAV_NIR_MATERIALS=0")
+        nir_nm = view.get("nir_nm", 850)
+        if nir_nm not in nir_materials.TABLES:
+            raise ValueError(f"nir_nm must be one of {sorted(nir_materials.TABLES)}")
+        nir_materials_on = int(nir_nm) if nir_materials_on else 0   # the wavelength travels in the switch
         nir_range = tuple(float(v) for v in (view.get("nir_range") or (0.5, 1.0)))
         if len(nir_range) != 2 or not 0.0 <= nir_range[0] <= nir_range[1] <= 1.0:
             raise ValueError("nir_range is [low, high] with 0 <= low <= high <= 1")

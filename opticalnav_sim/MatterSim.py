@@ -103,6 +103,7 @@ class Simulator:
         self.raster_aa = "edge"  # setRasterAntialiasing: the preview's antialiasing
         self.solid_filter = None  # setSolidFilter: the Solid preview's filter (solid_filters.NAMES), None for none
         self.caustics = True  # setCaustics
+        self.nir_nm = 850  # setNirWavelength
         self.nir_materials = None  # setNirMaterials; None: the render server's own (on)
         self.nir_range = (0.5, 1.0)  # setNirRange
         self.active_split = True  # setActiveSplit
@@ -312,6 +313,13 @@ class Simulator:
         """The near-infrared band's reflectance by material class (nir_materials.py) instead of the pseudo one made of the
         colour. On by default, unless the render server was started with OPTICALNAV_NIR_MATERIALS=0."""
         self.nir_materials = bool(on)
+
+    def setNirWavelength(self, nm: int) -> None:
+        """The wavelength the near-infrared band's material reflectances are taken at: 850 nm (default: the JAI, most flashes) or
+        940 nm (the OAK-D Pro). Lights keep their near-infrared levels: only surfaces change."""
+        if nm not in (850, 940):
+            raise ValueError("the near-infrared material table has 850 and 940 nm")
+        self.nir_nm = int(nm)
 
     def setActiveSplit(self, on: bool) -> None:
         """With the camera light on, render the lights and the flash on one path (path_nocaustics "split": the
@@ -580,7 +588,8 @@ class Simulator:
                 "flash_scale": self.flash_scale, "flash_offset": list(self.flash_offset), "max_depth": self.max_depth, "rr_depth": self.rr_depth,
                 "renderer": self.renderer, "raster_aa": self.raster_aa, "solid_filter": self.solid_filter, "caustics": self.caustics, "nir_range": list(self.nir_range), "active_split": self.active_split,
                 "mirrors": dict(self.mirrors) if self.mirrors is not None else None,
-                "light_scale": dict(self.light_scales.get(scene, {})), **({"nir_materials": self.nir_materials} if self.nir_materials is not None else {})}
+                "light_scale": dict(self.light_scales.get(scene, {})), **({"nir_materials": self.nir_materials} if self.nir_materials is not None else {}),
+                **({"nir_nm": self.nir_nm} if self.nir_nm != 850 else {})}
 
     def setLightScale(self, scene: str, light_id: str, factor: float | None) -> None:
         """One light of ``scene`` at ``factor`` times its own power (0: off); None or 1: as the scene has it."""
