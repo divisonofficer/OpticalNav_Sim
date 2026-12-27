@@ -100,5 +100,6 @@ def test_the_material_name_goes_before_the_object_name():
     assert of("CS03_leaf_south_2", "A_neutral_steel_door_paint") == "paint"        # a door's leaf
     assert of("dark_brown_pot", "terracotta_planter") == "mineral"
     assert of("Book_3_3", "ig_velvet_v3_Book_3_3.008") == "fabric" and of("Book_4_1", "ig_leather_v4_Book_4_1") == "general"
+    assert of("Bed", "ir_h2_duvet") == "fabric" and of("Bed", "ir_h2_throw_0") == "fabric" and of("Rack", "CS02_orange_cable_jacket") == "general"
     assert of("office_plant", "HSSD_MAT::31c1ec3c") == "plant"                      # a name that says nothing: the object's
     assert of("S110_planting_0_8_camellia", "HSSD_MAT::55c7921f") == "plant" and of("herb_pot", "HSSD_MAT::0ac10c43") == "general"

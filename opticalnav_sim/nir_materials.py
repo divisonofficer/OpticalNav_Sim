@@ -22,6 +22,8 @@ import json
 import re
 from pathlib import Path
 
+from . import hssd_materials
+
 TABLE: dict[str, dict] = json.loads((Path(__file__).parent / "data" / "nir_classes.json").read_text())
 AFFINE = tuple(c for c, t in TABLE.items() if "a" in t)       # NIR = a + b L + c (max - L)
 CONSTANT = tuple(c for c, t in TABLE.items() if "const" in t)  # NIR = const
@@ -66,7 +68,8 @@ _RULES = (
     ("wood", ("wood", "walnut", "oak", "timber", "plywood", "veneer", "maple", "birch", "pine", "bamboo", "parquet", "mdf", "cedar", "teak", "ash", "beech",
               "wenge", "zelkova")),
     ("fabric", ("fabric", "cloth", "carpet", "rug", "curtain", "upholster", "textile", "cushion", "sofa", "velvet", "linen", "felt", "wool", "cotton",
-                "boucle", "mohair", "woven", "jute", "pouf")),
+                "boucle", "mohair", "woven", "jute", "pouf", "blanket", "pillow", "duvet", "knit", "weave", "towel", "napkin", "denim",
+                "mattress", "flax", "burlap", "drape", "throw")),
     ("mineral", ("concrete", "cement", "plaster", "stucco", "gypsum", "drywall", "limestone", "terrazzo", "stone", "brick", "marble",
                  "granite", "asphalt", "ceramic", "tile", "sandstone", "slate", "masonry",
                  "soil", "gravel", "terracotta", "porcelain", "stoneware", "pot", "planter", "planting")),
@@ -78,7 +81,7 @@ _PLASTIC_WORDS = ("plastic", "abs", "pvc", "vinyl", "rubber", "polypropylene", "
 
 
 # keywords that must be a whole word (not the start of one: "book" is not "bookshelf", "ash" not "ashtray")
-_EXACT = frozenset(("rug", "book", "ash", "oak", "pe", "abs", "pvc", "pine", "foam", "felt", "tile", "iron", "print", "menu", "stone", "plant", "plants", "reed", "pot"))
+_EXACT = frozenset(("rug", "book", "ash", "oak", "pe", "abs", "pvc", "pine", "foam", "felt", "tile", "iron", "print", "menu", "stone", "plant", "plants", "reed", "pot", "throw"))
 _IG = re.compile(r"(?:^|_)ig_(.+?)_v\d+_.*")   # Infinigen's "ig_<material>_v<n>_<object>": the material's part
 
 
@@ -115,6 +118,9 @@ def classify(shape_id: str, label: str, bsdf_text: str, material: str = "") -> s
     # Paint or a cable named black or dark reads as a black plastic (a rack's black paint and cables fitted 0.05-0.11 at 850 nm;
     # paint's line gives 0.17, general 0.23). Other black names stay as they were.
     named_black = colour is not None and colour <= 0.1 and ("black" in words or "dark" in words)
+    hssd = hssd_materials.lookup(material)   # an HSSD material's name is a hash: its original name and object speak through the table
+    if hssd and hssd[2]:
+        return "black_plastic" if hssd[2] == "plastic" and colour is not None and colour <= 0.08 else hssd[2]
     ig = _IG.search(material)
     named = _words(ig.group(1) if ig else material)
     if not ig and not any(_has(named, keys) for _, keys in _RULES):   # an Infinigen name always says what it is made of
