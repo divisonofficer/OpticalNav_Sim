@@ -62,7 +62,7 @@ python3.10 -m opticalnav_sim.server --port 18770 --modes polar,rgb --freeze-spp 
     --max-resident 1 --envmaps <풀어 놓은 envmaps 폴더>
 ```
 
-- NIR 재질 표는 2026-12-26부터 기본 켜짐입니다(`OPTICALNAV_NIR_MATERIALS=0`: 예전처럼 RGB 색에서만 계산).
+- NIR 재질 표는 2026-12-26부터 기본 켜짐입니다(`OPTICALNAV_NIR_MATERIALS=0`: 예전처럼 RGB 색에서만 계산). 표의 색 항(`affine_c`)은 새 `mitsuba/rgb2nir.cpp`가 필요합니다. 옛 빌드에서는 색 항 없이 돌고 로그에 `[nir] this rgb2nir has no affine_c`가 나옵니다.
 - 새 장면의 첫 요청은 몇 분 걸립니다. `timeout`을 길게 주고 `GET /v1/status`로 진행을 보세요.
 - 서버는 장면을 하나만 올려 둡니다. 장면별로 묶어서 돌리고, 한 장면 안에서는 해상도와 spp를 고정하세요. 조합이 바뀔 때마다 준비 시간이 듭니다.
 

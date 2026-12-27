@@ -15,7 +15,7 @@
 |---|---|---|
 | 렌더러 | Mitsuba 3 경로 추적(GPU, OptiX), 직접 만든 적분기 `path_nocaustics`, dr.freeze로 커널 재사용 | [R] Performance, Environment setup |
 | 분광 대역 | RGB와 근적외선(NIR)을 한 번에 렌더(`cuda_rgbn_polarized`) | [R] Conventions "Near-infrared band" |
-| NIR의 성격 | **분광 렌더가 아닙니다.** 기본(2026-12-26부터)은 재질 클래스 표이고, 끄면(서버 `OPTICALNAV_NIR_MATERIALS=0` 또는 view `"nir_materials": false`) RGB 기본색에서 만든 의사 NIR(`dot(max(c,1−c), luma)`)입니다. 표를 쓰면 확산(pplastic) 표면이 재질 클래스별로 USGS splib07 시료에 맞춘 식 `NIR = a + b·밝기`를 텍셀마다 씁니다(일부 클래스는 상수). 시뮬 장면 재질을 실제로 측정한 값은 아닙니다. 광원 종류별 NIR 배율은 고정값입니다(LED 0, 백열 0.45, 주광 0.75) | [R] "Near-infrared band"; `data/nir_classes.json`, `tools/build_nir_table.py` |
+| NIR의 성격 | **분광 렌더가 아닙니다.** 기본(2026-12-26부터)은 재질 클래스 표이고, 끄면(서버 `OPTICALNAV_NIR_MATERIALS=0` 또는 view `"nir_materials": false`) RGB 기본색에서 만든 의사 NIR(`dot(max(c,1−c), luma)`)입니다. 표를 쓰면 확산(pplastic) 표면이 재질 클래스별로 공개 분광 자료(USGS, KLUM, RGL, HyTexiLa)에 맞춘 식 `NIR = a + b·L + c·(max(R,G,B) − L)`(L은 밝기)를 텍셀마다 씁니다(일부 클래스는 상수). 시뮬 장면 재질을 실제로 측정한 값은 아닙니다. 광원 종류별 NIR 배율은 고정값입니다(LED 0, 백열 0.45, 주광 0.75) | [R] "Near-infrared band"; `data/nir_classes.json`, `tools/build_nir_table.py` |
 | 편광 | 전체 Stokes S0–S3(RGB 3채널, NIR 1채널). DoLP와 AoLP 파생. 편광 플래시(`active_polar`) 지원 | [R] 개요, API |
 | 깊이 | 서버 view 옵션 `"depth": true`, 렌더러 `"depth"`로 제공. MatterSim API의 `setDepthEnabled`는 오류를 냅니다 | [R] "Depth", API |
 | PBR 채널 | 알베도, 월드 노멀, 인스턴스, 재질 인덱스를 view 옵션 `"aov"`로 출력합니다(float32/int32, 픽셀당 광선 1개). 거칠기, 금속성, BSDF 종류는 솔리드 미리보기의 색 필터와 픽셀 조회(`/v1/pick`)로만 볼 수 있습니다 | `server.py`의 `aov`; [R] "Solid filters" |
@@ -287,7 +287,7 @@ Kadian 등의 연구도 실제 실험실(CODA)과 그 스캔 복제본으로 이
 
 ### 4.5 Q5 NIR 정확도
 
-- **먼저 밝힐 것**: 지금 NIR은 RGB에서 만든 경험식(의사 NIR)이거나, 옵션인 재질 클래스 근사(USGS splib07 시료에 맞춘 식)입니다. 광원 NIR 배율은 고정값입니다 [R]. 둘 다 장면의 재질을 잰 값이 아니므로, 그 오차 크기를 아는 것이 목적입니다.
+- **먼저 밝힐 것**: 지금 NIR은 RGB에서 만든 경험식(의사 NIR)이거나, 옵션인 재질 클래스 근사(공개 분광 자료에 맞춘 식)입니다. 광원 NIR 배율은 고정값입니다 [R]. 둘 다 장면의 재질을 잰 값이 아니므로, 그 오차 크기를 아는 것이 목적입니다.
 - **실측**:
   - (a) 재질 표본을 850 nm(또는 940 nm) 대역 필터를 단 단색 카메라와 RGB 카메라로 같은 조명에서 찍습니다.
   - (b) 가능하면 분광계로 400–1000 nm 반사율을 잽니다.

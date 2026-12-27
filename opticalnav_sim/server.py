@@ -3049,6 +3049,13 @@ class Resident:
                       f"{', lowered for this scene by the memory guard' if keep < PROGRAM_MAX else ''}) as their previews "
                       "(the least used)", flush=True)
         if nir:  # base colours behind one visible / near-infrared switch (rgb2nir), lights per band (bandscale)
+            if NIR_MATERIALS:
+                try:
+                    mi.load_dict({"type": "rgb2nir", "nested": {"type": "rgb", "value": 0.5}, "affine_c": 0.0})
+                    nir_materials.COLOUR = True
+                except Exception:  # noqa: BLE001 - an older plugin: its error type depends on the variant
+                    nir_materials.COLOUR = False
+                    print("[nir] this rgb2nir has no affine_c: coloured surfaces read too dark at 850 nm; rebuild mitsuba/rgb2nir.cpp", flush=True)
             text = band_lights_text(nir_scene_text(text), self.classes, self.groups)
         text, n_img = uniform_image_emitters_text(text)
         if n_img:
