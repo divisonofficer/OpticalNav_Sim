@@ -55,24 +55,31 @@ def refs(cls: str | None) -> str:
     return ""
 
 
-# Keywords per class on the lower-case words of a surface's object id, label and Blender material name; first class that matches
-# wins, in this order ("white_painted_steel" is a paint, "walnut_shelf" wood, "tree_small_02_leaves" a plant).
+# Keywords per class on the lower-case words of a surface's Blender material name and, only where that says nothing, of its object's id
+# and label (a "kit_fabric_navy" on a plywood chair is a fabric, a "birch" trunk in a hedge wood); first class that matches wins, in
+# this order ("white_painted_steel" is a paint, "walnut_shelf" wood, "tree_small_02_leaves" a plant). What matters most is plant and
+# fabric against the rest: the other classes' lines are close to one another.
 _RULES = (
-    ("plant", ("plant", "tree", "leaf", "leaves", "grass", "foliage", "shrub", "hedge", "bush", "ivy", "moss", "reed", "fern", "bamboo_plant")),
+    ("wood", ("bark", "trunk")),   # before plant: "tree_small_02_trunk" is no leaf
+    ("plant", ("plant", "plants", "tree", "leaf", "leaves", "grass", "foliage", "shrub", "hedge", "bush", "ivy", "moss", "reed", "fern", "greenery", "lawn", "monocot")),
     ("paint", ("paint", "lacquer", "enamel", "coating", "powder_coat", "powdercoat")),
-    ("wood", ("wood", "walnut", "oak", "timber", "plywood", "veneer", "maple", "birch", "pine", "bamboo", "parquet", "mdf", "cedar", "teak", "ash", "beech")),
+    ("wood", ("wood", "walnut", "oak", "timber", "plywood", "veneer", "maple", "birch", "pine", "bamboo", "parquet", "mdf", "cedar", "teak", "ash", "beech",
+              "twig", "wenge", "zelkova")),
+    ("fabric", ("fabric", "cloth", "carpet", "rug", "curtain", "upholster", "textile", "cushion", "sofa", "velvet", "linen", "felt", "wool", "cotton",
+                "boucle", "mohair", "woven", "jute", "pouf")),
     ("mineral", ("concrete", "cement", "plaster", "stucco", "gypsum", "drywall", "limestone", "terrazzo", "stone", "brick", "marble",
-                 "granite", "asphalt", "ceramic", "tile", "sandstone", "slate", "masonry")),
+                 "granite", "asphalt", "ceramic", "tile", "sandstone", "slate", "masonry",
+                 "soil", "gravel", "terracotta", "porcelain", "stoneware", "pot", "planter", "planting")),
     ("metal", ("metal", "steel", "stainless", "aluminum", "aluminium", "iron", "brass", "copper", "chrome", "bronze", "zinc", "titanium")),
     ("paper", ("paper", "poster", "menu", "cardboard", "newspaper", "book", "magazine", "print")),
-    ("fabric", ("fabric", "cloth", "carpet", "rug", "curtain", "upholster", "textile", "cushion", "sofa", "velvet", "linen", "felt", "wool", "cotton")),
     ("plastic", ("plastic", "vinyl", "acrylic", "pvc", "abs", "polycarbonate", "rubber", "silicone", "foam")),
 )
 _PLASTIC_WORDS = ("plastic", "abs", "pvc", "vinyl", "rubber", "polypropylene", "pe_", "hdpe", "ldpe")
 
 
 # keywords that must be a whole word (not the start of one: "book" is not "bookshelf", "ash" not "ashtray")
-_EXACT = frozenset(("rug", "book", "ash", "oak", "pe", "abs", "pvc", "pine", "foam", "felt", "tile", "iron", "print", "menu", "stone"))
+_EXACT = frozenset(("rug", "book", "ash", "oak", "pe", "abs", "pvc", "pine", "foam", "felt", "tile", "iron", "print", "menu", "stone", "plant", "plants", "reed", "pot"))
+_IG = re.compile(r"(?:^|_)ig_(.+?)_v\d+_.*")   # Infinigen's "ig_<material>_v<n>_<object>": the material's part
 
 
 def _words(*names: str) -> list[str]:
@@ -98,9 +105,9 @@ def _colour(bsdf_text: str):
 
 def classify(shape_id: str, label: str, bsdf_text: str, material: str = "") -> str | None:
     """The class of a surface (a key of CLASSES) or None for a surface that keeps the pseudo reflectance: by the words of its
-    object's id, its label and its Blender material's name, its BSDFs' kinds and its base colour. Only a ``pplastic`` takes a class
-    (a conductor or a dielectric keeps the pseudo reflectance); a diffuse surface no keyword takes is ``general``. A dark surface
-    called a plastic is a ``black_plastic`` (a constant: the USGS black plastics reflect 1-6 % at 850 nm)."""
+    Blender material's name, or of its object's id and label where that names no material, its BSDFs' kinds and its base
+    colour. Only a ``pplastic`` takes a class (a conductor or a dielectric keeps the pseudo reflectance); a diffuse surface no keyword
+    takes is ``general``. A dark surface called a plastic is a ``black_plastic`` (a constant: the USGS black plastics reflect 1-6 % at 850 nm)."""
     kinds = set(re.findall(r'<bsdf type="([a-z_]+)"', bsdf_text))
     if "pplastic" not in kinds:
         return None
@@ -108,8 +115,13 @@ def classify(shape_id: str, label: str, bsdf_text: str, material: str = "") -> s
     # Paint or a cable named black or dark reads as a black plastic (a rack's black paint and cables fitted 0.05-0.11 at 850 nm;
     # paint's line gives 0.17, general 0.23). Other black names stay as they were.
     named_black = colour is not None and colour <= 0.1 and ("black" in words or "dark" in words)
+    ig = _IG.search(material)
+    named = _words(ig.group(1) if ig else material)
+    if not ig and not any(_has(named, keys) for _, keys in _RULES):   # an Infinigen name always says what it is made of
+        # an object's "planting" or "herb pot" is mostly leaves, a material's own "planter" or "pot" is the vessel
+        named = ["plant" if w == "planting" else w for w in words if w not in ("pot", "planter")]
     for cls, keys in _RULES:
-        if _has(words, keys):
+        if _has(named, keys):
             if named_black and cls == "paint":
                 return "black_plastic"
             if cls == "plastic" and colour is not None and colour <= 0.08:

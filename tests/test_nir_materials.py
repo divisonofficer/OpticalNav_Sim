@@ -90,3 +90,15 @@ def test_an_older_plugin_gets_no_colour_term(monkeypatch):
     assert 'name="affine_c"' in nm.refs("wood")
     monkeypatch.setattr(nm, "COLOUR", False)
     assert "affine_c" not in nm.refs("wood") and 'name="affine_b"' in nm.refs("wood")
+
+
+def test_the_material_name_goes_before_the_object_name():
+    of = lambda obj, mat, v=0.3: nm.classify(obj, obj, PLASTIC.format(f"{v} {v} {v}"), mat)
+    assert of("Plywood_box_lounge_chair", "kit_fabric_navy_57162") == "fabric"
+    assert of("mid_shrub_11__part_7", "shader_birch_mat.101") == "wood" and of("court_tree", "tree_small_02_trunk") == "wood"
+    assert of("mid_shrub_11__part_2", "shader_leaf_new.044") == "plant"
+    assert of("CS03_leaf_south_2", "A_neutral_steel_door_paint") == "paint"        # a door's leaf
+    assert of("dark_brown_pot", "terracotta_planter") == "mineral"
+    assert of("Book_3_3", "ig_velvet_v3_Book_3_3.008") == "fabric" and of("Book_4_1", "ig_leather_v4_Book_4_1") == "general"
+    assert of("office_plant", "HSSD_MAT::31c1ec3c") == "plant"                      # a name that says nothing: the object's
+    assert of("S110_planting_0_8_camellia", "HSSD_MAT::55c7921f") == "plant" and of("herb_pot", "HSSD_MAT::0ac10c43") == "general"
