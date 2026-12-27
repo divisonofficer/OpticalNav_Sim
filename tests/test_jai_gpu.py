@@ -149,3 +149,24 @@ def test_a_robots_jai_camera_asks_for_its_picture_and_reads_it():
     assert held["exposure"][0] == pytest.approx(actor.state.exposure.exposure_s) and "nir_exposure" in held
     spec.isp = isp.Isp(tone="reinhard")   # not the stock camera: made on the host
     assert robot._gpu_camera("fusion", actor, request) is None
+
+
+def test_stray_light_lifts_the_dark_and_off_is_the_camera_as_it_was(mi):
+    from opticalnav_sim.hw.jai_gpu import JaiGpu
+    light, g = scene(0.02, 0.014), JaiGpu(mi)
+    light = tuple(a * np.where(np.arange(a.shape[1]) < a.shape[1] // 4, 0.0, 1.0).reshape((1, -1) + (1,) * (a.ndim - 2)).astype(np.float32) for a in light)
+    out = {}
+    for veil in (0.0, 0.03):
+        cam = JaiPictures("jai_fs1600d", noise=False, veil=veil)
+        gpu, host = g.start(cam, *light)(), cam(*light)
+        for band in ("rgb", "nir"):
+            assert np.abs(gpu[band].astype(int) - host[band].astype(int)).mean() < 0.4, (veil, band)
+        lin, lit = host["nir_linear"], light[1] > 0
+        lit &= (lin > 0.05) & (lin < 0.9)                                       # not clipped: there the picture is the light
+        gain = np.median(lin[lit] / (light[1][lit] + veil * light[1].mean()))
+        share = lin[:, 4:20].mean() / gain / light[1].mean()
+        assert gpu["nir_linear"][:, 4:20].mean() == pytest.approx(host["nir_linear"][:, 4:20].mean(), abs=0.002)
+        out[veil] = share
+    assert abs(out[0.0]) < 1e-3 and out[0.03] == pytest.approx(0.03, rel=0.05)
+    plain = JaiPictures("jai_fs1600d", noise=False)(*light)
+    assert np.array_equal(plain["nir"], JaiPictures("jai_fs1600d", noise=False, veil=0.0)(*light)["nir"])
