@@ -32,14 +32,11 @@ def test_classes_by_words_material_names_kind_and_colour():
     assert nm.classify("handrail", "", conductor, "stainless") is None          # not a pplastic: the pseudo reflectance stays
 
 
-def test_table_comes_from_the_usgs_script_and_says_so():
+def test_table_comes_from_the_script_and_says_so():
     assert set(nm.AFFINE) >= {"general", "wood", "fabric", "plastic", "metal", "mineral", "paint", "paper"}
     assert set(nm.CONSTANT) == {"plant", "black_plastic"}
     assert all(0.0 <= t["a"] <= 0.6 and 0.0 < t["b"] < 1.8 for c, t in nm.TABLE.items() if c in nm.AFFINE)
     assert all(v.startswith("ESTIMATE") for v in nm.SOURCE.values()) and "Hesai" in nm.TABLE["black_plastic"]["source"]
-    # a class with few samples is pulled to general: paper (n 5) lies between its raw line and the general one
-    p, g = nm.TABLE["paper"], nm.TABLE["general"]
-    assert min(p["raw_a"], g["a"]) <= p["a"] <= max(p["raw_a"], g["a"])
 
 
 def test_labels_read_object_label_and_material():
@@ -67,6 +64,7 @@ def test_uniforms_are_off_unless_the_view_asks():
     off, on = sv.Look().uniforms(), sv.Look(nir_materials=True).uniforms()
     for c in nm.AFFINE:
         assert off[f"nir_cls_{c}_a"] == -1.0 and on[f"nir_cls_{c}_a"] == pytest.approx(nm.TABLE[c]["a"])
+        assert off[f"nir_cls_{c}_c"] == 0.0 and on[f"nir_cls_{c}_c"] == pytest.approx(nm.TABLE[c]["c"])
     assert off["nir_cls_plant"] == -1.0 and on["nir_cls_plant"] == pytest.approx(nm.TABLE["plant"]["const"])
 
 
@@ -76,3 +74,19 @@ def test_paint_and_cables_named_black_are_black_plastic():
         assert of(name, 0.05) == "black_plastic", name
     assert of("black_paint", 0.5) == "paint" and of("cable_black", 0.5) == "general"
     assert of("rack_dark_panel", 0.05) == "general"
+
+
+def test_table_follows_the_measured_spectra():
+    """What the public spectra say at 850 nm: black paint stays black, red paper is bright, black cloth is bright."""
+    def nir(c, r, g, b):
+        t, lum = nm.TABLE[c], 0.2126 * r + 0.7152 * g + 0.0722 * b
+        return t["a"] + t["b"] * lum + t["c"] * (max(r, g, b) - lum)
+    assert nir("paint", 0.03, 0.03, 0.03) < 0.1 and nir("general", 0.05, 0.05, 0.05) < 0.12
+    assert nir("paper", 0.66, 0.11, 0.08) > 0.6 and nir("fabric", 0.03, 0.03, 0.03) > 0.4
+    assert 0.65 < nir("paint", 0.8, 0.8, 0.8) < 0.9
+
+
+def test_an_older_plugin_gets_no_colour_term(monkeypatch):
+    assert 'name="affine_c"' in nm.refs("wood")
+    monkeypatch.setattr(nm, "COLOUR", False)
+    assert "affine_c" not in nm.refs("wood") and 'name="affine_b"' in nm.refs("wood")
