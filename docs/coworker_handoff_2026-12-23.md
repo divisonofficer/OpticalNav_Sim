@@ -2,7 +2,7 @@
 
 ## 먼저 볼 것
 
-1. **장면부터 바꾸세요.** 드라이브의 `opticalnav-v0.2`(10월 6일)와 `opticalnav-sim-v1`(10월 27일)은 옛 장면입니다. 지금 쓸 것은 `OpticalNav_share/2026-12-15`의 `blend_REF_*` 18개입니다.
+1. **장면부터 바꾸세요.** 드라이브의 `opticalnav-v0.2`(10월 6일)와 `opticalnav-sim-v1`(10월 27일)은 옛 장면입니다. 지금 쓸 것은 `OpticalNav_share/2026-12-15`의 18개와 `OpticalNav_share/2026-12-28`의 새 묶음입니다(아래 1절).
 2. **플래시 NIR은 네 가지를 함께 켜야 나옵니다.** `variant="active_polar"`, `bands="both"`, `flash_band="nir"`, `mode="rgb"`. `flash_band`를 빼면 플래시가 RGB에만 켜집니다.
 3. **학습과 평가에는 카메라 ISP를 거친 영상을 쓰세요.** 요청에 `"camera": {"model": "jai_fs1600d"}`를 넣으면 서버가 노출, 잡음, 감마까지 처리합니다.
 
@@ -41,10 +41,14 @@
 tar -xf blend_REF_CAFE_GYEONGGI14_02_r116.tar -C <저장소>/packs/blend-cache/scenes/
 ```
 
-**드라이브보다 우리 쪽이 더 새것인 부분**
+**[OpticalNav_share/2026-12-28](https://drive.google.com/drive/folders/1bUn8J-PYVAXq8E5H4mE0JTt-3K2XdWa9)** (링크가 있으면 열림, 2026-12-28에 추가)
 
-- `GYEONGGI14_03_r053`: 12월 23일에 조명을 고쳤습니다(보이지 않는 보조 조명을 없애고 보이는 등기구가 빛을 냄). 드라이브의 것은 고치기 전이라 밝기와 노이즈가 다릅니다. **새로 올리기 전에는 이 장면으로 우리 결과와 비교하지 마세요.**
-- 나머지 17개는 장면 내용(`base.xml`)이 드라이브와 같습니다. 12월 22일에 `scene.pack`만 다시 묶었고, 목적은 로딩 속도입니다.
+- Gold/Pass 장면 35개, 파일 36개(`BUNDANG11_03`은 `r058`, `r070` 두 판). 위 18개와 합치면 54개 중 53개입니다. `GYEONGGI14_14`는 변환이 메모리 부족으로 실패해 빠졌습니다.
+- 조명을 고친 `blend_REF_CAFE_GYEONGGI14_03_r053`이 하나 더 있습니다. **이 장면은 2026-12-15 것 대신 이것을 쓰세요.** 옛 것은 밝기와 노이즈가 다릅니다.
+- `scenes/<장면>.tar`, `envmaps.tar`, `manifest.json`(등급, 크기, sha256). 이 폴더의 `manifest.json`에는 Blender 원본과의 색 차이가 없습니다.
+- 36개 파일은 Blender 원본과 화면을 비교하는 검사를 하지 않았습니다. 이상한 장면은 알려 주세요.
+
+2026-12-15의 나머지 17개는 장면 내용(`base.xml`)이 우리 것과 같습니다.
 
 ## 2. 렌더러
 
