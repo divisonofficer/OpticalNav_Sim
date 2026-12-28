@@ -12,8 +12,9 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Emitter:
-    """``band``: the light it gives, "nir", "rgb" or "both". ``offset_m``: its centre from the sensor's optical centre, right, up,
-    forward (the level view's axes), metres: a ring around the lens is (0, 0, 0), a module beside the camera is a few cm off.
+    """``band``: the light it gives, "nir", "rgb" or "both". ``offset_m``: its centre from where the server puts its flash, right,
+    up, forward (the level view's axes), metres. That is on the sensor's axis, 0.2 m BEHIND the optical centre: a lamp d m ahead of
+    the lens has forward d + 0.2. (0, 0, 0) stands for a ring around the lens.
     ``scale``: ``flash_scale`` (larger source, same power: fewer fireflies, softer shadows)."""
     band: str = "nir"
     offset_m: tuple = (0.0, 0.0, 0.0)

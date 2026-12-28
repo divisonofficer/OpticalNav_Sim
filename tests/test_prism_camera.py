@@ -132,8 +132,11 @@ def test_emitter_view_fields_and_what_carries_them():
 def test_rig_with_an_emitter_on_its_camera():
     from opticalnav_sim.hw import config
     robot = config.spawn(hw.World(), "turtlebot4", rig="jai_fusion_night")
-    spec = robot.sensors["fusion"].spec
-    assert spec.emitter is not None and spec.emitter.offset_m == (0.0, 0.04, 0.0) and spec.emitter.band == "nir"
+    cam = robot.sensors["fusion"]
+    e = cam.spec.emitter
+    assert e is not None and e.offset_m == (-0.137, -0.323, 0.284) and e.band == "nir"
+    deck = robot.base.link_matrix("top_plate")[2, 3]
+    assert cam.world_matrix()[2, 3] + e.offset_m[1] > deck + 0.05   # the lamp is above the robot, not inside it
 
 
 def test_plain_cameras_ask_for_the_unpolarized_render_and_nir_cameras_for_exact_far_surfaces():
