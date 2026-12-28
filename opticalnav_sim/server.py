@@ -2994,9 +2994,6 @@ class Resident:
         if bodies:  # robots and their equipment (bodies.scene_xml): instances a view places (set_bodies)
             end = text.rindex("</scene>")
             text = text[:end] + bodies + text[end:]
-        # the objects a robot can push (physics.json, kept apart by tools/merge_meshes.py), each a shapegroup of its dyn_
-        # meshes and an instance: pushed, only the instance's transform is written (set_objects)
-        text, self.object_groups = object_instances_text(text, objects or {})
         self.hidden = hidden  # shape id prefix camera rays pass through (path_nocaustics "hidden"; FILL_PREFIX)
         self.upgraded_flash = False  # an old one-pass flash rendered as the current protocol (upgrade_flash_text)
         if flash is not None and flash.get("synthetic") and flash_xml is None:
@@ -3079,6 +3076,10 @@ class Resident:
             text, dropped = strip_unreferenced(text, keep={NIR_BAND_ID, *BAND_UNIFORMS})
             print(f"[resident] {dropped} unreferenced top-level bsdf/texture elements left out "
                   f"({(size - len(text)) / 1e6:.1f} MB of scene text)", flush=True)
+        # the objects a robot can push (physics.json, kept apart by tools/merge_meshes.py), each a shapegroup of its dyn_
+        # meshes and an instance: pushed, only the instance's transform is written (set_objects). After every material
+        # transform: the move drops an object's note, which names its material (nir_materials, hssd_materials)
+        text, self.object_groups = object_instances_text(text, objects or {})
         mi.Thread.thread().file_resolver().prepend(str(xml.parent))  # assets are relative to the XML
         self.name = f"{xml.parent.name}/{xml.name}" + (f"+{flash_xml.name}" if flash_xml is not None else "")
         self.score = progress.scene_score(text)  # sizes the recording-time estimate before any history
