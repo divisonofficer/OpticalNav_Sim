@@ -208,7 +208,7 @@ class Simulator:
     def setNirScales(self, led: float | None = None, incandescent: float | None = None,
                      daylight: float | None = None) -> None:
         """Near-infrared radiance relative to visible, per light class (server defaults: LED 0,
-        incandescent 0.45, daylight 0.75, robomituba's NIR_PASSIVE_SCALE_POLICY)."""
+        incandescent 0.45, daylight 0.75, robomituba's NIR_PASSIVE_SCALE_POLICY; daylight 0.30 at 940 nm)."""
         for name, value in (("led", led), ("incandescent", incandescent), ("daylight", daylight)):
             if value is not None:
                 self.nir[name] = float(value)
@@ -316,7 +316,7 @@ class Simulator:
 
     def setNirWavelength(self, nm: int) -> None:
         """The wavelength the near-infrared band's material reflectances are taken at: 850 nm (default: the JAI, most flashes) or
-        940 nm (the OAK-D Pro). Lights keep their near-infrared levels: only surfaces change."""
+        940 nm (the OAK-D Pro). Daylight's default level follows (setNirScales); other lights keep theirs."""
         if nm not in (850, 940):
             raise ValueError("the near-infrared material table has 850 and 940 nm")
         self.nir_nm = int(nm)

@@ -117,3 +117,9 @@ def test_the_wavelength_picks_the_table():
         sim.setNirWavelength(900)
     sim.setNirWavelength(940)
     assert sim.nir_nm == 940
+
+
+def test_daylight_is_dimmer_at_940_nm():
+    assert sv.nir_levels({}) == sv.nir_levels({"nir_nm": 850}) == sv.NIR_DEFAULTS
+    assert sv.nir_levels({"nir_nm": 940}) == {**sv.NIR_DEFAULTS, "daylight": 0.30}
+    assert sv.nir_levels({"nir_nm": 940, "nir": {"daylight": 0.5}})["daylight"] == 0.5   # the view's own value wins

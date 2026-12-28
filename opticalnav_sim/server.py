@@ -747,6 +747,16 @@ NIR_SLOTS = ("diffuse_reflectance", "specular_reflectance")  # base colours (ppl
 # robomituba's NIR_PASSIVE_SCALE_POLICY (tools/infinigen/adapt_stage2_for_hssd_renderer.py): near-infrared
 # radiance of a light class relative to its visible radiance (a light's colour collapses to its luminance)
 NIR_DEFAULTS = {"led": 0.0, "incandescent": 0.45, "daylight": 0.75}
+DAYLIGHT_940 = 0.30   # at 940 nm water vapour takes most of it (ASTM G173 global over visible: 0.64 at 850 nm, 0.30 at 940)
+
+
+def nir_levels(view: dict) -> dict:
+    """A view's near-infrared level per light class: its own "nir" over the defaults at its "nir_nm"."""
+    nir = {**NIR_DEFAULTS, **({"daylight": DAYLIGHT_940} if view.get("nir_nm") == 940 else {})}
+    nir.update({k: float(v) for k, v in dict(view.get("nir") or {}).items() if k in NIR_DEFAULTS})
+    return nir
+
+
 LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
 
 
@@ -6398,8 +6408,7 @@ class Renderer:
             raise ValueError("bands and flash_band are 'rgb', 'nir' or 'both'")
         if bands != "rgb" and not self.has_rgb2nir:
             raise ValueError("near-infrared needs the rgb2nir plugin in this Mitsuba build (mitsuba/rgb2nir.cpp)")
-        nir = dict(NIR_DEFAULTS)
-        nir.update({k: float(v) for k, v in dict(view.get("nir") or {}).items() if k in NIR_DEFAULTS})
+        nir = nir_levels(view)
         lighting = str(view.get("lighting", "all"))
         if lighting not in LIGHTING:
             raise ValueError(f"lighting must be one of {sorted(LIGHTING)}")
