@@ -1,0 +1,33 @@
+{
+ "what": "The lab robot's 850 nm bar lamp (Advanced Illumination), its light against the angle: exp(sum c_ij u^i w^j), 1 on the lamp's axis, times the cosine of an even flat lamp. u = right/forward, w = down/forward in the camera's axes, held at the limits outside them. The exponents: i 0..4, j 0..4-i, without (0, 0).",
+ "from": "white wall at 0.71 and 1.40 m and flat surfaces at 19 office stops, 2026-12-23, JAI near-infrared pictures, lens shading taken out. Office stops left out of the fit: error inside a flat surface 0.209 stop with an even flash on the camera's axis, 0.145 with this lamp",
+ "lamp_m_right_down_forward": [
+  -0.155,
+  0.265,
+  -0.01
+ ],
+ "u_limits": [
+  -0.34,
+  0.53
+ ],
+ "w_limits": [
+  -0.83,
+  0.25
+ ],
+ "coef": [
+  0.2092,
+  -9.2095,
+  -8.7375,
+  -0.4345,
+  -1.2577,
+  -1.6423,
+  5.3952,
+  6.6453,
+  -8.3083,
+  -4.0078,
+  9.542,
+  7.8779,
+  10.1421,
+  -0.182
+ ]
+}

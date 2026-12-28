@@ -1,6 +1,8 @@
 #include <mitsuba/render/texture.h>
 #include <mitsuba/render/interaction.h>
 #include <mitsuba/core/properties.h>
+#include <sstream>
+#include <vector>
 
 NAMESPACE_BEGIN(mitsuba)
 
@@ -31,6 +33,14 @@ Per-band scale (:monosp:`bandscale`)
      and mapping it to the surface (Mesh::eval_parameterization, a UV-space scene built lazily and
      dropped whenever the mesh's vertices change: rebuilt inside a frozen replay it crashed). Unbiased,
      noisier on a very uneven image. (Default: false)
+ * - beam
+   - |string|
+   - An emitter's light against the angle: 18 numbers, the limits of u and of w and the 14 coefficients
+     c_ij (i 0..4, j 0..4-i, without 0, 0) of exp(sum c_ij u^i w^j), with u = x / z and w = y / z of the
+     direction the light leaves in, in the surface's shading frame (the camera flash's: right and down). (Default: none, the same everywhere)
+ * - beam_on
+   - |float| or |texture|
+   - Above 0.5 the ``beam`` applies. (Default: 1)
 
 A lookup is near-infrared when ``band`` is set or the ray's time is 0.5 or more (a ``batch`` sensor
 with ``slot_time``: its second slot), so one render holds both bands side by side, each light at its
@@ -50,6 +60,15 @@ public:
         m_nir = props.get_texture<Texture>("nir", 0.f);
         m_band = props.get_texture<Texture>("band", 0.f);
         m_sample_uniform = props.get<bool>("sample_uniform", false);
+        m_beam_on = props.get_texture<Texture>("beam_on", 1.f);
+        if (props.has_property("beam")) {
+            std::istringstream in{ std::string(props.get<std::string_view>("beam")) };
+            double v;
+            while (in >> v)
+                m_beam.push_back((ScalarFloat) v);
+            if (m_beam.size() != 18)
+                Throw("bandscale: \"beam\" is 18 numbers (u limits, w limits, 14 coefficients), not %u", (uint32_t) m_beam.size());
+        }
     }
 
     void traverse(TraversalCallback *cb) override {
@@ -57,19 +76,38 @@ public:
         cb->put("rgb", m_rgb, ParamFlags::NonDifferentiable);
         cb->put("nir", m_nir, ParamFlags::NonDifferentiable);
         cb->put("band", m_band, ParamFlags::NonDifferentiable);
+        cb->put("beam_on", m_beam_on, ParamFlags::NonDifferentiable);
+    }
+
+    /// The light in the direction si.wi against the emitter's axis (1 without a beam)
+    Float beam(const SurfaceInteraction3f &si, Mask active) const {
+        if (m_beam.empty())
+            return 1.f;
+        Float inv = dr::rcp(dr::maximum(si.wi.z(), .1f)),
+              u = dr::clip(si.wi.x() * inv, m_beam[0], m_beam[1]),
+              w = dr::clip(si.wi.y() * inv, m_beam[2], m_beam[3]),
+              sum = 0.f, ui = 1.f;
+        size_t k = 4;
+        for (int i = 0; i <= 4; ++i, ui *= u) {
+            Float t = ui;
+            for (int j = 0; j <= 4 - i; ++j, t *= w)
+                if (i + j > 0)
+                    sum += m_beam[k++] * t;
+        }
+        return dr::select(m_beam_on->eval_1(si, active) > .5f, dr::exp(sum), 1.f);
     }
 
     Float factor(const SurfaceInteraction3f &si, Mask active) const {
         Mask nir = (m_band->eval_1(si, active) > .5f) || (si.time > .5f);
-        return dr::select(nir, m_nir->eval_1(si, active), m_rgb->eval_1(si, active));
+        return dr::select(nir, m_nir->eval_1(si, active), m_rgb->eval_1(si, active)) * beam(si, active);
     }
 
     UnpolarizedSpectrum eval(const SurfaceInteraction3f &si, Mask active) const override {
         MI_MASKED_FUNCTION(ProfilerPhase::TextureEvaluate, active);
         if constexpr (is_rgbn_v<Spectrum>) {  // both bands at once: each lane at its band's level
-            Float f_rgb = m_rgb->eval_1(si, active);
+            Float b = beam(si, active), f_rgb = m_rgb->eval_1(si, active) * b;
             return m_nested->eval(si, active) *
-                   UnpolarizedSpectrum(f_rgb, f_rgb, f_rgb, m_nir->eval_1(si, active));
+                   UnpolarizedSpectrum(f_rgb, f_rgb, f_rgb, m_nir->eval_1(si, active) * b);
         } else {
             return m_nested->eval(si, active) * factor(si, active);
         }
@@ -105,9 +143,11 @@ protected:
     ref<Texture> m_rgb;
     ref<Texture> m_nir;
     ref<Texture> m_band;
+    ref<Texture> m_beam_on;
+    std::vector<ScalarFloat> m_beam;
     bool m_sample_uniform;
 
-    MI_TRAVERSE_CB(Texture, m_nested, m_rgb, m_nir, m_band)
+    MI_TRAVERSE_CB(Texture, m_nested, m_rgb, m_nir, m_band, m_beam_on)
 };
 
 MI_EXPORT_PLUGIN(BandScale)

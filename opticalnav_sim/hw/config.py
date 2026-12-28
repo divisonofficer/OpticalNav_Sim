@@ -594,8 +594,8 @@ def _camera(cfg: RobotConfig, entry: dict) -> Spec:
         kw["exposure"] = dict(entry["exposure"])
     if entry.get("emitter") is not None:   # the camera's own light: band, offset_m (right, up, forward), scale (hw.emitter)
         e = entry["emitter"]
-        _known(e, ["band", "offset_m", "scale"], f"{where}.emitter")
-        kw["emitter"] = Emitter(band=str(e.get("band", "nir")), offset_m=tuple(e.get("offset_m", (0.0, 0.0, 0.0))), scale=float(e.get("scale", 1.0)))
+        _known(e, ["band", "offset_m", "scale", "beam"], f"{where}.emitter")
+        kw["emitter"] = Emitter(band=str(e.get("band", "nir")), offset_m=tuple(e.get("offset_m", (0.0, 0.0, 0.0))), scale=float(e.get("scale", 1.0)), beam=bool(e.get("beam", False)))
     spec = CAMERAS[model](**kw)
     if chip is not None:  # another image sensor behind the same housing
         spec.sensor = chip
