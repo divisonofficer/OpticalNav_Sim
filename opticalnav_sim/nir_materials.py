@@ -24,7 +24,10 @@ from pathlib import Path
 
 from . import hssd_materials
 
-TABLE: dict[str, dict] = json.loads((Path(__file__).parent / "data" / "nir_classes.json").read_text())
+_DATA = Path(__file__).parent / "data"
+TABLE: dict[str, dict] = json.loads((_DATA / "nir_classes.json").read_text())
+# by wavelength in nm (a view's "nir_nm"): 850 the JAI and most flashes, 940 the OAK-D Pro's; the same classes in both
+TABLES: dict[int, dict[str, dict]] = {850: TABLE, 940: json.loads((_DATA / "nir_classes_940.json").read_text())}
 AFFINE = tuple(c for c, t in TABLE.items() if "a" in t)       # NIR = a + b L + c (max - L)
 CONSTANT = tuple(c for c, t in TABLE.items() if "const" in t)  # NIR = const
 CLASSES = AFFINE + CONSTANT
@@ -36,15 +39,16 @@ UNIFORMS = (tuple(f"{UNIFORM_PREFIX}{c}_{s}" for c in AFFINE for s in ("a", "b",
 COLOUR = True   # the rgb2nir build takes affine_c (the server sets it before it writes a scene's text); False: the line without its colour term
 
 
-def uniform_values(on: bool) -> dict[str, float]:
-    """The shared uniforms' values: each class's line or constant when ``on``; off: -1 (no override) and a = -1 (no line)."""
-    out = {}
+def uniform_values(on: int) -> dict[str, float]:
+    """The shared uniforms' values: each class's line or constant at a wavelength of TABLES (True: 850 nm); 0: -1 (no override) and
+    a = -1 (no line)."""
+    out, table = {}, TABLES.get(int(on), TABLE)
     for c in AFFINE:
-        out[f"{UNIFORM_PREFIX}{c}_a"] = float(TABLE[c]["a"]) if on else -1.0
-        out[f"{UNIFORM_PREFIX}{c}_b"] = float(TABLE[c]["b"]) if on else 0.0
-        out[f"{UNIFORM_PREFIX}{c}_c"] = float(TABLE[c]["c"]) if on else 0.0
+        out[f"{UNIFORM_PREFIX}{c}_a"] = float(table[c]["a"]) if on else -1.0
+        out[f"{UNIFORM_PREFIX}{c}_b"] = float(table[c]["b"]) if on else 0.0
+        out[f"{UNIFORM_PREFIX}{c}_c"] = float(table[c]["c"]) if on else 0.0
     for c in CONSTANT:
-        out[UNIFORM_PREFIX + c] = float(TABLE[c]["const"]) if on else -1.0
+        out[UNIFORM_PREFIX + c] = float(table[c]["const"]) if on else -1.0
     return out
 
 

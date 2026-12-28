@@ -98,9 +98,14 @@ class JaiGpu:
             row = [mi.UInt32(dr.clip(y0 + k, 0.0, h - 1.0)) for k in (0, 1)]
             planes, told = [], []
             for band, (flat, n, c) in enumerate(((rgb, 3, (y & 1) + (x & 1)), (nir, 1, mi.UInt32(0)))):    # RGGB: 0 R, 1 G, 2 B
-                resp, well, target, t_lo, t_hi, g_lo, g_hi, dark, full_well, per_e, read_noise, black, top = spec[band]
+                resp, well, target, t_lo, t_hi, g_lo, g_hi, dark, full_well, per_e, read_noise, black, top, veil = spec[band]
                 at = lambda r, q: dr.gather(mi.Float, flat, (row[r] * w + col[q]) * n + c)
                 light = dr.maximum(dr.lerp(dr.lerp(at(0, 0), at(0, 1), ax), dr.lerp(at(1, 0), at(1, 1), ax), ay), 0.0)
+                dr.eval(light)
+                sums, counts = dr.zeros(mi.Float, 3), dr.zeros(mi.Float, 3)   # stray light: a share of each colour's own mean, everywhere
+                dr.scatter_add(sums, light, c)
+                dr.scatter_add(counts, dr.ones(mi.Float, H * W), c)   # (the near-infrared's c is one value: count every pixel)
+                light = light + veil * dr.gather(mi.Float, sums, c) / dr.gather(mi.Float, counts, c)
                 dr.eval(light)
                 t, g = self._meter(light, resp, well, target, t_lo, t_hi, g_lo, g_hi)
                 level = dr.zeros(mi.Float, 1)   # ExposureControl.level. Added up by hand: a dr.mean in a frozen function waits for the GPU at
@@ -208,7 +213,7 @@ class JaiGpu:
             black = float(round(s.black_level * top))
             settings.append([dr.opaque(mi.Float, float(v)) for v in (
                 sensor_model.responsivity(spec), s.full_well_e, auto.target, *auto.exposure_limits, *auto.gain_limits, s.dark_current_e_s,
-                s.full_well_e, s.k_dn_per_e or (top - black) / s.full_well_e, s.read_noise_e, black, top)])
+                s.full_well_e, s.k_dn_per_e or (top - black) / s.full_well_e, s.read_noise_e, black, top, camera.veil)])
         out = self.frozen[key](radiance, nir, *tables, dr.opaque(mi.UInt32, (int(seed) * 31 + camera.unit) & 0x7FFFFFFF),
                                dr.opaque(mi.Float, camera.gamma), settings)
         dr.eval(out)

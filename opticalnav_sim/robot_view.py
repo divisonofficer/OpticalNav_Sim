@@ -75,7 +75,7 @@ DEFAULT_CONFIG = "ranger_mini"
 FREEZE_SPP = 16   # the render server's --freeze-spp: an spp it replays without a recording of its own
 LOOK = ("variant", "lights", "env", "flash_band", "nir", "lighting", "lamps", "flash_scale", "flash_offset", "max_depth",
         "rr_depth", "caustics", "nir_range", "active_split", "mirrors", "light_scale",
-        "nir_materials")
+        "nir_materials", "nir_nm")
 
 
 def clean_render(client, view: dict, passes: int = 8, abort=None, denoise: bool = True, progress=None) -> dict | None:

@@ -3,6 +3,7 @@
 opticalnav_sim/data/nir_classes.json (small: a table per class).
 
     python3 tools/build_nir_table.py samples.csv [--nm 850] [--out opticalnav_sim/data/nir_classes.json]
+    python3 tools/build_nir_table.py samples.csv --nm 940 --out opticalnav_sim/data/nir_classes_940.json
 
 Per class NIR = a + b L + c (max(R, G, B) - L), over the linear base colour's luminance L: a dye or a pigment that colours a surface
 seldom absorbs at 850 nm, so a coloured surface is about as bright there as its brightest channel or brighter, and a grey one as it looks.

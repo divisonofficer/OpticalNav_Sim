@@ -103,3 +103,23 @@ def test_the_material_name_goes_before_the_object_name():
     assert of("Bed", "ir_h2_duvet") == "fabric" and of("Bed", "ir_h2_throw_0") == "fabric" and of("Rack", "CS02_orange_cable_jacket") == "general"
     assert of("office_plant", "HSSD_MAT::31c1ec3c") == "plant"                      # a name that says nothing: the object's
     assert of("S110_planting_0_8_camellia", "HSSD_MAT::55c7921f") == "plant" and of("herb_pot", "HSSD_MAT::0ac10c43") == "general"
+
+
+def test_the_wavelength_picks_the_table():
+    assert all({c: set(t) & {"a", "b", "c", "const"} for c, t in tab.items()} == {c: set(t) & {"a", "b", "c", "const"} for c, t in nm.TABLE.items()}
+               for tab in nm.TABLES.values())
+    at = lambda v: sv.Look(nir_materials=v).uniforms()
+    assert at(True) == at(850) and at(940) != at(850) and at(0)["nir_cls_wood_a"] == -1.0
+    assert at(940)["nir_cls_wood_a"] == pytest.approx(nm.TABLES[940]["wood"]["a"])
+    from opticalnav_sim import MatterSim
+    sim = MatterSim.Simulator()
+    with pytest.raises(ValueError):
+        sim.setNirWavelength(900)
+    sim.setNirWavelength(940)
+    assert sim.nir_nm == 940
+
+
+def test_daylight_is_dimmer_at_940_nm():
+    assert sv.nir_levels({}) == sv.nir_levels({"nir_nm": 850}) == sv.NIR_DEFAULTS
+    assert sv.nir_levels({"nir_nm": 940}) == {**sv.NIR_DEFAULTS, "daylight": 0.30}
+    assert sv.nir_levels({"nir_nm": 940, "nir": {"daylight": 0.5}})["daylight"] == 0.5   # the view's own value wins

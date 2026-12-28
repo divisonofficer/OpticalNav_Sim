@@ -1,0 +1,85 @@
+{
+ "bark": {
+  "a": 0.2261073117286026,
+  "b": 0.8443421253774572,
+  "c": 1.5153179345426393,
+  "n": 5,
+  "sd": 0.1,
+  "source": "level: a real 850 nm camera outdoors (TWIN_OD01), 5 bark materials over 10 viewpoints; slopes: general's; not measured at this wavelength"
+ },
+ "black_plastic": {
+  "const": 0.028188901,
+  "hesai": 0.15,
+  "n": 4,
+  "source": "USGS black plastics, median at 940 nm over 4 samples; Hesai's table says 15 % for black plastic (wavelength not stated): the two differ, USGS is used"
+ },
+ "fabric": {
+  "a": 0.5919267448873806,
+  "b": -0.015135572152478651,
+  "c": 0.0,
+  "n": 75,
+  "sd": 0.192932199455467,
+  "source": "HyTexiLa+RGL+USGS spectra at 940 nm, 75 samples"
+ },
+ "general": {
+  "a": 0.04602016992720247,
+  "b": 0.8443421253774572,
+  "c": 1.5153179345426393,
+  "n": 323,
+  "sd": 0.09660512363671221,
+  "source": "HyTexiLa+KLUM+RGL+USGS spectra at 940 nm, 323 samples"
+ },
+ "metal": {
+  "a": 0.029540010072202368,
+  "b": 0.8586686760758655,
+  "c": 1.5386003709834537,
+  "n": 6,
+  "sd": 0.04489296367532075,
+  "source": "USGS spectra at 940 nm, 6 samples and the general fit as K=20 more"
+ },
+ "mineral": {
+  "a": 0.02232697472640217,
+  "b": 0.9102706346868451,
+  "c": 1.463635276190359,
+  "n": 162,
+  "sd": 0.05359597009355089,
+  "source": "KLUM+USGS spectra at 940 nm, 162 samples and the general fit as K=20 more"
+ },
+ "paint": {
+  "a": 0.014826755888737834,
+  "b": 0.8672671072477117,
+  "c": 1.5442411566759349,
+  "n": 52,
+  "sd": 0.07440356243094956,
+  "source": "KLUM+RGL+USGS spectra at 940 nm, 52 samples and the general fit as K=20 more"
+ },
+ "paper": {
+  "a": 0.047854152746098284,
+  "b": 0.8414929700496921,
+  "c": 1.5155693644027612,
+  "n": 11,
+  "sd": 0.14095720980716456,
+  "source": "RGL+USGS spectra at 940 nm, 11 samples and the general fit as K=20 more"
+ },
+ "plant": {
+  "const": 0.490163845,
+  "n": 74,
+  "source": "USGS green foliage and grass, median at 940 nm over 74 samples"
+ },
+ "plastic": {
+  "a": 0.05426121676513403,
+  "b": 0.8271988292016293,
+  "c": 1.5153019464659194,
+  "n": 43,
+  "sd": 0.09194731100672371,
+  "source": "USGS spectra at 940 nm, 43 samples and the general fit as K=20 more"
+ },
+ "wood": {
+  "a": 0.14047414471541433,
+  "b": 0.7488476209077372,
+  "c": 1.4214029227667933,
+  "n": 21,
+  "sd": 0.08343684949335053,
+  "source": "HyTexiLa+KLUM+USGS spectra at 940 nm, 21 samples and the general fit as K=20 more"
+ }
+}

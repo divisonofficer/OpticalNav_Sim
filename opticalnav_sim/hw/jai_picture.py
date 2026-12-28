@@ -28,17 +28,19 @@ def _resize(a: np.ndarray, width: int, height: int, how) -> np.ndarray:
 class JaiPictures:
     """``camera``: "jai_fs3200d" or "jai_fs1600d". ``exposure`` / ``nir_exposure``: ExposureControl settings (None: the camera's in hw.cameras).
     ``black_level``: a share of the converter's range. ``noise`` off leaves gain limits, black level and gamma. ``full_sensor`` off puts one
-    sensor pixel under each rendered one (a crop at 1:1: four times the grain at 512 x 384, not what a scaled-down frame looks like)."""
+    sensor pixel under each rendered one (a crop at 1:1: four times the grain at 512 x 384, not what a scaled-down frame looks like). ``veil``:
+    the lens's stray light, an even haze of this share of the picture's mean in each colour. 0 by default (none); a real FS-1600D's darkest
+    patches bound it at 3.2 % (colour) and 1.7 to 3.8 % (near-infrared), about 0.02 is a fair guess."""
 
     def __init__(self, camera: str = "jai_fs3200d", exposure: dict | None = None, nir_exposure: dict | None = None, black_level: float | None = None,
-                 gamma: float = 0.45, noise: bool = True, full_sensor: bool = True, unit: int = 0):
+                 gamma: float = 0.45, noise: bool = True, full_sensor: bool = True, unit: int = 0, veil: float = 0.0):
         spec = config.CAMERAS[camera]()
         if black_level is not None:
             spec = dataclasses.replace(spec, sensor=dataclasses.replace(spec.sensor, black_level=black_level),
                                        nir_sensor=dataclasses.replace(spec.nir_sensor, black_level=black_level))
         self.specs = (spec, spec.nir_spec())
         self.limits = (dict(spec.exposure if exposure is None else exposure), dict(spec.nir_exposure if nir_exposure is None else nir_exposure))
-        self.gamma, self.noise, self.full_sensor, self.unit = float(gamma), bool(noise), bool(full_sensor), int(unit)
+        self.gamma, self.noise, self.full_sensor, self.unit, self.veil = float(gamma), bool(noise), bool(full_sensor), int(unit), float(veil)
 
     def __call__(self, radiance: np.ndarray, nir: np.ndarray, seed: int = 0, size: tuple | None = None) -> dict:
         """``rgb`` (h x w x 3) and ``nir`` (h x w), uint8, at ``size`` (width, height; None: the render's): the camera's 8-bit output. ``rgb_linear``
@@ -59,6 +61,8 @@ class JaiPictures:
                 W = spec.sensor.width
                 H = 2 * round(W * h / w / 2)
                 light = np.maximum(_resize(light, W, H, Image.BILINEAR), 0.0)
+            if self.veil:
+                light = light + np.float32(self.veil) * light.mean((0, 1))
             if k == 0:
                 rows, cols = np.indices((H, W), sparse=True)
                 light = light[rows, cols, sensor_model.mosaic(spec.sensor.cfa, H, W)[0]]

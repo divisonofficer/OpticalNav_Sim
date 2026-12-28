@@ -747,6 +747,16 @@ NIR_SLOTS = ("diffuse_reflectance", "specular_reflectance")  # base colours (ppl
 # robomituba's NIR_PASSIVE_SCALE_POLICY (tools/infinigen/adapt_stage2_for_hssd_renderer.py): near-infrared
 # radiance of a light class relative to its visible radiance (a light's colour collapses to its luminance)
 NIR_DEFAULTS = {"led": 0.0, "incandescent": 0.45, "daylight": 0.75}
+DAYLIGHT_940 = 0.30   # at 940 nm water vapour takes most of it (ASTM G173 global over visible: 0.64 at 850 nm, 0.30 at 940)
+
+
+def nir_levels(view: dict) -> dict:
+    """A view's near-infrared level per light class: its own "nir" over the defaults at its "nir_nm"."""
+    nir = {**NIR_DEFAULTS, **({"daylight": DAYLIGHT_940} if view.get("nir_nm") == 940 else {})}
+    nir.update({k: float(v) for k, v in dict(view.get("nir") or {}).items() if k in NIR_DEFAULTS})
+    return nir
+
+
 LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
 
 
@@ -2612,7 +2622,7 @@ class Look:
     light_scale: tuple = ()          # ((light id, factor), ...): single lights dimmed, brightened or off (0), e.g. clicked
     sun: float = 1.0                 # the scene's sun lamps (directional emitters) times this: 0 at night (lighting scenarios)
     max_radiance: float = 0.0        # a path sample's brightest channel is capped at this (0: no cap; path_nocaustics max_radiance): fireflies
-    nir_materials: bool = False      # diffuse surfaces take their material class's near-infrared reflectance (nir_materials.py), not the pseudo one
+    nir_materials: int = 0           # diffuse surfaces take their material class's near-infrared reflectance at this wavelength, 850 or 940 nm (nir_materials.py); 0: the pseudo one
     gate: tuple = ()                 # (lo, hi) m: the phasor sums count paths of this total length only (a transient bin), else ()
     phasor: tuple = ()               # modulation frequencies (Hz): the flash pass's phasors (path_nocaustics phasor_freqs), else ()
     portal: float = 0.0              # share of diffuse bounces aimed at the glass panes (PORTAL); 0 off
@@ -2647,7 +2657,7 @@ class Look:
         power = 1.0 / (self.flash_scale * self.flash_scale)  # a larger flash at the same power
         out.update(flash_rgb=float(self.flash_rgb) * power, flash_nir=float(self.flash_nir) * power,
                    nir_band=float(self.band == 1), nir_low=float(self.nir_range[0]), nir_high=float(self.nir_range[1]))
-        out.update(nir_materials.uniform_values(bool(self.nir_materials)))   # a class's line or constant, or off (nir_materials.py)
+        out.update(nir_materials.uniform_values(self.nir_materials))   # a class's line or constant, or off (nir_materials.py)
         return out
 
 
@@ -6398,8 +6408,7 @@ class Renderer:
             raise ValueError("bands and flash_band are 'rgb', 'nir' or 'both'")
         if bands != "rgb" and not self.has_rgb2nir:
             raise ValueError("near-infrared needs the rgb2nir plugin in this Mitsuba build (mitsuba/rgb2nir.cpp)")
-        nir = dict(NIR_DEFAULTS)
-        nir.update({k: float(v) for k, v in dict(view.get("nir") or {}).items() if k in NIR_DEFAULTS})
+        nir = nir_levels(view)
         lighting = str(view.get("lighting", "all"))
         if lighting not in LIGHTING:
             raise ValueError(f"lighting must be one of {sorted(LIGHTING)}")
@@ -6514,6 +6523,10 @@ class Renderer:
         nir_materials_on = bool(view.get("nir_materials", NIR_MATERIALS))   # material classes' near-infrared reflectance (nir_materials.py)
         if nir_materials_on and not NIR_MATERIALS:
             raise ValueError("nir_materials needs a server not started with OPTICALNAV_NIR_MATERIALS=0")
+        nir_nm = view.get("nir_nm", 850)
+        if nir_nm not in nir_materials.TABLES:
+            raise ValueError(f"nir_nm must be one of {sorted(nir_materials.TABLES)}")
+        nir_materials_on = int(nir_nm) if nir_materials_on else 0   # the wavelength travels in the switch
         nir_range = tuple(float(v) for v in (view.get("nir_range") or (0.5, 1.0)))
         if len(nir_range) != 2 or not 0.0 <= nir_range[0] <= nir_range[1] <= 1.0:
             raise ValueError("nir_range is [low, high] with 0 <= low <= high <= 1")
@@ -7271,7 +7284,8 @@ class Renderer:
         "rgb" (uint8, gamma and black level in), "nir_camera" (uint8, the same of the near-infrared sensor), "nir_linear" (float32 0..1, before
         gamma, the black level off: for a policy that tone-maps near-infrared itself), "exposure" and "nir_exposure" ([seconds, gain dB]). The
         reply's "radiance" and "nir" stay the render's light. Options: "gamma" (0.45), "black_level" (a share of the range, 16/1023 assumed),
-        "max_exposure_s" (0.03), "max_gain_db" (24), "exposure_s" (that time, auto gain), "noise", "seed", "unit"; "exposure" and
+        "max_exposure_s" (0.03), "max_gain_db" (24), "exposure_s" (that time, auto gain), "noise", "seed", "unit", "veil" (the lens's stray
+        light, a share of the picture's mean: 0 off, about 0.02 on a real camera); "exposure" and
         "nir_exposure" ([seconds, dB]: held), "target" (the two meters'), "optics" (_prism_lens). "meter": what each channel's meter read.
         ``jai``: what develops a JaiPictures' frame (_develop_jai; None: the camera itself, on the host)."""
         if out.get("radiance") is None or out.get("nir") is None:
@@ -7343,7 +7357,9 @@ class Renderer:
         """(JaiPictures, seed) of a view's JAI "camera" options; ValueError for one out of range."""
         from .hw.jai_picture import JaiPictures
         gamma, top_s, top_db = float(cam.get("gamma", 0.45)), float(cam.get("max_exposure_s", 0.03)), float(cam.get("max_gain_db", 24.0))
-        black = cam.get("black_level")
+        black, veil = cam.get("black_level"), float(cam.get("veil", 0.0))
+        if not 0.0 <= veil <= 0.25:
+            raise ValueError('a JAI Fusion: "veil" 0..0.25')
         if not 0.45 <= gamma <= 1.0 or not 1e-4 <= top_s <= 8.0 or not 0.0 <= top_db <= 24.0 or (black is not None and not 0.0 <= float(black) <= 0.25):
             raise ValueError('a JAI Fusion: "gamma" 0.45..1, "max_exposure_s" 0.0001..8, "max_gain_db" 0..24, "black_level" 0..0.25')
         fixed = cam.get("exposure_s")
@@ -7360,7 +7376,7 @@ class Renderer:
         if cam.get("target") is not None:
             both[0]["target"], both[1]["target"] = (min(max(float(v), 1e-3), 1.0) for v in cam["target"])
         camera = JaiPictures(cam["model"], exposure=both[0], nir_exposure=both[1], black_level=None if black is None else float(black), gamma=gamma,
-                             noise=bool(cam.get("noise", True)), unit=int(cam.get("unit", 0)))
+                             noise=bool(cam.get("noise", True)), unit=int(cam.get("unit", 0)), veil=veil)
         return camera, int(cam.get("seed", view.get("seed", 0)))
 
     def _develop_jai(self, camera, radiance, nir, seed: int) -> dict:
