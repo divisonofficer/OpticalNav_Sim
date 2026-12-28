@@ -30,14 +30,20 @@ class JaiPictures:
     ``black_level``: a share of the converter's range. ``noise`` off leaves gain limits, black level and gamma. ``full_sensor`` off puts one
     sensor pixel under each rendered one (a crop at 1:1: four times the grain at 512 x 384, not what a scaled-down frame looks like). ``veil``:
     the lens's stray light, an even haze of this share of the picture's mean in each colour. 0 by default (none); a real FS-1600D's darkest
-    patches bound it at 3.2 % (colour) and 1.7 to 3.8 % (near-infrared), about 0.02 is a fair guess."""
+    patches bound it at 3.2 % (colour) and 1.7 to 3.8 % (near-infrared), about 0.02 is a fair guess.
+    ``light``: the light the sensors collect, of what the simulator's free scale gives them (sensor.RESPONSIVITY); 1 by default. The lab's
+    FS-1600D in its office took 0.056 of it (0.047 to 0.070 over 19 stops, against the office's twin; its lens's f-number is not known), so at
+    one exposure a real picture has some 4 times the grain where the light is the noise."""
 
     def __init__(self, camera: str = "jai_fs3200d", exposure: dict | None = None, nir_exposure: dict | None = None, black_level: float | None = None,
-                 gamma: float = 0.45, noise: bool = True, full_sensor: bool = True, unit: int = 0, veil: float = 0.0):
+                 gamma: float = 0.45, noise: bool = True, full_sensor: bool = True, unit: int = 0, veil: float = 0.0, light: float = 1.0):
         spec = config.CAMERAS[camera]()
         if black_level is not None:
             spec = dataclasses.replace(spec, sensor=dataclasses.replace(spec.sensor, black_level=black_level),
                                        nir_sensor=dataclasses.replace(spec.nir_sensor, black_level=black_level))
+        if light != 1.0:
+            spec = dataclasses.replace(spec, sensor=dataclasses.replace(spec.sensor, sensitivity=spec.sensor.sensitivity * light),
+                                       nir_sensor=dataclasses.replace(spec.nir_sensor, sensitivity=spec.nir_sensor.sensitivity * light))
         self.specs = (spec, spec.nir_spec())
         self.limits = (dict(spec.exposure if exposure is None else exposure), dict(spec.nir_exposure if nir_exposure is None else nir_exposure))
         self.gamma, self.noise, self.full_sensor, self.unit, self.veil = float(gamma), bool(noise), bool(full_sensor), int(unit), float(veil)

@@ -7296,7 +7296,8 @@ class Renderer:
         gamma, the black level off: for a policy that tone-maps near-infrared itself), "exposure" and "nir_exposure" ([seconds, gain dB]). The
         reply's "radiance" and "nir" stay the render's light. Options: "gamma" (0.45), "black_level" (a share of the range, 16/1023 assumed),
         "max_exposure_s" (0.03), "max_gain_db" (24), "exposure_s" (that time, auto gain), "noise", "seed", "unit", "veil" (the lens's stray
-        light, a share of the picture's mean: 0 off, about 0.02 on a real camera); "exposure" and
+        light, a share of the picture's mean: 0 off, about 0.02 on a real camera), "light" (what the sensors collect, of the simulator's free
+        scale: 1; the lab's camera 0.056, so a real picture has more grain); "exposure" and
         "nir_exposure" ([seconds, dB]: held), "target" (the two meters'), "optics" (_prism_lens). "meter": what each channel's meter read.
         ``jai``: what develops a JaiPictures' frame (_develop_jai; None: the camera itself, on the host)."""
         if out.get("radiance") is None or out.get("nir") is None:
@@ -7371,6 +7372,9 @@ class Renderer:
         black, veil = cam.get("black_level"), float(cam.get("veil", 0.0))
         if not 0.0 <= veil <= 0.25:
             raise ValueError('a JAI Fusion: "veil" 0..0.25')
+        light = float(cam.get("light", 1.0))   # the light it collects, of the simulator's free scale (the lab's camera: 0.056)
+        if not 1e-3 <= light <= 100.0:
+            raise ValueError('a JAI Fusion: "light" 0.001..100')
         if not 0.45 <= gamma <= 1.0 or not 1e-4 <= top_s <= 8.0 or not 0.0 <= top_db <= 24.0 or (black is not None and not 0.0 <= float(black) <= 0.25):
             raise ValueError('a JAI Fusion: "gamma" 0.45..1, "max_exposure_s" 0.0001..8, "max_gain_db" 0..24, "black_level" 0..0.25')
         fixed = cam.get("exposure_s")
@@ -7387,7 +7391,7 @@ class Renderer:
         if cam.get("target") is not None:
             both[0]["target"], both[1]["target"] = (min(max(float(v), 1e-3), 1.0) for v in cam["target"])
         camera = JaiPictures(cam["model"], exposure=both[0], nir_exposure=both[1], black_level=None if black is None else float(black), gamma=gamma,
-                             noise=bool(cam.get("noise", True)), unit=int(cam.get("unit", 0)), veil=veil)
+                             noise=bool(cam.get("noise", True)), unit=int(cam.get("unit", 0)), veil=veil, light=light)
         return camera, int(cam.get("seed", view.get("seed", 0)))
 
     def _develop_jai(self, camera, radiance, nir, seed: int) -> dict:
