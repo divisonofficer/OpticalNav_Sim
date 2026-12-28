@@ -1,12 +1,13 @@
 # The JAI Fusion RGB-NIR camera (jai_fusion_post) with an 850 nm illuminator on the post: in the dark the NIR channel sees the
 # scene by the camera's own light (hw.emitter: its views carry the active variant and a NIR flash). The illuminator sits where the
-# lab robot's does: 14 cm left, 32 cm below and 8 cm ahead of the lens, fitted to its photos of a white wall (2026-12-23). The
-# offset is from the server's flash, 0.2 m behind the lens: hence 0.284 forward. The post puts the camera at the lab robot's
-# 0.93 m on a Ranger Mini. Not the real one's: the lamp's power (the render server's flash) and its beam (the real one falls
-# off to the sides), the post's shape and the mass.
+# lab robot's does: 15.5 cm left, 26.5 cm below and 1 cm behind the lens, from its photos of a white wall and of an office
+# (2026-12-23) and the 30 cm between lens and lamp its builder gives; good to some 5 cm. The offset is from the server's flash,
+# 0.2 m behind the lens: hence 0.19 forward. ``beam``: its light against the angle, from the same photos. The post puts the camera at the lab robot's
+# 0.93 m on a Ranger Mini. Not the real one's: the lamp's power (the render server's
+# flash) and size, the post's shape and the mass.
 kind: rig
 label: JAI Fusion RGB-NIR, 850 nm illuminator
-description: jai_fusion_post에 실제 로봇 위치(왼쪽 14, 아래 32, 앞 8 cm)의 850 nm 조명, 카메라 높이 0.93 m(밤 NIR 시험용)
+description: jai_fusion_post에 실제 로봇 위치(왼쪽 15.5, 아래 26.5 cm)와 빛 모양의 850 nm 조명, 카메라 높이 0.93 m(밤 NIR 시험용)
 mass: 1.2
 parts:
   - name: post
@@ -24,4 +25,4 @@ parts:
     parent: post
     link: top
     mount: {xyz: [0.04, 0.0, 0.03]}
-    emitter: {band: nir, offset_m: [-0.137, -0.323, 0.284]}
+    emitter: {band: nir, offset_m: [-0.155, -0.265, 0.19], beam: true}

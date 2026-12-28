@@ -134,7 +134,7 @@ def test_rig_with_an_emitter_on_its_camera():
     robot = config.spawn(hw.World(), "turtlebot4", rig="jai_fusion_night")
     cam = robot.sensors["fusion"]
     e = cam.spec.emitter
-    assert e is not None and e.offset_m == (-0.137, -0.323, 0.284) and e.band == "nir"
+    assert e is not None and e.offset_m == (-0.155, -0.265, 0.19) and e.band == "nir" and e.view_fields()["flash_beam"] is True
     deck = robot.base.link_matrix("top_plate")[2, 3]
     assert cam.world_matrix()[2, 3] + e.offset_m[1] > deck + 0.05   # the lamp is above the robot, not inside it
 

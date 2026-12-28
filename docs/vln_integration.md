@@ -106,6 +106,7 @@ img = out["radiance"]                        # float, H x W x 3, 선형 RGB
   - 응답: `exposure` = [초, dB]가 붙습니다. 한 장에 약 50 ms가 더 걸립니다.
 - **JAI Fusion(RGB + NIR 프리즘 카메라)**: `"camera": "jai_fs1600d"` 또는 `"jai_fs3200d"`에 `"mode": "rgb", "bands": "both"`를 함께 넣습니다. 서버가 센서 원본 크기에서 노출, 잡음, 게인, 10비트 변환, 베이어 보간, 감마, 블랙레벨을 적용한 뒤 요청한 크기로 줄입니다.
   - 응답: `rgb`(uint8, 카메라 출력), `nir_camera`(uint8, NIR 카메라 출력), `nir_linear`(float32 0~1, 감마 전, 블랙레벨 제거), `exposure`와 `nir_exposure`([초, dB]). `radiance`와 `nir`은 렌더한 빛 그대로입니다.
+  - 실제 로봇의 850 nm 램프로 찍으려면 `"flash_band": "nir"`에 `"flash_offset": [-0.155, -0.265, 0.19], "flash_beam": true`를 더합니다(위치와 빛 모양 모두 실제 사진에 맞춘 값, 오차 약 5 cm). 없으면 카메라 축 위의 고른 플래시입니다. 카메라가 낮으면 램프가 로봇 몸체 안에 들어갈 수 있으니 높이를 확인하세요(실제 로봇의 카메라는 0.93 m).
   - NIR을 직접 톤매핑하는 모델(NIRNav의 `nir_tonemap`)에는 `nir` 대신 `nir_linear`를 넣으세요. `nir_camera`에는 감마가 이미 들어 있습니다.
   - 설정: `{"model": "jai_fs1600d", "gamma": 0.45, "black_level": 16/1023, "max_exposure_s": 0.03, "max_gain_db": 24, "noise": true}`. 게인과 감마 범위는 데이터시트 값, 블랙레벨과 노출 상한은 가정값입니다.
 - **잡음 모델**은 EMVA 1288 표준의 선형 카메라 모델입니다. 순서는 디노이즈된 렌더 → 센서 → ISP입니다.

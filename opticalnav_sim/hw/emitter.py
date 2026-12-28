@@ -15,10 +15,12 @@ class Emitter:
     """``band``: the light it gives, "nir", "rgb" or "both". ``offset_m``: its centre from where the server puts its flash, right,
     up, forward (the level view's axes), metres. That is on the sensor's axis, 0.2 m BEHIND the optical centre: a lamp d m ahead of
     the lens has forward d + 0.2. (0, 0, 0) stands for a ring around the lens.
-    ``scale``: ``flash_scale`` (larger source, same power: fewer fireflies, softer shadows)."""
+    ``scale``: ``flash_scale`` (larger source, same power: fewer fireflies, softer shadows).
+    ``beam``: the light falls off with the angle as the lab robot's 850 nm bar lamp's does (data/jai_lamp_beam.json), not evenly."""
     band: str = "nir"
     offset_m: tuple = (0.0, 0.0, 0.0)
     scale: float = 1.0
+    beam: bool = False
 
     def __post_init__(self):
         if self.band not in ("rgb", "nir", "both"):
@@ -36,4 +38,6 @@ class Emitter:
             out["flash_offset"] = [float(v) for v in self.offset_m]
         if self.scale != 1.0:
             out["flash_scale"] = float(self.scale)
+        if self.beam:
+            out["flash_beam"] = True
         return out

@@ -73,7 +73,7 @@ DEFAULT_CONFIG = "ranger_mini"
 # what a sensor's view takes from the editor's: the scene as it is lit and dressed there (and so the same resident
 # scene on the render server: another variant or lighting would not load a second one, but these keep one picture)
 FREEZE_SPP = 16   # the render server's --freeze-spp: an spp it replays without a recording of its own
-LOOK = ("variant", "lights", "env", "flash_band", "nir", "lighting", "lamps", "flash_scale", "flash_offset", "max_depth",
+LOOK = ("variant", "lights", "env", "flash_band", "nir", "lighting", "lamps", "flash_scale", "flash_offset", "flash_beam", "max_depth",
         "rr_depth", "caustics", "nir_range", "active_split", "mirrors", "light_scale",
         "nir_materials", "nir_nm")
 
@@ -679,7 +679,7 @@ class RobotSession:
                 if k in template and not (k in ("max_depth", "rr_depth") and not template[k]):
                     view[k] = template[k]
         if emitter is not None:
-            for k in ("flash_band", "flash_offset", "flash_scale"):
+            for k in ("flash_band", "flash_offset", "flash_scale", "flash_beam"):
                 view.pop(k, None)
             if lit:
                 view.update(emitter.view_fields())

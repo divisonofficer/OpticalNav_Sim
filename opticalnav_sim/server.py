@@ -1071,7 +1071,10 @@ LIGHT_GROUPS = ("fixture", "fill", "lamp")  # lamp: lights added to lamps the sc
 
 BAND_UNIFORMS = ("light_rgb_fixture", "light_rgb_fill", "light_nir_fixture_led", "light_nir_fixture_incandescent",
                  "light_nir_fill_led", "light_nir_fill_incandescent", "flash_rgb", "flash_nir", "nir_band",
-                 "light_rgb_lamp", "light_nir_lamp_led", "light_nir_lamp_incandescent", "nir_low", "nir_high") + (nir_materials.UNIFORMS if NIR_MATERIALS else ())
+                 "light_rgb_lamp", "light_nir_lamp_led", "light_nir_lamp_incandescent", "nir_low", "nir_high") + (nir_materials.UNIFORMS if NIR_MATERIALS else ()) + ("flash_beam",)
+# the lab robot's 850 nm lamp against the angle, as bandscale's "beam" (a view's "flash_beam" turns it on)
+LAMP_BEAM = " ".join(f"{v:g}" for v in (lambda b: b["u_limits"] + b["w_limits"] + b["coef"])(
+    json.loads((Path(__file__).parent / "data" / "jai_lamp_beam.json").read_text())))
 
 
 def uniform_tag(name: str) -> float:
@@ -1081,7 +1084,7 @@ def uniform_tag(name: str) -> float:
     return round(0.731019 + 0.001317 * BAND_UNIFORMS.index(name), 6)  # odd values: no scene uniform holds one
 
 
-def band_lights_text(text: str, classes: dict[str, str], groups: dict[str, str]) -> str:
+def band_lights_text(text: str, classes: dict[str, str], groups: dict[str, str], beam: bool = False) -> str:
     """Every area emitter's radiance behind a ``bandscale`` texture, scaled per band by shared uniforms: an
     indoor light by ``light_rgb_<group>`` and ``light_nir_<group>_<class>`` (group: fixture or fill, class:
     led or incandescent), the camera flash by ``flash_rgb`` and ``flash_nir``. One render then lights each
@@ -1110,9 +1113,10 @@ def band_lights_text(text: str, classes: dict[str, str], groups: dict[str, str])
         group = groups.get(sid, "fixture")
         rgb_id, nir_id = (("flash_rgb", "flash_nir") if flash else
                           (f"light_rgb_{group}", f"light_nir_{group}_{classes.get(sid, 'led')}"))
+        lamp = f'<string name="beam" value="{LAMP_BEAM}" /><ref name="beam_on" id="flash_beam" />' if flash and beam else ""
         body = re.sub(r'<rgb name="radiance" value="([^"]*)"\s*/>',
                       lambda r: (f'<texture name="radiance" type="bandscale"><rgb name="nested" value="{own(r.group(1))}" />'
-                                 f'<ref name="rgb" id="{rgb_id}" /><ref name="nir" id="{nir_id}" />{band}</texture>'), body)
+                                 f'<ref name="rgb" id="{rgb_id}" /><ref name="nir" id="{nir_id}" />{band}{lamp}</texture>'), body)
         return f'\n  <shape type="{m.group(1)}" id="{sid}">{body}\n  </shape>'
 
     text = re.sub(r'\n  <shape type="([a-z_]+)" id="([^"]+)">(.*?)\n  </shape>',
@@ -2607,6 +2611,7 @@ class Look:
     split: bool = False              # the active pass as one path_nocaustics "split" path, not a passive and a flash path
     nir_range: tuple = (0.5, 1.0)    # pseudo near-infrared reflectance mapped onto this (rgb2nir low, high): 0.5..1 as is
     flash_offset: tuple = (0.0, 0.0, 0.0)  # the flash moved this far (m): right, up, forward of the level view
+    flash_beam: bool = False         # the flash with the lab robot's lamp's beam (LAMP_BEAM), not even over the angle
     unpolarized: bool = False        # a polarized scene rendered without polarization (path_nocaustics unpolarized)
     ris: int = 0                     # light candidates per light sample (path_nocaustics ris); 0: RIS_CANDIDATES
     clamp_indirect: float = 0.0      # Cycles' Clamp Indirect on RGB (path_nocaustics clamp_indirect); 0: off
@@ -2655,7 +2660,7 @@ class Look:
             for c in ("led", "incandescent"):
                 out[f"light_nir_{g}_{c}"] = on * nir.get(c, 0.0)
         power = 1.0 / (self.flash_scale * self.flash_scale)  # a larger flash at the same power
-        out.update(flash_rgb=float(self.flash_rgb) * power, flash_nir=float(self.flash_nir) * power,
+        out.update(flash_rgb=float(self.flash_rgb) * power, flash_nir=float(self.flash_nir) * power, flash_beam=float(self.flash_beam),
                    nir_band=float(self.band == 1), nir_low=float(self.nir_range[0]), nir_high=float(self.nir_range[1]))
         out.update(nir_materials.uniform_values(self.nir_materials))   # a class's line or constant, or off (nir_materials.py)
         return out
@@ -2972,6 +2977,7 @@ class Resident:
     recording, so later changes replay the same recording."""
 
     hidden_specular = False  # the plugin knows ``hidden_specular`` (set by the server at start)
+    beam_plugin = False      # the plugin bandscale knows ``beam`` (likewise)
     flat_programs = False    # the plugin cyclestex knows ``flat_value`` (set by the server at start)
     shadow_rays = False      # the plugin knows ``shadow_loop`` (SHADOW_LOOP; set by the server at start)
 
@@ -3069,7 +3075,7 @@ class Resident:
                 except Exception:  # noqa: BLE001 - an older plugin: its error type depends on the variant
                     nir_materials.COLOUR = False
                     print("[nir] this rgb2nir has no affine_c: coloured surfaces read too dark at 850 nm; rebuild mitsuba/rgb2nir.cpp", flush=True)
-            text = band_lights_text(nir_scene_text(text), self.classes, self.groups)
+            text = band_lights_text(nir_scene_text(text), self.classes, self.groups, Resident.beam_plugin)
         text, n_img = uniform_image_emitters_text(text)
         if n_img:
             print(f"[resident] {n_img} image emitters sampled by area (bandscale sample_uniform)", flush=True)
@@ -3487,7 +3493,7 @@ class Resident:
         """The light cache for this look's lights, when they are not the ones it was filled for: from the same random numbers each
         time, so a picture does not depend on what was shown before."""
         cache = self._light_cache()
-        key = (dc_replace(look, flash_rgb=False, flash_nir=False, flash_scale=1.0, flash_pdf=0.0, flash_offset=(), max_depth=0, rr_depth=0,
+        key = (dc_replace(look, flash_rgb=False, flash_nir=False, flash_scale=1.0, flash_pdf=0.0, flash_offset=(), flash_beam=False, max_depth=0, rr_depth=0,
                                    caustics=False, split=False, ris=0, glass_split=0.0, cap_passes=False, secondary_lod=True, light_cache=0,
                                    far_albedo=True, far_albedo_m=(), max_radiance=0.0, gate=(), phasor=(), portal=0.0, shutter=(), blurs=False), sky)
         if cache.key == key:
@@ -5351,6 +5357,7 @@ class Renderer:
         # path_nocaustics's "hidden": the room softboxes stay out of the camera's view (an older plugin: they show)
         self.has_hidden = self.has_nocaustics and self._has_plugin({"type": "path_nocaustics", "hidden": FILL_PREFIX})
         # an older plugin lacks ``hidden_specular``: such lights then show in reflections and through glass
+        Resident.beam_plugin = self._has_plugin({"type": "bandscale", "nested": {"type": "rgb", "value": 1.0}, "beam": LAMP_BEAM})
         Resident.flat_programs = self._has_plugin({"type": "cyclestex", "program": "const 1", "flat_value": 0.5})
         Resident.hidden_specular = self.has_hidden and self._has_plugin(
             {"type": "path_nocaustics", "hidden": HIDDEN_LIGHT_PREFIX, "hidden_specular": HIDDEN_SPEC_PREFIX})
@@ -6420,6 +6427,9 @@ class Renderer:
         if len(flash_offset) not in (2, 3) or not all(abs(v) <= 2.0 for v in flash_offset):
             raise ValueError("flash_offset is [right, up, forward] in metres, each within 2")
         flash_offset = (flash_offset + (0.0,))[:3]
+        flash_beam = bool(view.get("flash_beam", False))   # the lab robot's lamp's beam (LAMP_BEAM) in place of an even flash
+        if flash_beam and not Resident.beam_plugin:
+            raise ValueError("flash_beam needs a newer bandscale plugin: copy mitsuba/bandscale.cpp and build it (ninja bandscale)")
         max_depth = int(view.get("max_depth") or 0)  # every pass's path length cap; 0 or absent: the scene's own
         if not max_depth and self.default_depth and self.own_scene(scan, variant):
             max_depth = self.default_depth
@@ -6619,7 +6629,7 @@ class Renderer:
             env_scale *= float(res["daylight"])
             sun = float(res["sun"])
         look = (lights, env_map, env_scale, env_rot % 360.0, bands, flash_band, tuple(sorted(nir.items())), lighting,
-                mirrors, lamps, flash_scale, flash_pdf, flash_offset, max_depth, caustics, split, nir_range, rr_depth,
+                mirrors, lamps, flash_scale, flash_pdf, flash_offset, flash_beam, max_depth, caustics, split, nir_range, rr_depth,
                 renderer, raster_aa, placed, moved, solid_filter, light_scale, ris, glass_nee, secondary_lod,
                 far_albedo, far_albedo_m, sun, shutter, blurs, portal, phasor, transient, nir_materials_on, max_radiance,
                 clamp_indirect, cap_passes, glass_split, light_cache, polar_paths, rough_mean)
@@ -6638,7 +6648,7 @@ class Renderer:
         started = time.perf_counter()
         scan, variant, mode, width, height, hfov, spp, seed, denoise, (lights, env, env_scale, env_rot, bands,
                                                                         flash_band, nir, lighting, mirrors, lamps,
-                                                                        flash_scale, flash_pdf, flash_offset, max_depth,
+                                                                        flash_scale, flash_pdf, flash_offset, flash_beam, max_depth,
                                                                         caustics, split, nir_range, rr_depth,
                                                                         renderer, raster_aa, placed, moved,
                                                                         solid_filter, light_scale, ris, glass_nee,
@@ -6693,13 +6703,13 @@ class Renderer:
                 # one render, both bands: the RGBN variant's lanes (whichever bands are asked: the same render
                 # serves all three), else the dual sensor
                 looks = {2: Look(hidden, lights, env, env_scale, env_rot, band=2, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
-                               flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
+                               flash_pdf=flash_pdf, flash_offset=flash_offset, flash_beam=flash_beam, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, cap_passes=cap_passes, glass_split=glass_split, polar_paths=polar_paths, glass_nee=glass_nee, secondary_lod=secondary_lod,
                                far_albedo=far_albedo, far_albedo_m=far_albedo_m, light_cache=light_cache, rough_mean=rough_mean, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)}
             else:  # one band per render
                 looks = {b: Look(hidden, lights, env, env_scale, env_rot, band=b, nir=nir, **flash, groups=groups, flash_scale=flash_scale,
-                               flash_pdf=flash_pdf, flash_offset=flash_offset, max_depth=max_depth, caustics=caustics,
+                               flash_pdf=flash_pdf, flash_offset=flash_offset, flash_beam=flash_beam, max_depth=max_depth, caustics=caustics,
                                split=split, nir_range=nir_range, rr_depth=rr_depth, unpolarized=unpolarized,
                                light_scale=light_scale, ris=ris, clamp_indirect=clamp_indirect, cap_passes=cap_passes, glass_split=glass_split, polar_paths=polar_paths, glass_nee=glass_nee, secondary_lod=secondary_lod,
                                far_albedo=far_albedo, far_albedo_m=far_albedo_m, light_cache=light_cache, rough_mean=rough_mean, sun=sun, shutter=shutter, blurs=blurs, portal=portal, phasor=phasor, nir_materials=nir_materials_on, max_radiance=max_radiance)
@@ -7870,7 +7880,7 @@ def make_handler(renderer: Renderer, token: str | None = None, robot=None):
                         "shared_rgb": getattr(renderer, "shared_rgb", False),   # the rgb mode renders the polarized scene unpolarized
                         "envmaps": sorted(renderer.envmaps), "nir": renderer.has_rgb2nir,
                         "active_split": getattr(renderer, "has_split", False),
-                        "nir_defaults": NIR_DEFAULTS,
+                        "nir_defaults": NIR_DEFAULTS, "flash_beam": Resident.beam_plugin,
                         "drjit_freeze": renderer.freeze, "spp_chunk": SPP_CHUNK,
                         # scenes the Cycles backend can render (their .blend travels in the pack), what Blender holds
                         "cycles": {"scans": sorted(s for s in renderer.meta if getattr(renderer, "blend_of", lambda _: None)(s)),
