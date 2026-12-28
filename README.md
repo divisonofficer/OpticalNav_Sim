@@ -532,6 +532,16 @@ Extensions:
 
   A view's `"bands"` is `"rgb"` (the default), `"nir"` or `"both"`. **Both bands render in one call.** A `batch` sensor holds two copies of the camera, and `slot_time` gives the second slot's rays time 1. `rgb2nir` and `bandscale` read the ray's time, and `path_nocaustics` (`sky_nir`) scales the sky those rays see, so the left half is visible and the right half near-infrared. Each slot has 3 pixels a side to spare, cropped off, so the reconstruction filter does not blend the bands at the seam. On a test scene each half matched a single-band render (0.28% and 0.30%).
   * Light levels per band are shared `uniform` textures: `light_rgb_<group>`, `light_nir_<group>_<class>`, `flash_rgb`, `flash_nir`. Classes come from the scene file's `opticalnav-obj` notes: a `PointLampFactory` lamp without a panel shape is incandescent, ceiling panels and softboxes are LED. The near-infrared levels default to robomituba's `NIR_PASSIVE_SCALE_POLICY` (LED 0, incandescent 0.45, daylight 0.75; daylight 0.30 when the view's `"nir_nm"` is 940, where water vapour absorbs sunlight), and a view's `"nir"` overrides them. Changing a level or the flash band (`"flash_band"`: `"rgb"`, `"nir"` or `"both"`) writes a value and records nothing.
+    Window glass is not in the defaults: the panes pass both bands alike, real ones hold near infrared back. For an indoor view lit through windows, give the level yourself, `"nir": {"daylight": x}` (`setNirScales(daylight=x)`):
+
+    | Window (double glazing) | 850 nm | 940 nm |
+    |---|---|---|
+    | none (outdoors, ASTM G173) | 0.64 | 0.30 |
+    | clear glass | 0.44 | 0.19 |
+    | low-e that passes much of the near infrared (Cardinal LoE180, AGC iplus Top 1.1, ClimaGuard Premium2) | 0.36 | 0.13 |
+    | low-e that blocks it (Viracon VE12M, VNE63, Solarban 67 and 70, Cardinal E366) | 0.03 | 0.006 |
+
+    Medians of 4, 3 and 5 products' measured spectra (LBNL WinCalc's test products), each with a 6 mm clear pane, light at normal incidence; products of the last group reach 0.12 and 0.03. The view out of the window dims with it, so outdoor cameras keep the default. With the robot's flash on the choice matters little (GYEONGGI14_02: the median pixel at 850 nm falls to 90, 88 and 76 % of the default's); by daylight alone the picture scales with the level.
   * The uniforms are declared with distinct odd values and found by them after loading. The loader merges objects with equal properties, and uniforms declared alike (0 or 1) became one object that every switch wrote at once.
   * Near-infrared Stokes images are collapsed to luminance, `nir_s0..nir_s3` (HxW). In the MatterSim API these are `setBands`, `setFlashBand`, `setNirScales` and `state.nir_stokes`. In the viewer they are the 대역 and 조명 대역 menus and the NIR, NIR DoLP and NIR AoLP panes.
   * Measured on Device 1 at 16 spp, 512x384, steady frames: RGB 78 ms, RGB+NIR 149 ms, `active_polar` RGB+NIR with the flash in both bands 257 ms. Rendering the bands one after the other cost 310 ms, most of it two whole-scene parameter updates per frame.
