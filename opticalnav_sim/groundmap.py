@@ -123,6 +123,13 @@ def _to_world(shape) -> np.ndarray | None:
             a = np.array(v).reshape((4, 4) if len(v) == 16 else (3, 3))
             if a.shape == (3, 3):
                 a = np.block([[a, np.zeros((3, 1))], [np.zeros((1, 3)), np.ones((1, 1))]])
+        elif step.tag == "lookat":  # the lamps' housings and bulbs: local +Z at the target (Mitsuba's look_at)
+            origin, target, up = (np.array([float(x) for x in re.split(r"[\s,]+", step.get(k).strip()) if x])
+                                  for k in ("origin", "target", "up"))
+            d = (target - origin) / np.linalg.norm(target - origin)
+            left = np.cross(up, d)
+            left = left / np.linalg.norm(left)
+            a[:3, 0], a[:3, 1], a[:3, 2], a[:3, 3] = left, np.cross(d, left), d, origin
         else:
             raise ValueError(f"shape {shape.get('id')!r}: a to_world step <{step.tag}> is not read here")
         m = a @ m
