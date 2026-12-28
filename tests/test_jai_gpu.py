@@ -170,3 +170,14 @@ def test_stray_light_lifts_the_dark_and_off_is_the_camera_as_it_was(mi):
     assert abs(out[0.0]) < 1e-3 and out[0.03] == pytest.approx(0.03, rel=0.05)
     plain = JaiPictures("jai_fs1600d", noise=False)(*light)
     assert np.array_equal(plain["nir"], JaiPictures("jai_fs1600d", noise=False, veil=0.0)(*light)["nir"])
+
+
+def test_a_camera_that_collects_less_light_sees_a_dimmer_scene(mi):
+    from opticalnav_sim.hw.jai_gpu import JaiGpu
+    light, less = scene(0.2, 0.14), JaiPictures("jai_fs1600d", light=0.05)
+    dim, full = JaiPictures("jai_fs1600d")(*(a * np.float32(0.05) for a in light), seed=3), JaiPictures("jai_fs1600d")(*light, seed=3)
+    host, gpu = less(*light, seed=3), JaiGpu(mi).start(less, *light, seed=3)()
+    for band in ("rgb", "nir"):
+        assert np.abs(host[band].astype(int) - dim[band].astype(int)).mean() < 0.1
+        asked = [10 ** (o["exposure"][band]["gain_db"] / 20) * o["exposure"][band]["exposure_ms"] for o in (gpu, host, full)]
+        assert asked[0] == pytest.approx(asked[1], rel=0.02) and asked[1] > 5 * asked[2]   # a longer time, then more gain
