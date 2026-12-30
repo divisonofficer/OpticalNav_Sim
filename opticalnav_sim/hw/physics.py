@@ -88,6 +88,9 @@ ROLLING = ("caster", "castor", "wheel", "wheels", "casters", "castors")
 STATIC, FREE, ROBOT = 1, 2, 4
 
 
+_LAST_BUILT: dict = {}   # what was built -> the pickled PushWorld (PushWorld.from_scene_apart): the last one only
+
+
 @dataclass
 class FreeObject:
     id: str
@@ -574,13 +577,23 @@ class PushWorld:
 
         The build is Python and small numpy for a minute and more: on a thread beside a driving robot it kept the interpreter
         from the renders (GYEONGGI14_03, 53 s: 16 to 19 stalls of over 100 ms in 15 s, 21 to 24 frames a second instead of 26.5). A plain
-        child, not multiprocessing's spawn, which would import the render server's main module again. Built here if that fails."""
+        child, not multiprocessing's spawn, which would import the render server's main module again. Built here if that fails.
+
+        The last world built is kept (pickled, as built): the same robot spawned again in the same scene starts from it at once. A
+        changed physics.json builds anew."""
         import os
         import pickle
         import subprocess
         import sys
         import tempfile
 
+        key = (str(scene_dir), np.asarray(footprint_xy, np.float64).tobytes(), float(robot_height),
+               (Path(scene_dir) / "physics.json").stat().st_mtime_ns)
+        if alive is not None and not alive():
+            return None
+        kept = _LAST_BUILT.get(key)
+        if kept is not None:
+            return pickle.loads(kept)
         with tempfile.TemporaryDirectory(prefix="opticalnav-push-") as tmp:
             job, done = Path(tmp) / "job.pkl", Path(tmp) / "world.pkl"
             job.write_bytes(pickle.dumps((str(scene_dir), np.asarray(footprint_xy, np.float64), float(robot_height))))
@@ -599,7 +612,11 @@ class PushWorld:
                             return None
                 if code != 0:
                     raise RuntimeError(f"the build's process ended with {code}")
-                return pickle.loads(done.read_bytes())
+                built = done.read_bytes()
+                world = pickle.loads(built)
+                _LAST_BUILT.clear()   # one world: a large scene's is many MB
+                _LAST_BUILT[key] = built
+                return world
             except (OSError, RuntimeError, pickle.PickleError) as exc:
                 print(f"[physics] built in this process ({type(exc).__name__}: {exc})", flush=True)
             finally:

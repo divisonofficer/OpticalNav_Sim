@@ -632,38 +632,52 @@ class WheeledDrive(Drive):
         n = max(1, int(math.ceil(dt / self.substep)))
         h = dt / n
         ramp = self.max_accel * h
-        encoder = np.zeros(3)  # the wheels' own twist, summed
         trace = np.empty((n, 4))  # (time into the step, x, y, yaw) after each substep: what an IMU at high rate integrates
+        # Plain floats, wheel by wheel: numpy on four numbers costs far more than the arithmetic (16 ms a tick against 2).
+        gain, limit, eps2 = self.drive_gain, self.motor_torque, self.slip_speed ** 2
+        q, qg, iw = h / self.wheel_inertia, h / self.wheel_inertia * self.drive_gain, self.wheel_inertia
+        wheels = [tuple(map(float, v)) for v in zip(xy[:, 0], xy[:, 1], cs, sn, grip, np.broadcast_to(want_speed, n_wheels))]
+        sp, om, tot = [float(v) for v in state.setpoint], [float(v) for v in omega], [0.0] * n_wheels
+        slip = [0.0] * n_wheels
+        vx, vy, wz, yaw = float(vx), float(vy), float(wz), float(yaw)
         for i in range(n):
-            state.setpoint = state.setpoint + np.clip(want_speed - state.setpoint, -ramp, ramp)
-            cx, cy = vx - wz * xy[:, 1], vy + wz * xy[:, 0]              # the contact points' velocity (base frame)
-            along, across = cx * cs + cy * sn, -cx * sn + cy * cs
-            slide = np.sqrt((r * omega - along) ** 2 + across ** 2 + self.slip_speed ** 2)
-            k = grip / slide                                              # force per unit of slip speed
-            # the wheel's speed with the tyre's pull and the drive's torque taken at the new speed (stable for stiff tyres
-            # and for a strong drive on a light wheel); a drive at its torque limit pushes with that
-            q, tyre = h / self.wheel_inertia, h * r * r * k / self.wheel_inertia
-            free = (omega + q * (self.drive_gain * state.setpoint / r + r * k * along)) / (1.0 + tyre + q * self.drive_gain)
-            torque = self.drive_gain * (state.setpoint / r - free)
-            pushed = (omega + q * (np.clip(torque, -self.motor_torque, self.motor_torque) + r * k * along)) / (1.0 + tyre)
-            omega = np.where(np.abs(torque) <= self.motor_torque, free, pushed)
-            f_along, f_across = k * (r * omega - along), -k * across
-            fx, fy = f_along * cs - f_across * sn, f_along * sn + f_across * cs
-            ax, ay = fx.sum() / mass + wz * vy, fy.sum() / mass - wz * vx
-            alpha = float((xy[:, 0] * fy - xy[:, 1] * fx).sum()) / inertia
+            sfx = sfy = moment = 0.0
+            for j, (px, py, c, s, gr, want) in enumerate(wheels):
+                d = want - sp[j]
+                sp[j] = p = sp[j] + (ramp if d > ramp else -ramp if d < -ramp else d)
+                w = om[j]
+                cx, cy = vx - wz * py, vy + wz * px                       # the contact point's velocity (base frame)
+                along, across = cx * c + cy * s, -cx * s + cy * c
+                k = gr / math.sqrt((r * w - along) ** 2 + across ** 2 + eps2)   # force per unit of slip speed
+                # the wheel's speed with the tyre's pull and the drive's torque taken at the new speed (stable for stiff tyres
+                # and for a strong drive on a light wheel); a drive at its torque limit pushes with that
+                tyre = h * r * r * k / iw
+                free = (w + q * (gain * p / r + r * k * along)) / (1.0 + tyre + qg)
+                torque = gain * (p / r - free)
+                if abs(torque) > limit:
+                    free = (w + q * (math.copysign(limit, torque) + r * k * along)) / (1.0 + tyre)
+                om[j] = w = free
+                tot[j] += w
+                fa, fc = k * (r * w - along), -k * across
+                fx, fy = fa * c - fc * s, fa * s + fc * c
+                sfx, sfy, moment = sfx + fx, sfy + fy, moment + px * fy - py * fx
+                if i == n - 1:
+                    slip[j] = math.hypot(r * w - along, across)
+            ax, ay, alpha = sfx / mass + wz * vy, sfy / mass - wz * vx, moment / inertia
             vx, vy, wz = vx + h * ax, vy + h * ay, wz + h * alpha
             mid = yaw + 0.5 * wz * h
             x += (vx * math.cos(mid) - vy * math.sin(mid)) * h
             y += (vx * math.sin(mid) + vy * math.cos(mid)) * h
             yaw += wz * h
             trace[i] = ((i + 1) * h, x, y, yaw)
-            state.roll = state.roll + omega * h
-            w = self.body_twist(state.steer, r * omega)
-            encoder += (w.vx, w.vy, w.wz)
+        tot = np.array(tot)
+        state.setpoint, state.roll = np.array(sp), state.roll + tot * h
+        enc = self.body_twist(state.steer, r * tot)   # the wheels' own twist, summed (linear in the speeds, the steering holds over the step)
+        encoder = np.array([enc.vx, enc.vy, enc.wz])
         state.trace = trace
-        state.speed = r * omega
-        state.twist = Twist(float(vx), float(vy), float(wz))
-        state.slip = np.hypot(r * omega - along, across)
+        state.speed = r * np.array(om)
+        state.twist = Twist(vx, vy, wz)
+        state.slip = np.array(slip)
         self._count(state, Twist(*(encoder / n)), dt)
         return Transform((x, y, z), (roll, pitch, math.degrees(yaw)))
 

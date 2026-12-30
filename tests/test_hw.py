@@ -1087,6 +1087,41 @@ def test_a_drive_is_logged_and_put_back():
     assert session.log_stop() == [] and session.log is None        # the session's own log held nothing (no real-time thread here)
 
 
+def test_one_move_is_driven_at_the_computers_speed():
+    """POST /robot/drive: a move ends where it should, against something it says so, and the same move twice ends in the same place."""
+    from opticalnav_sim import robot_view
+    from opticalnav_sim.hw import config
+
+    def placed():
+        session = robot_view.RobotSession("http://127.0.0.1:1", calibration="")
+        with pytest.raises(ValueError):
+            session.drive({"forward_m": 0.25})                     # no robot yet
+        world = hw.World()
+        world.bodies = list                                        # (a SimWorld's: the links for the render server)
+        built = config.spawn(world, session.config, at=hw.pose2d(1.0, 2.0, 0.0, 170.0), name="robot")
+        session.world, session.robot, session.sensors, session.start_pose = world, built.base, dict(built.sensors), built.base.pose
+        return session
+    session = placed()
+    out = session.drive({"turn_deg": 30})                          # over the +-180 degree line
+    assert out["problem"] == "" and abs(out["turned_deg"] - 30) < 1.5 and out["moved_m"] < 0.02
+    assert abs((session.robot.pose.rpy_deg[2] - 200 + 180) % 360 - 180) < 1.5
+    out = session.drive({"forward_m": 0.25})
+    assert out["problem"] == "" and abs(out["moved_m"] - 0.25) < 0.02 and out["seconds"] < out["sim_s"]
+    assert abs(session.drive({"back_m": 0.15})["moved_m"] - 0.15) < 0.02
+    assert abs(session.drive({"turn_deg": -15})["turned_deg"] + 15) < 1.5
+    twin = placed()
+    for body in ({"turn_deg": 30}, {"forward_m": 0.25}, {"back_m": 0.15}, {"turn_deg": -15}):
+        twin.drive(body)
+    assert twin.robot.pose == session.robot.pose and not session.driving
+    x, y, _ = session.robot.pose.xyz
+    session.blockers = [(x - 3.0, y - 3.0, x + 3.0, y + 3.0, 0.0)]   # walls all around: it cannot move
+    out = session.drive({"forward_m": 0.25})
+    assert out["problem"] == "blocked" and out["collided"] and out["moved_m"] < 0.01
+    for body in ({}, {"forward_m": -1}, {"forward_m": float("nan")}, {"turn_deg": 0}, {"forward_m": 1, "turn_deg": 5}):
+        with pytest.raises(ValueError):
+            session.drive(body)
+
+
 def test_clean_render_holds_fireflies_back_before_the_denoiser():
     """A still sensor frame: eight passes, a pass's pixel far above the others scaled down, then the denoiser."""
     from opticalnav_sim import robot_view
