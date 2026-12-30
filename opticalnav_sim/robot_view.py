@@ -33,6 +33,8 @@ on through the render server, with the editor's lighting:
                              (robot_record.py: every frame at full quality) and write an MP4; "cancel" drops it
     GET  /api/robot/recording/<name>.mp4   a finished recording (state["recording"]["file"] names it)
     POST /api/robot/control  {"mode", "linear", "steering_deg", "angular"}    held for 0.5 s (the chassis's own timeout)
+    POST /api/robot/drive    {"forward_m"} | {"back_m"} | {"turn_deg"}   one move, computed at once instead of in real time;
+                                                                 answered when it is over (a script's; RobotSession.drive)
     POST /api/robot/sensor_settings {"name", "pass_spp", "target_spp", "accumulate", "scale"}   one sensor's render settings
 """
 from __future__ import annotations
@@ -193,6 +195,8 @@ class RobotSession:
         self.pose_seq = 0                # grows whenever a link has moved: the viewer redraws its own view
         self.editor_pose = None          # () -> the editor camera's (pose, follow) now (the viewer sets it): logged with a drive
         self.log: list | None = None     # a drive being logged for a recording: one entry a tick (log_start)
+        self.driving = False             # drive() moves the robot: its real time holds
+        self._drawn = None               # the pose the links were last drawn at
         self.replaying = False           # a recording renders: the robot's real time and its live sensors hold
         self.recording: dict = {"phase": "idle"}   # logging / rendering / encoding / done / error, with its numbers
         self._bodies: list = []          # the robot's links as the render server's view field, as of pose_seq
@@ -595,6 +599,110 @@ class RobotSession:
         with self.lock:
             return dict(self.pushed) if self.robot is not None and scene == self.scene else {}
 
+    def _advance(self, run: int, steps: int, control, now: float) -> int:
+        """``steps`` ticks of the world under one command (None: stop), what the robot pushes, the trail. 0: the robot is gone."""
+        from . import hw
+        from .hw.drive import Drive
+        world, robot = self.world, self.robot
+        drives = isinstance(robot.spec, Drive)
+        with self.lock:
+            if self.run_id != run:
+                return 0
+            before = robot.pose   # where it stood: back to it when what it pushes will not give way
+            if drives:
+                robot.spec.apply(robot.state, hw.Twist() if control is None else control)
+            for _ in range(steps):
+                world.tick()
+                if self.log is not None:   # a recording logs: every tick, to be rendered again
+                    self.log.append(self._entry())
+                    self.recording.update(ticks=len(self.log), seconds=round(len(self.log) * world.dt, 2))
+                    if len(self.log) >= self.LOG_LIMIT:
+                        self.recording["full"] = True
+                        break
+            if self.push is None and self.blockers and drives and _blocked(robot, self.blockers):
+                robot.pose = before   # a pushed object while its physics is still being built: a wall
+                robot.spec.stop(robot.state)
+                robot.state.collided = True
+            if self.push is not None:   # what the robot pushes (hw.physics), drawn by the render server
+                moved = self.push.step(robot.pose, steps * world.dt)
+                if drives and self.push.lag > PUSH_LAG_M:
+                    # pushing something that does not give way (a cart jammed against a rack): the drive model
+                    # knows nothing of it and drove on, the robot's body in the physics stayed; it stays too,
+                    # as against a wall (Drive.settle), instead of driving through the object
+                    robot.pose = before
+                    robot.spec.stop(robot.state)
+                    robot.state.collided = True
+                if moved:
+                    self.pushed.update({oid: np.asarray(m, dtype=np.float64).tolist() for oid, m in moved.items()})
+                    world.objects_view = dict(self.pushed)
+                    self.pose_seq += 1
+            p, t = robot.pose, robot.state.twist if drives else hw.Twist()
+            if abs(t.vx) + abs(t.vy) + abs(t.wz) > 1e-3:
+                self.moved_at = now
+            # the links as they stand now, for the viewer's own camera: a new sequence number when one moved
+            stand = np.r_[p.xyz, p.rpy_deg, robot.spec.posture(robot.state) if drives else np.zeros(0)]
+            if self._drawn is None or np.abs(stand[:3] - self._drawn[:3]).max() > 5e-4 or np.abs(stand[3:] - self._drawn[3:]).max() > 0.05:
+                self._drawn = stand
+                self._bodies = world.bodies()
+                self.pose_seq += 1
+            if not self.trail or math.hypot(p.xyz[0] - self.trail[-1][0], p.xyz[1] - self.trail[-1][1]) > 0.02:
+                self.trail.append([round(p.xyz[0], 3), round(p.xyz[1], 3)])
+                o = robot.state.odometry if drives else np.zeros(3)
+                c, s = math.cos(math.radians(self.start_pose.rpy_deg[2])), math.sin(math.radians(self.start_pose.rpy_deg[2]))
+                self.odo_trail.append([round(self.start_pose.xyz[0] + c * o[0] - s * o[1], 3),
+                                       round(self.start_pose.xyz[1] + s * o[0] + c * o[1], 3)])
+                del self.trail[:-4000], self.odo_trail[:-4000]
+        return steps
+
+    def drive(self, body: dict) -> dict:
+        """One discrete move, closed loop on the pose, as fast as the computer can: {"forward_m": .25}, {"back_m": .15} or {"turn_deg": 15}
+        (left positive). The same ticks and push physics as in real time; only the waiting is gone. Ends at the goal, after 5 s (simulated)
+        without progress ("blocked") or after 25 s ("timeout"), then lets the robot and what it pushed settle for 0.8 s."""
+        from .hw.drive import Drive
+        (kind, amount), = ((k, float(v)) for k, v in body.items() if k in ("forward_m", "back_m", "turn_deg"))
+        if not (0 < abs(amount) <= (180 if kind == "turn_deg" else 5)) or (kind != "turn_deg" and amount < 0):
+            raise ValueError(f"{kind}: {amount}")
+        with self.lock:
+            run, robot, world = self.run_id, self.robot, self.world
+            if robot is None or not isinstance(robot.spec, Drive):
+                raise ValueError("no robot that drives")
+            if self.driving:
+                raise ValueError("another drive is under way")
+            self.driving, self.control = True, None
+        turn = math.copysign(1, amount) if kind == "turn_deg" else 0
+        target, tol = abs(amount), 0.8 if turn else 0.012
+        t0, x0, y0, last, best, t_best, t, turned, why, hit, dt = time.monotonic(), *robot.pose.xyz[:2], robot.pose.rpy_deg[2], 0.0, 0.0, 0.0, 0.0, "", False, world.dt
+        try:
+            while True:
+                p = robot.pose
+                a = p.rpy_deg[2]
+                turned, last = turned + (a - last + 180.0) % 360.0 - 180.0, a
+                hit |= bool(robot.state.collided)
+                done = turn * turned if turn else math.hypot(p.xyz[0] - x0, p.xyz[1] - y0)
+                left = target - done
+                if left <= tol:
+                    break
+                if done > best + (0.5 if turn else 0.005):
+                    best, t_best = done, t
+                if t - t_best > 5.0 or t > 25.0:
+                    why = "blocked" if t - t_best > 5.0 else "timeout"
+                    break
+                if turn:
+                    move = {"wz": turn * min(0.4, max(0.1, math.radians(left) * 1.5)), "vx": 0.0}
+                else:
+                    move = {"vx": min(0.2, max(0.05, left)) if kind == "forward_m" else -0.1, "wz": 0.0}
+                if not self._advance(run, 1, robot.spec.control({"mode": "twist", **move}), time.monotonic()):
+                    raise ValueError("the robot was taken away")
+                t += dt
+            for _ in range(round(0.8 / dt)):
+                self._advance(run, 1, None, time.monotonic())
+            p = robot.pose
+            turned += (p.rpy_deg[2] - last + 180.0) % 360.0 - 180.0
+            return {"moved_m": round(math.hypot(p.xyz[0] - x0, p.xyz[1] - y0), 3), "turned_deg": round(turned, 2), "collided": hit,
+                    "problem": why, "sim_s": round(t + 0.8, 2), "seconds": round(time.monotonic() - t0, 3)}
+        finally:
+            self.driving = False
+
     def _simulate(self, run: int) -> None:
         """The robot's own time: the command (or none: the chassis stops 0.5 s after the last one), a tick of the
         world every ``dt`` of real time, the trail. Never waits for an image."""
@@ -605,65 +713,22 @@ class RobotSession:
             return
         drives = isinstance(robot.spec, Drive)
         last, ticks, t_rate = time.monotonic(), 0, time.monotonic()
-        drawn = None
+        self._drawn = None
         while self._alive(run):
             now = time.monotonic()
-            if self.replaying:   # a recording renders: the robot stands where the recording puts it
+            if self.replaying or self.driving:   # a recording renders: the robot stands where the recording puts it; drive() moves it
                 last = now
                 time.sleep(0.05)
                 continue
             steps = min(int((now - last) / world.dt), 20)   # real time, at most a second behind
             if steps:
                 with self.lock:
-                    if self.run_id != run:
-                        return
                     control = self.control
-                    before = robot.pose   # where it stood: back to it when what it pushes will not give way
-                    if drives:
-                        robot.spec.apply(robot.state, hw.Twist() if control is None or now - control[1] > CONTROL_TIMEOUT_S else control[0])
-                    for _ in range(steps):
-                        world.tick()
-                        if self.log is not None:   # a recording logs: every tick, to be rendered again
-                            self.log.append(self._entry())
-                            self.recording.update(ticks=len(self.log), seconds=round(len(self.log) * world.dt, 2))
-                            if len(self.log) >= self.LOG_LIMIT:
-                                self.recording["full"] = True
-                                break
-                    last += steps * world.dt if steps < 20 else (now - last)
-                    ticks += steps
-                    if self.push is None and self.blockers and drives and _blocked(robot, self.blockers):
-                        robot.pose = before   # a pushed object while its physics is still being built: a wall
-                        robot.spec.stop(robot.state)
-                        robot.state.collided = True
-                    if self.push is not None:   # what the robot pushes (hw.physics), drawn by the render server
-                        moved = self.push.step(robot.pose, steps * world.dt)
-                        if drives and self.push.lag > PUSH_LAG_M:
-                            # pushing something that does not give way (a cart jammed against a rack): the drive model
-                            # knows nothing of it and drove on, the robot's body in the physics stayed; it stays too,
-                            # as against a wall (Drive.settle), instead of driving through the object
-                            robot.pose = before
-                            robot.spec.stop(robot.state)
-                            robot.state.collided = True
-                        if moved:
-                            self.pushed.update({oid: np.asarray(m, dtype=np.float64).tolist() for oid, m in moved.items()})
-                            world.objects_view = dict(self.pushed)
-                            self.pose_seq += 1
-                    p, t = robot.pose, robot.state.twist if drives else hw.Twist()
-                    if abs(t.vx) + abs(t.vy) + abs(t.wz) > 1e-3:
-                        self.moved_at = now
-                    # the links as they stand now, for the viewer's own camera: a new sequence number when one moved
-                    stand = np.r_[p.xyz, p.rpy_deg, robot.spec.posture(robot.state) if drives else np.zeros(0)]
-                    if drawn is None or np.abs(stand[:3] - drawn[:3]).max() > 5e-4 or np.abs(stand[3:] - drawn[3:]).max() > 0.05:
-                        drawn = stand
-                        self._bodies = world.bodies()
-                        self.pose_seq += 1
-                    if not self.trail or math.hypot(p.xyz[0] - self.trail[-1][0], p.xyz[1] - self.trail[-1][1]) > 0.02:
-                        self.trail.append([round(p.xyz[0], 3), round(p.xyz[1], 3)])
-                        o = robot.state.odometry if drives else np.zeros(3)
-                        c, s = math.cos(math.radians(self.start_pose.rpy_deg[2])), math.sin(math.radians(self.start_pose.rpy_deg[2]))
-                        self.odo_trail.append([round(self.start_pose.xyz[0] + c * o[0] - s * o[1], 3),
-                                               round(self.start_pose.xyz[1] + s * o[0] + c * o[1], 3)])
-                        del self.trail[:-4000], self.odo_trail[:-4000]
+                    control = None if control is None or now - control[1] > CONTROL_TIMEOUT_S else control[0]
+                if not self._advance(run, steps, control, now):
+                    return
+                last += steps * world.dt if steps < 20 else (now - last)
+                ticks += steps
             if now - t_rate > 1.0:
                 self.sim_rate, ticks, t_rate = ticks / (now - t_rate), 0, now
             time.sleep(max(0.0, world.dt * 0.5 - (time.monotonic() - now)))
@@ -1522,6 +1587,8 @@ def post(handler, robot: RobotSession, parts: list, body: dict) -> None:
     """POST of /api/robot/*. Spawning and following need the viewer's own camera: its session does them."""
     tail = parts[2:]
     session = getattr(handler, "viewer_session", None)
+    if tail == ["drive"]:   # {"forward_m" | "back_m" | "turn_deg"}: one move at the computer's speed, answered when it is over
+        return handler._json(200, robot.drive(body))
     if tail == ["control"]:
         return handler._json(200, robot.command(body))
     if tail == ["sensor_settings"]:   # {"name", "pass_spp"?, "target_spp"?, "accumulate"?, "scale"?}: one sensor's render settings

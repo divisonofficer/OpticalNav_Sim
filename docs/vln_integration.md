@@ -186,6 +186,7 @@ img = out["radiance"]                        # float, H x W x 3, 선형 RGB
 | `GET /v1/robot/frame/<센서>.jpg` | 그 센서의 마지막 화면 (JPEG, 톤·ISP 적용) |
 | `GET /v1/robot/points/<LiDAR>.bin` | LiDAR의 마지막 스캔 |
 | `POST /v1/robot/control` | `{"mode": "ackermann", "linear": 0.5, "steering_deg": 10}`, `{"mode": "twist", "vx", "vy", "wz"}`, `spin`, `lateral`. 약 0.5초 안에 다시 보내지 않으면 멈춥니다 |
+| `POST /v1/robot/drive` | `{"forward_m": 0.25}`, `{"back_m": 0.15}`, `{"turn_deg": 15}`(왼쪽이 +). 한 동작을 실제 시간을 기다리지 않고 끝까지 계산한 뒤 `{"moved_m", "turned_deg", "collided", "problem", "sim_s", "seconds"}`를 돌려줍니다. 5초(시뮬레이션 시간) 동안 못 움직이면 `"problem": "blocked"` |
 | `POST /v1/robot/sensor_settings` | `{"name", "pass_spp", "target_spp", "scale", ...}` 센서별 렌더 설정 |
 | `POST /v1/robot/despawn` | 로봇을 치움 |
 
