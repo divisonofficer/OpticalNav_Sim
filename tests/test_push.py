@@ -173,6 +173,26 @@ def test_a_held_object_goes_where_it_is_held_and_falls_when_let_go(scene):
     assert abs(now[2, 3] - start[2, 3]) < 0.01 and abs(now[0, 3] - up[0, 3]) < 0.05   # on the floor, where it was let go
 
 
+@pytest.fixture(autouse=True)
+def nothing_built_before():
+    physics._LAST_BUILT.clear()
+
+
+def test_the_last_built_world_is_kept_as_it_was_built(scene, monkeypatch):
+    first = physics.PushWorld.from_scene_apart(scene, FOOT, 0.4)
+    built = {k: np.asarray(v).copy() for k, v in first.world_poses().items()}
+    k = next(iter(built))
+    up = built[k].copy()
+    up[2, 3] += 0.5
+    first.hold(k, up)                                  # what happens to a world does not reach the kept one
+    first.step((50.0, 50.0, 0.0, 0.0), 0.05)
+    monkeypatch.setattr("subprocess.Popen", lambda *a, **kw: pytest.fail("built again"))
+    again = physics.PushWorld.from_scene_apart(scene, FOOT, 0.4)
+    assert again is not first and all(np.array_equal(v, built[i]) for i, v in again.world_poses().items())
+    with pytest.raises(BaseException):                 # another footprint is another world
+        physics.PushWorld.from_scene_apart(scene, np.asarray(FOOT) * 1.1, 0.4)
+
+
 def test_a_world_built_in_a_process_of_its_own_is_the_same_and_steps(scene):
     here, apart = physics.PushWorld.from_scene(scene, FOOT, 0.4), physics.PushWorld.from_scene_apart(scene, FOOT, 0.4)
     a, b = here.world_poses(), apart.world_poses()
